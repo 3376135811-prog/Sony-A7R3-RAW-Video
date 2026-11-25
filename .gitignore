@@ -1,4 +1,5 @@
 # Never commit copyrighted firmware images, object dumps, or raw media samples
+build/
 *.dmg
 *.bin
 *.o

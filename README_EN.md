@@ -43,15 +43,16 @@
 Zero external Python packages required (`clang`/`gcc -O3` compiles the native C ARW2 decoder on the fly):
 
 ```bash
-# 1. Generate a 24-frame 2656x1536 encType=2 stream + frame-exact 48kHz stereo MOV00001.WAV
-#    (includes a 1 kHz sync slate pip on Frame 0) from any compressed ILCE-7RM3 .ARW photo
-python3 tools/a7r3_26k_craw_unpacker.py simulate \
+# 1A. Build & run the freestanding C11 in-camera recorder engine + HIL hardware simulator
+#     (Also cross-checks bare-metal ARMv7 Thumb-2 codegen: ~7.3 KiB total footprint!)
+make all test
+./build/hil_camera_bench \
   --donor-arw /path/to/DSC00001.ARW \
-  --output ./MOV00001.CRAW
+  --out-dir ./hil_out --frames 24
 
-# 2. Unpack into a calibrated 16-bit linear .cinemadng bundle with auto-married MOV00001.wav
+# 2. Unpack the C engine's MOV00001.CRAW + MOV00001.WAV into a CinemaDNG bundle (~100+ fps)
 python3 tools/a7r3_26k_craw_unpacker.py unpack \
-  --input ./MOV00001.CRAW \
+  --input ./hil_out/MOV00001.CRAW \
   --output-dir ./MOV00001.cinemadng
 ```
 
@@ -61,6 +62,8 @@ Drag the **`MOV00001.cinemadng` folder** straight into DaVinci Resolve's Media P
 
 ## Repository Structure
 
+- **[`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) & [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h)** — Freestanding C11 (`-ffreestanding -fno-builtin`, zero libc dependencies) in-camera recorder state machine, HAL (`A7R3PlatformOps`), and Tab 7 menu controller API. Compiles cleanly to **`~7.3 KiB` of ARMv7 Thumb-2 code** (`< 1%` of the `875.7 KiB` `LIRO` RAM cave).
+- **[`tests/hil_camera_bench.c`](tests/hil_camera_bench.c) & [`Makefile`](Makefile)** — Hardware-in-the-Loop (HIL) simulator testing `CamRdc` MMIO setup, `CamAif` 3D ring DMA, `DFE_INT 0x0f` ISR, `ProISP` circular 48kHz LPCM wrap-around, strict 4096B `ADMA2` alignment, and SD stall overflow recovery.
 - **[`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h)** — Clean-Room C11 hardware addresses, `A7R3CrawHeaderV1` (4096B), `A7R3WavHeader44` (44B), and lock-free `A7R3CrawRingCtrl` ABI (`_Static_assert` verified).
 - **[`tools/a7r3_26k_craw_unpacker.py`](tools/a7r3_26k_craw_unpacker.py)** — Cross-platform C-accelerated `A7R3CRAW` simulator & CinemaDNG + WAV unpacker (`100+ fps` on Apple Silicon).
 - **Gen-2 Architecture Blueprints**: [`docs/06`](docs/06-R3-3.10-2.6K-cRAW-Pipeline-Blueprint.md) (2.6K cRAW & 3D Ring DMA), [`docs/07`](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md) (`LIRO` SMP Kernel & Memory Map), [`docs/08`](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md) (`Sequence_Movie` `.got`, `CamAif` Vtable & 48kHz WAV Sync).

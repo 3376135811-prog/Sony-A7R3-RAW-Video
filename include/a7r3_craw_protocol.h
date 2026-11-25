@@ -4,9 +4,10 @@
  * License: MIT License (Zero Sony proprietary code or firmware bytes)
  *
  * Defines the byte-exact 4096B `A7R3CRAW` v1 stream container header,
- * standard 48 kHz 16-bit 2ch Broadcast/RIFF `.WAV` header, lock-free 64-frame
- * SPSC ring-buffer control block, and verified v3.10 interoperability addresses
- * shared between the in-camera recorder state machine and host CinemaDNG unpacker.
+ * standard 48 kHz 16-bit 2ch Broadcast/RIFF `.WAV` header, 4KB-aligned
+ * readout presets, lock-free SPSC ring-buffer control block, and verified
+ * v3.10 interoperability addresses shared between the in-camera recorder
+ * state machine and host CinemaDNG unpacker.
  */
 
 #ifndef A7R3_CRAW_PROTOCOL_H
@@ -41,20 +42,32 @@ extern "C" {
 #define A7R3_DMM_RAW_POOL_ID         0x02B4U       /* MemQue main RAW ring pool */
 
 /* Front-end Sensor (IMX251) & DFE / CamRdc / CamAif VMA & MMIO addresses */
+#define A7R3_DRIVEMODE_4K_FULL       0x00U         /* 4032x2277 @ 23.976/25/29.97p */
 #define A7R3_DRIVEMODE_26K_NTSC      0x17U         /* 2656x1542 @ 23.976/29.97/59.94p */
 #define A7R3_DRIVEMODE_26K_PAL       0x18U         /* 2656x1542 @ 25.00/50.00p */
+#define A7R3_DRIVEMODE_26K_HFR       0x26U         /* 2656x1022 @ 59.94/119.88p */
 #define A7R3_VMA_SGCPARAM_26K        0x646C5FF4UL  /* text_off 0x10FFFF4 */
 #define A7R3_VMA_PORT5_DESC_26K      0x63DF2DDCUL  /* text_off 0x083CDDC (encType=2) */
 #define A7R3_MMIO_CAMRDC_DFE0        0xFC098000UL  /* DFE0 CamRdc base (+0x200+ch*0x80) */
+
+/* CamRdc channel 0 (Port 5 / RdcW0) MMIO register offsets from 0xFC098000 */
+#define A7R3_CAMRDC_CH0_BASE_OFF     0x0200U
+#define A7R3_CAMRDC_REG_ENC_MODE     0x0200U       /* encType = 2 (8 bit/px ARW2) */
+#define A7R3_CAMRDC_REG_IN_SIZE      0x0204U       /* (sensor_h << 16) | sensor_w */
+#define A7R3_CAMRDC_REG_HCROP        0x0208U       /* (rcut << 16) | lcut (8px step) */
+#define A7R3_CAMRDC_REG_OUT_SIZE     0x020CU       /* (out_h << 16) | out_w */
+#define A7R3_CAMRDC_REG_STRIDE       0x0210U       /* out_w bytes (1 Byte/px @ encType=2) */
 
 /* DFECore::CamAif vtable (VMA 0x64691FD0) & key methods */
 #define A7R3_VMA_CAMAIF_VTABLE       0x64691FD0UL  /* PA: 0x04691FD0 */
 #define A7R3_VMA_CAMAIF_MASK_IRQ     0x63CD0371UL  /* slot 0 (+0x00): Mask DFE_INT */
 #define A7R3_VMA_CAMAIF_ENABLE_IRQ   0x63CD031FUL  /* slot 1 (+0x04): Enable IRQ 0x0F */
 #define A7R3_VMA_CAMAIF_STOP         0x63CD02AFUL  /* slot 2 (+0x08): Stop sub-DMA */
+#define A7R3_VMA_CAMAIF_PREPARE      0x63CCF015UL  /* slot 3 (+0x0C): Window & ring prep */
 #define A7R3_VMA_CAMAIF_START        0x637966E5UL  /* slot 4 (+0x10): Start 3D ring */
 #define A7R3_VMA_SET_TRANSFER_RING   0x63CD042BUL  /* 0xffff auto-wrap 3D DMA setup */
 #define A7R3_DFE_IRQ_PORT5_RDCW0     0x0FU         /* Fired once per completed RAW frame */
+#define A7R3_CAMAIF_OUTER_REPEAT_INF 0xFFFFU       /* Autonomous 65,535-loop 3D DMA */
 
 /* Storage & Audio LPCM ring interoperability addresses */
 #define A7R3_VMA_DMM_ALLOC           0x63D260C9UL  /* text_off 0x7600C8 */
@@ -64,20 +77,48 @@ extern "C" {
 #define A7R3_VMA_CODECA_START_LOG    0x63679A51UL  /* Reads [r6+4]=lpcm_start, [r6+8]=size */
 
 /* ============================================================================
- * 2. Plan-A 2.6K (2656 x 1536) 4KB-Aligned Stream Geometry
+ * 2. Plan-A 2.6K / 3.7K 4KB-Sector-Aligned Stream Geometry & Presets
  * ============================================================================ */
 
+#define A7R3_PAGE_ALIGN_BYTES        4096U
 #define A7R3_CRAW_WIDTH              2656U
 #define A7R3_CRAW_HEIGHT             1536U         /* 996 * 4096 B exact page alignment */
 #define A7R3_CRAW_ENC_TYPE           2U            /* 8 bit/px (1 Byte/px) Sony ARW2 */
 #define A7R3_CRAW_FRAME_BYTES        (A7R3_CRAW_WIDTH * A7R3_CRAW_HEIGHT) /* 4,079,616 B */
-#define A7R3_CRAW_RING_FRAMES        64U           /* 249.0 MiB ring (~2.67s @ 23.976p) */
+#define A7R3_CRAW_RING_FRAMES_DEFAULT 64U          /* 249.0 MiB ring (~2.67s @ 23.976p) */
+#define A7R3_CRAW_RING_FRAMES_COMPACT 32U          /* 124.5 MiB fallback ring */
 #define A7R3_CRAW_BATCH_FRAMES       8U            /* 31.125 MiB per FileWriteDirect call */
 #define A7R3_CRAW_HEADER_BYTES       4096U
 
 #define A7R3_AUDIO_SAMPLE_RATE       48000U        /* Native ProISP / XAVC LPCM rate */
 #define A7R3_AUDIO_CHANNELS          2U            /* Stereo interleaved L/R */
 #define A7R3_AUDIO_BITS              16U           /* S16LE PCM (192,000 Bytes/sec) */
+#define A7R3_AUDIO_BLOCK_ALIGN       4U            /* 2ch * 2B = 4 bytes/sample frame */
+#define A7R3_AUDIO_BYTE_RATE         192000U
+
+/* All 4 presets satisfy: (width % 32 == 0) && (height % 2 == 0) && ((width * height) % 4096 == 0) */
+typedef enum A7R3CrawPresetId {
+    A7R3_PRESET_26K_16_9_24P  = 0,  /* 2656x1536 @ 23.976p (996*4096 B/f,  97.81 MB/s, V60) */
+    A7R3_PRESET_26K_16_9_25P  = 1,  /* 2656x1536 @ 25.000p (996*4096 B/f, 101.99 MB/s, V60) */
+    A7R3_PRESET_26K_SCOPE_60P = 2,  /* 2656x1024 @ 59.940p (664*4096 B/f, 163.02 MB/s, V90) */
+    A7R3_PRESET_37K_SCOPE_24P = 3,  /* 3680x1536 @ 23.976p (1380*4096 B/f,135.52 MB/s, V90) */
+    A7R3_PRESET_COUNT         = 4
+} A7R3CrawPresetId;
+
+typedef struct A7R3CrawPresetDesc {
+    uint8_t     preset_id;
+    uint8_t     drive_mode;     /* IMX251 SgcParam driveMode (0x17 / 0x18 / 0x00) */
+    uint16_t    sensor_w;       /* Uncropped Port 5 input width */
+    uint16_t    sensor_h;       /* Uncropped Port 5 input height */
+    uint16_t    lcut_px;        /* CamRdc left horizontal crop (multiple of 8) */
+    uint16_t    rcut_px;        /* CamRdc right horizontal crop (multiple of 8) */
+    uint16_t    out_w;          /* Cropped RAW width (multiple of 32) */
+    uint16_t    out_h;          /* Cropped RAW height (even; out_w*out_h % 4096 == 0) */
+    uint32_t    frame_bytes;    /* Exact bytes per frame (multiple of 4096) */
+    uint32_t    fps_num;        /* 24000 / 25000 / 60000 */
+    uint32_t    fps_den;        /* 1001  / 1000  / 1001 */
+    const char *label;          /* Short human-readable label for Tab 7 Menu */
+} A7R3CrawPresetDesc;
 
 /* ============================================================================
  * 3. `A7R3CRAW` v1 4096-Byte Self-Contained File Header (Little-Endian)
@@ -89,8 +130,8 @@ typedef struct A7R3CrawHeaderV1 {
     char     magic[8];             /* +0x00: "A7R3CRAW" */
     uint32_t version;              /* +0x08: 1 */
     uint32_t enc_type;             /* +0x0C: 2 (Sony 8 bit/px ARW2 cRAW) */
-    uint16_t width;                /* +0x10: 2656 */
-    uint16_t height;               /* +0x12: 1536 */
+    uint16_t width;                /* +0x10: 2656 (or 3680) */
+    uint16_t height;               /* +0x12: 1536 (or 1024) */
     uint32_t frame_bytes;          /* +0x14: 4,079,616 (0x003E4000) */
     uint32_t fps_num;              /* +0x18: 24000 (or 25000 / 30000 / 60000) */
     uint32_t fps_den;              /* +0x1C: 1001  (or 1000) */
@@ -104,7 +145,7 @@ typedef struct A7R3CrawHeaderV1 {
     uint32_t audio_rate_hz;        /* +0x44: 48000 (0 if no companion .WAV) */
     uint16_t audio_channels;       /* +0x48: 2 */
     uint16_t audio_bits;           /* +0x4A: 16 */
-    uint32_t total_frames;         /* +0x4C: Recorded frame count (0 if streaming) */
+    uint32_t total_frames;         /* +0x4C: Recorded frame count (patched at stop) */
     uint8_t  reserved[4016];       /* +0x50..0xFFF: Pad to exact 4096B sector */
 } A7R3CrawHeaderV1;
 
@@ -137,28 +178,33 @@ _Static_assert(sizeof(A7R3WavHeader44)  == 44,   "A7R3WavHeader44 must be 44 byt
  *    (Placed in shared uncached RAM or LIRO tail cave PA 0x047EB200)
  * ============================================================================ */
 
+#define A7R3_RING_CTRL_MAGIC         0x43524157UL  /* "CRAW" */
+
 typedef enum A7R3RecState {
-    A7R3_REC_IDLE      = 0,
+    A7R3_REC_IDLE      = 0,  /* Disabled in Tab 7 menu; factory XAVC movie active */
     A7R3_REC_ARMED     = 1,  /* Enabled in Tab 7 menu; waiting for MOVIE button */
     A7R3_REC_STARTING  = 2,  /* Allocating Dmm 0x2B4 & writing 4KB A7R3CRAW header */
     A7R3_REC_RUNNING   = 3,  /* CamAif 0xffff 3D DMA active; consumer flushing 8f */
     A7R3_REC_STOPPING  = 4,  /* Draining remaining ring frames & patching WAV size */
-    A7R3_REC_ERROR     = 5   /* Overflow or media full; clean abort */
+    A7R3_REC_ERROR     = 5   /* Allocation or media error; clean abort */
 } A7R3RecState;
 
 typedef struct A7R3CrawRingCtrl {
     volatile uint32_t magic;            /* 0x43524157 ("CRAW") */
     volatile uint32_t state;            /* A7R3RecState */
+    uint32_t          preset_id;        /* A7R3CrawPresetId */
     uint32_t          ring_phys_base;   /* Uncached PA from Dmm 0x2B4 (4KB aligned) */
-    uint32_t          frame_bytes;      /* 4,079,616 (0x003E4000) */
-    uint32_t          ring_frames;      /* 64 */
+    uint32_t          frame_bytes;      /* e.g. 4,079,616 (0x003E4000) */
+    uint32_t          ring_frames;      /* 64 (default) or 32 (compact) */
     volatile uint32_t write_seq;        /* Incremented in Port 5 DFE_INT (0x0F) ISR */
     volatile uint32_t read_seq;         /* Incremented by FileWriteDirect writer task */
-    volatile uint32_t dropped_frames;   /* Non-zero if (write_seq - read_seq) > 64 */
+    volatile uint32_t written_frames;   /* Total frames committed to SD in current clip */
+    volatile uint32_t dropped_frames;   /* Skipped frames if SD stalled > ring_frames */
     uint32_t          lpcm_phys_base;   /* CODEC A audio_lpcm_start (+0x04) */
     uint32_t          lpcm_ring_bytes;  /* CODEC A audio_lpcm_size  (+0x08) */
     volatile uint32_t lpcm_write_off;   /* Updated via AUDIO_ENC_SET_LPCM_WP */
     volatile uint32_t lpcm_read_off;    /* Flushed to companion MOVxxxxx.WAV */
+    volatile uint32_t wav_data_bytes;   /* Total PCM bytes committed in current clip */
     uint32_t          clip_index;       /* Increments MOV00001.CRAW / MOV00001.WAV */
 } A7R3CrawRingCtrl;
 

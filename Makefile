@@ -1,0 +1,32 @@
+# Sony-A7R3-RAW-Video — Clean-Room C11 Recorder Core & HIL Simulator Makefile
+
+CC      ?= clang
+CFLAGS  := -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -Iinclude
+LDFLAGS := -lm
+
+BUILD_DIR := build
+HIL_BIN   := $(BUILD_DIR)/hil_camera_bench
+ARM_OBJ   := $(BUILD_DIR)/a7r3_craw_recorder_armv7.o
+
+.PHONY: all test armv7-check clean
+
+all: $(HIL_BIN) armv7-check
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+# 1. Host Hardware-in-the-Loop (HIL) camera simulator & unit test binary
+$(HIL_BIN): src/a7r3_craw_recorder.c tests/hil_camera_bench.c include/a7r3_craw_protocol.h include/a7r3_craw_recorder.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) src/a7r3_craw_recorder.c tests/hil_camera_bench.c -o $(HIL_BIN) $(LDFLAGS)
+
+# 2. Bare-metal ARMv7 Thumb-2 freestanding compilation check (Sony CXD90045 LIRO target ABI)
+armv7-check: src/a7r3_craw_recorder.c include/a7r3_craw_protocol.h include/a7r3_craw_recorder.h | $(BUILD_DIR)
+	$(CC) --target=thumbv7-none-eabi -mcpu=cortex-a9 -ffreestanding -fno-builtin \
+		-std=c11 -Os -Wall -Wextra -Werror -Wpedantic -Iinclude \
+		-c src/a7r3_craw_recorder.c -o $(ARM_OBJ)
+
+test: $(HIL_BIN)
+	./$(HIL_BIN) --self-test --out-dir $(BUILD_DIR)/selftest_tmp
+
+clean:
+	rm -rf $(BUILD_DIR) tools/lib_a7r3_arw2_dec.dylib tools/__pycache__

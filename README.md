@@ -5,7 +5,7 @@
 > **三句话看懂本项目（二期完整版）**：
 > 1. **做什么？** 绕过索尼 A7R3 原厂锁死的 8-bit 视频处理器，直接将传感器原始 **2.6K 12-bit 压缩 RAW 视频（`2656×1536` 全画幅宽、`97.81 MB/s`）+ `48kHz` 立体声同步录音** 写入普通 UHS-II V60/V90 SD 卡，同时保留屏幕取景与眼控自动对焦。
 > 2. **安全吗？（和刷机破解有什么区别？）** **100% 零刷机、零变砖风险**。利用我们新发现的单内核共享内存机制，所有功能仅在相机运行内存中临时加载，不改写任何机身闪存——**关机拔一下电池，100% 恢复原厂出厂状态**。
-> 3. **现在能体验什么？** 仓库内已包含完整的 **8 份芯片级逆向图纸**、**机内 C 语言共享协议头**，以及 **`100+ fps` 极速达芬奇转换工具**——现在就能用你拍的任意一张 A7R3 照片生成带同步音轨的 `.cinemadng` 视频包，直接拖进达芬奇调色！
+> 3. **现在能体验什么？** 仓库内已包含 **机内 C11 核心录制器源码（ARMv7 裸机编译仅 `7.3 KiB`）与原生菜单 API**、**硬件中断级仿真测试台（HIL Simulator）**、**全套 8 份芯片级逆向图纸** 以及 **`100+ fps` 极速达芬奇转换工具**——现在就能在电脑上跑通机内 C 引擎模拟录制并拖进达芬奇调色！
 
 ---
 
@@ -111,15 +111,20 @@ sequenceDiagram
 无需安装任何第三方 Python 库（macOS / Linux 自动调用系统 `clang`/`gcc -O3` 编译原生 C 解码核，Apple Silicon 实测 **`100+ fps`**）。准备任意一张你自己的 A7R3 **“已压缩 RAW (`.ARW`)”** 照片即可立刻体验：
 
 ```bash
-# 1. 从你的真实 A7R3 压缩 ARW 照片无损切出 24 帧硬件同款 encType=2 裸流 MOV00001.CRAW
-#    同时自动生成采样级对齐的 48kHz 16-bit 立体声 MOV00001.WAV（首帧自带 1kHz 同步打板“滴”声）
+# 方式 A：直接编译运行“机内 C11 录制器核心引擎 + 硬件中断仿真台”（同时自动校验 ARMv7 裸机目标码）
+make all test
+./build/hil_camera_bench \
+  --donor-arw /path/to/your/DSC00001.ARW \
+  --out-dir ./hil_out --frames 24
+
+# （或者方式 B：纯命令行快速模拟切片）
 python3 tools/a7r3_26k_craw_unpacker.py simulate \
   --donor-arw /path/to/your/DSC00001.ARW \
-  --output ./MOV00001.CRAW
+  --output ./hil_out/MOV00001.CRAW
 
 # 2. 约 0.23 秒极速解包为达芬奇 .cinemadng 14-bit 线性视频包，并自动塞入同步音轨 MOV00001.wav
 python3 tools/a7r3_26k_craw_unpacker.py unpack \
-  --input ./MOV00001.CRAW \
+  --input ./hil_out/MOV00001.CRAW \
   --output-dir ./MOV00001.cinemadng
 ```
 
@@ -134,7 +139,10 @@ python3 tools/a7r3_26k_craw_unpacker.py unpack \
 ### 核心代码与协议层（Gen-2 SDK）
 | 路径 | 说明 |
 | :--- | :--- |
+| [`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) | **机内 C11 录制器核心引擎源码**：零标准库依赖（`-ffreestanding`），实现 `CamRdc` 四档 4KB 对齐裁切、`64/32` 帧无锁零折断 SPSC 消费、掉帧保护与 `48kHz .WAV` 循环池落盘；编译为 ARMv7 Thumb-2 机器码仅 **`~7.3 KiB`**（不到 `LIRO` `875.7 KiB` 空闲区的 `1%`） |
+| [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h) | **平台抽象层 (`A7R3PlatformOps`) 与原生第 7 菜单页 (`Tab 7`) 控制 API**：提供待命开关、档位切换与实时 OSD 状态栏格式化 |
 | [`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h) | **跨端共享 C11 硬件协议头文件**：含 `v3.10` 全部核实物理/虚拟地址、`A7R3CrawHeaderV1` (4096B)、`A7R3WavHeader44` (44B) 与无锁 `A7R3CrawRingCtrl` |
+| [`tests/hil_camera_bench.c`](tests/hil_camera_bench.c) & [`Makefile`](Makefile) | **硬件中断级仿真测试台（HIL Simulator）**：在 Mac/Linux 内存模拟 `CamAif` 3D DMA、`0x0f` 帧中断、`ProISP` 音频环回绕、`ADMA2` 4KB 对齐强校验与极端卡顿恢复自检 |
 | [`tools/a7r3_26k_craw_unpacker.py`](tools/a7r3_26k_craw_unpacker.py) | **`100+ fps` 原生 C 加速转换套件**：支持 `A7R3CRAW` 流模拟、`48kHz WAV` 生成校验与达芬奇 `.cinemadng` 自动音画合包 |
 
 ### 二期核心工程蓝图（Pure-RAM cRAW、跨核桥与音画闭环）
