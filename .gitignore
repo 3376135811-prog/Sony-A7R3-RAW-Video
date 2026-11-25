@@ -1,0 +1,31 @@
+# Never commit copyrighted firmware images, object dumps, or raw media samples
+*.dmg
+*.bin
+*.o
+*.img
+*.elf
+*.so
+*.dylib
+*.dll
+
+# Raw camera & generated video test files
+*.ARW
+*.arw
+*.CRAW
+*.craw
+*.WAV
+*.wav
+*.dng
+*.DNG
+*.cinemadng/
+*.ppm
+*.png
+*.jpg
+*.jpeg
+*.heic
+*.json
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store

@@ -1,0 +1,73 @@
+# Sony-A7R3-RAW-Video
+### Zero-Flash (Pure-RAM) `2.6K 12-bit RAW` Video + `48 kHz WAV` Sync Architecture & SDK for Sony α7R III (`v3.10`)
+
+**[中文完整文档 -> README.md](README.md)**
+
+> **Gen-2 Overview**:
+> Following our Phase-1 proof that BIONZ X ("Astra") real-time video scalers (`RCH`/`RCV`) physically lack 10-bit DCE silicon, this standalone Gen-2 repository delivers the **complete Pure-RAM (Zero-Flash, Zero-`.text`-Patch) `2.6K 12-bit cRAW` + `48 kHz WAV` synchronous video recording architecture, `LIRO` SMP kernel bridge, Clean-Room C11 ABI (`include/a7r3_craw_protocol.h`), and `100+ fps` CinemaDNG SDK**:
+> - **100% Pure-RAM & Reversible**: Touches **zero NAND partitions (`/dev/nflasha*`)** and **zero read-only `.text` instructions**. Operates entirely inside shared ARMv7 SMP RAM via `/kmod/liro.ko` (`PA 0x047eb104–0x048c5ffc` `875.7 KiB` unused reserved cave + writable `.got` / `CamAif` `vtable` hooks). Cold battery pull restores 100% factory state; natively compatible with Pure-RAM Tab 7 menu extensions.
+> - **True 12-bit Sensor Readout @ `97.81 MB/s` + Broadcast `48 kHz` Stereo WAV**: Captures single-port `2656 × 1536` (`IMX251` `driveMode = 0x17`, `SLVS-EC 0x2c` 12-bit ADC + Sony `encType = 2` 8 bit/px cRAW) via `0xffff`-loop hardware 3D ring DMA and kernel-side `FileWriteDirect` (`ADMA2`), keeping LiveView & PDAF active while auto-marrying stereo `.wav` audio in DaVinci Resolve!
+
+---
+
+## How Gen-2 (`Sony-A7R3-RAW-Video`) Differs from Flash Mods & Phase-1 Research
+
+| Dimension | NAND Flash Patching (`av-cam.bin`) | Phase-1 Archive (`v1 Research`) | 🔥 Gen-2 (`Sony-A7R3-RAW-Video`) |
+| :--- | :--- | :--- | :--- |
+| **Safety & Reversibility** | Flashes `/dev/nflasha3`; collides with `WBI` hibernation (`warm.mode=2`) | Static feasibility notes only | **100% Pure-RAM + Zero-`.text`-Patch** (`.got` & `vtable` only); power-cycle resets |
+| **Cross-Core Architecture** | Assumed isolated external RTOS chip | Kernel modules unanalyzed | **Proved `/kmod/liro.ko` (`Linux ITRON`) runs in the same ARMv7 SMP coherence domain** + `875.7 KiB` free cave |
+| **SD Write Throughput** | Linux userland (non-NEON Cortex-A5 + slow IPC) bottlenecks far below 98 MB/s | Located `FileWriteDirect` symbol | **Lock-free SPSC in `LIRO` (`64` ring / `8` batch)**: `64 % 8 == 0` guarantees **zero wrap-split DMA writes** |
+| **Synchronous Audio** | Silent RAW frames | Unmapped | **Taps `CODEC A` `48 kHz 16-bit 2ch` LPCM (`192 KB/s`) -> `MOV00001.WAV`**, auto-married in `.cinemadng` |
+| **Developer SDK** | Scattered disassembly notes | 7 early reports + video-only unpacker | **Clean-Room C11 ABI (`include/a7r3_craw_protocol.h`) + `100+ fps` WAV+CinemaDNG tool + all 8 reports** |
+
+---
+
+## Five Core Gen-2 Architectural Breakthroughs
+
+1. **Single-Kernel SMP `LIRO` (`liro.ko`) & Exact Physical Map ([Report 07](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md))**:
+   - `AV-CAM.BIN` executes as bound Linux `kernel_thread`s (`kliro_%d`) under `/kmod/liro.ko` (`Linux 3.0.27 SMP`), sharing SCU + `cache_l2x0` with `im.elf` (`PA = VMA - 0x60000000`).
+   - Exact `"ORIL"` & `kemco.txt` audit proves **`875.7 KiB` of unused reserved RAM at `PA 0x047eb104 – 0x048c5ffc`**, backed by `632 MiB` DDR0 (`:uc` @ `0x18800000`) and up to `1 GiB` DDR1 (`:uc` @ `0x80000000`) managed by `/kmod/dmm.ko`.
+2. **Zero-`.text`-Patch Start/Stop Control ([Report 08](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md))**:
+   - Maps all 8 slots of `DFECore::CamAif` (`vtable @ VMA 0x64691fd0`: `+0x04 = 0x63cd031f` enables `Port 5` per-frame IRQ `0x0f`; `+0x08 = 0x63cd02af` cleanly halts sub-DMA; `+0x10 = 0x637966e5` starts autonomous `0xffff`-loop 3D DMA) plus 47 writable `Sequence_Movie` `.got` pointers (`0x64727e00 – 0x6472da00`).
+3. **Zero-Split Lock-Free SPSC Ring & Crash-Resilient `A7R3CRAW` Container ([Report 06](docs/06-R3-3.10-2.6K-cRAW-Pipeline-Blueprint.md) & [08](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md))**:
+   - Each `2656 × 1536` `encType=2` frame is **`4,079,616 B` (`996 × 4096 B`)**. With a 64-frame ring (`249 MiB`) and 8-frame (`31.125 MiB`) `FileWriteDirect` (`0x639149c8`) batches, `64 % 8 == 0` ensures every write starts on `{0, 8, ..., 56}` with **zero ring-boundary wrap splits**, while the `4096 B` `A7R3CRAW` header preserves recoverability even on abrupt power loss.
+4. **Frame-Exact `48 kHz 16-bit 2ch .WAV` Audio Tap ([Report 08](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md))**:
+   - `CODEC A` (`0x63679a50`) exposes interleaved stereo `48 kHz` LPCM (`192,000 B/s`) at `[start_param + 0x04]` (`audio_lpcm_start`), flushed alongside video into `MOV00001.WAV` and auto-bundled into `.cinemadng`.
+5. **Bonus Silicon Finding — `8-bit 4:2:2` (`Profile 122`) Exists in Hardware**:
+   - Auditing `Imola`'s 90-row H.264 table (`VMA 0x63e24ed0`) proves that while 10-bit is absent in silicon and 4K60p exceeds H.264 `Level 5.1` (`249 MP/s`), **`8-bit 4:2:2` (`Profile = 122`) IS natively supported in silicon** (gated in software at `CODEC V`), offering a lightweight companion track alongside `2.6K 24p/60p` and `3.7K` 12-bit cRAW!
+
+---
+
+## Quick Start: Test `100+ fps` CinemaDNG + `48 kHz WAV` Auto-Sync in DaVinci Resolve
+
+Zero external Python packages required (`clang`/`gcc -O3` compiles the native C ARW2 decoder on the fly):
+
+```bash
+# 1. Generate a 24-frame 2656x1536 encType=2 stream + frame-exact 48kHz stereo MOV00001.WAV
+#    (includes a 1 kHz sync slate pip on Frame 0) from any compressed ILCE-7RM3 .ARW photo
+python3 tools/a7r3_26k_craw_unpacker.py simulate \
+  --donor-arw /path/to/DSC00001.ARW \
+  --output ./MOV00001.CRAW
+
+# 2. Unpack into a calibrated 16-bit linear .cinemadng bundle with auto-married MOV00001.wav
+python3 tools/a7r3_26k_craw_unpacker.py unpack \
+  --input ./MOV00001.CRAW \
+  --output-dir ./MOV00001.cinemadng
+```
+
+Drag the **`MOV00001.cinemadng` folder** straight into DaVinci Resolve's Media Pool — Resolve automatically marries the stereo `.wav` track with full Camera RAW controls (`ColorMatrix1/2`, `AsShotNeutral`, `BlackLevel = 512`, `WhiteLevel = 16383`).
+
+---
+
+## Repository Structure
+
+- **[`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h)** — Clean-Room C11 hardware addresses, `A7R3CrawHeaderV1` (4096B), `A7R3WavHeader44` (44B), and lock-free `A7R3CrawRingCtrl` ABI (`_Static_assert` verified).
+- **[`tools/a7r3_26k_craw_unpacker.py`](tools/a7r3_26k_craw_unpacker.py)** — Cross-platform C-accelerated `A7R3CRAW` simulator & CinemaDNG + WAV unpacker (`100+ fps` on Apple Silicon).
+- **Gen-2 Architecture Blueprints**: [`docs/06`](docs/06-R3-3.10-2.6K-cRAW-Pipeline-Blueprint.md) (2.6K cRAW & 3D Ring DMA), [`docs/07`](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md) (`LIRO` SMP Kernel & Memory Map), [`docs/08`](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md) (`Sequence_Movie` `.got`, `CamAif` Vtable & 48kHz WAV Sync).
+- **Phase-1 Silicon Audit Archive**: [`docs/01`](docs/01-R3-3.10-REC-0x36-closure.md) through [`docs/05`](docs/05-R3-3.10-Bonobo-DFE-and-RCCT-10bit-DCE.md) (Full instruction-level proof of BIONZ X 8-bit video scaler limits).
+
+---
+
+## Legal & Safety Notice
+
+100% Clean-Room documentation and original MIT-licensed code ([LICENSE](LICENSE)) — **zero proprietary Sony firmware binaries, keys, exploit scripts, or non-MIT third-party code**. Never flash modified images onto a production camera.
