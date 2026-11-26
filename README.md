@@ -68,20 +68,20 @@ sequenceDiagram
     UI->>LIRO: 开启 Pure-RAM cRAW 模式 (A7R3_REC_ARMED)
     Note over UI,SD: 用户按下机身 MOVIE 键
     LIRO->>SD: 创建 MOV00001.CRAW (4096B 头) & MOV00001.WAV (44B 头)
-    LIRO->>DFE: 切 driveMode=0x17, 绑 Dmm 0x2b4 64帧环, 调 vtable+0x10 点火
+    LIRO->>DFE: 绑 Dmm 0x0321 (240MiB) 32帧 VSYNC 填充环, 调 vtable+0x00 点火
     Note over DFE: SYNC0 (2688x1529) 照常驱动屏幕监看与眼控对焦!
 
     loop 硬件全自动双环运行 (A7R3_REC_RUNNING)
-        DFE-->>LIRO: 每帧写完触发 DFE_INT 0x0f -> write_seq++ (零拷贝!)
+        DFE-->>LIRO: 零中断轮询 AifSubDma CurAddr (0x63CCF1A9) -> write_seq++
         AISP-->>LIRO: AUDIO_ENC_SET_LPCM_WP -> 更新 lpcm_write_off
-        alt (write_seq - read_seq) >= 8 (凑满 31.125 MiB 整块)
-            LIRO->>SD: FileWriteDirect 零折断刷入 8 帧 cRAW
+        alt (write_seq - read_seq) >= 8 (凑满 8 帧 4KB 对齐整块)
+            LIRO->>SD: SetDirectFileArea + Fsys_Write 物理 ADMA2 零折断刷入 8 帧
             LIRO->>SD: 顺带追加 ~64 KiB 同步立体声 LPCM 至 MOV00001.WAV
         end
     end
 
     Note over UI,SD: 用户再次按下 MOVIE 键停录
-    LIRO->>DFE: 调 CamAif vtable+0x08 停止 DMA & 调 +0x00 屏蔽中断
+    LIRO->>DFE: 调 CamAif vtable+0x04/+0x08 安全停机排空
     LIRO->>SD: 排空环内余数帧、回填总帧数与 WAV 头长度并安全关句柄
 ```
 
@@ -95,7 +95,7 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **🥇 2.6K 16:9 (`2656 × 1536`)** | `0x17` 原生 `2656×1542` | 仅裁 6 行光学黑边 | **100% 全画幅宽** | `23.976p` → **`97.81 MB/s`** | **绝对主力档**：4KB 严整对齐，主流 256G V60 卡无限连录 |
 | **⚡ 2.6K 60p 升格 (`2656 × 1022`)** | `0x26` 原生高速档 | 免裁切 | 全画幅 2.54:1 | `59.94p` → **`162.70 MB/s`** | 全画幅宽银幕 RAW 升格慢动作（需高速 UHS-II V90 卡） |
-| **🎬 3.7K 电影宽幅 (`3680 × 1536`)** | `0x00` 全幅 `4032×2277` | 左右各切 `176 px` | **1.04× 近全幅宽** | `23.976p` → **`135.52 MB/s`** | 2.39:1 变形宽银幕甜点，单张 V90 卡稳定持续写入 |
+| **🎬 3.7K 电影宽幅 (`3680 × 1536`)** | `0x00` 全幅 `4032×2277` | 左切 `192 px` / 右切 `160 px` (32B块对齐) | **1.04× 近全幅宽** | `23.976p` → **`135.52 MB/s`** | 2.39:1 变形宽银幕甜点，单张 V90 卡稳定持续写入 |
 | **3.2K 16:9 (`3200 × 1800`)** | `0x00` 全幅 `4032×2277` | 左右各切 `416 px` | 1.20× 微裁切 | `23.976p` → **`138.10 MB/s`** | 高分辨率 16:9 进阶档（UHS-II V90 卡） |
 
 ### 2. 附赠硅片发现：为什么传统 10-bit 死刑、4K60p 无望，但 `8-bit 4:2:2` 有戏？

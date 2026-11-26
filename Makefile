@@ -23,15 +23,16 @@ $(BUILD_DIR):
 $(HIL_BIN): src/a7r3_craw_recorder.c src/a7r3_platform_r3_v310.c tests/hil_camera_bench.c include/a7r3_craw_protocol.h include/a7r3_craw_recorder.h include/a7r3_platform_r3_v310.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) src/a7r3_craw_recorder.c src/a7r3_platform_r3_v310.c tests/hil_camera_bench.c -o $(HIL_BIN) $(LDFLAGS)
 
-# 2. Bare-metal ARMv7 Thumb-2 freestanding compilation check (Sony CXD90045 LIRO target ABI)
+# 2. Bare-metal ARMv7 Cortex-A9 Thumb-2 (-mthumb) freestanding compilation & ABI check
 armv7-check: src/a7r3_craw_recorder.c src/a7r3_platform_r3_v310.c include/a7r3_craw_protocol.h include/a7r3_craw_recorder.h include/a7r3_platform_r3_v310.h | $(BUILD_DIR)
-	$(CC) --target=thumbv7-none-eabi -mcpu=cortex-a9 -ffreestanding -fno-builtin \
+	$(CC) --target=armv7-none-eabi -mcpu=cortex-a9 -mthumb -fno-common -ffreestanding -fno-builtin \
 		-std=c11 -Os -Wall -Wextra -Werror -Wpedantic -Iinclude \
 		-c src/a7r3_craw_recorder.c -o $(ARM_OBJ)
-	$(CC) --target=thumbv7-none-eabi -mcpu=cortex-a9 -ffreestanding -fno-builtin \
+	$(CC) --target=armv7-none-eabi -mcpu=cortex-a9 -mthumb -fno-common -ffreestanding -fno-builtin \
 		-std=c11 -Os -Wall -Wextra -Werror -Wpedantic -Iinclude \
 		-c src/a7r3_platform_r3_v310.c -o $(PLAT_OBJ)
 	@(! nm $(ARM_OBJ) $(PLAT_OBJ) | grep -q "__aeabi_") || (echo "Unexpected libgcc dependency!" && exit 1)
+	@(! nm -u $(ARM_OBJ) | grep -q ".") || (echo "Unexpected undefined symbol in recorder!" && exit 1)
 
 test: $(HIL_BIN)
 	./$(HIL_BIN) --self-test --out-dir $(BUILD_DIR)/selftest_tmp

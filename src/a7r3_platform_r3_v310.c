@@ -1127,19 +1127,27 @@ A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons) {
         return step_rc;
     }
 
-    /* Drain remaining 1..7 tail frames after LIRO producer halted CamAif DMA */
+    /* Drain remaining tail frames in strict chronological order after LIRO halted CamAif DMA */
     const uint32_t ring_n    = ctrl->ring_frames;
     const uint32_t ring_mask = ring_n - 1U;
     const uint32_t fbytes    = ctrl->frame_bytes;
     const uint32_t ring_pa   = ctrl->ring_phys_base;
     uint32_t w   = V310_LOAD_ACQ(&ctrl->write_seq);
     uint32_t r   = V310_LOAD_ACQ(&ctrl->read_seq);
-    uint32_t rem = (w - r <= ring_n) ? (w - r) : 0U;
-    uint32_t wf  = V310_LOAD_ACQ(&ctrl->written_frames);
+    uint32_t rem = w - r;
+    if (rem > ring_n) {
+        uint32_t drop = rem - ring_n;
+        r += drop;
+        V310_STORE_REL(&ctrl->read_seq, r);
+        V310_STORE_REL(&ctrl->dropped_frames, V310_LOAD_ACQ(&ctrl->dropped_frames) + drop);
+        rem = ring_n;
+    }
+    uint32_t wf = V310_LOAD_ACQ(&ctrl->written_frames);
     if (ctrl->safe_max_frames > 0U && (wf + rem) > ctrl->safe_max_frames) {
         rem = (ctrl->safe_max_frames > wf) ? (ctrl->safe_max_frames - wf) : 0U;
     }
 
+    bool tail_io_err = false;
     if (rem > 0U && ring_pa != 0U) {
         uint32_t slot    = r & ring_mask;
         uint32_t first_n = (slot + rem <= ring_n) ? rem : (ring_n - slot);
@@ -1155,15 +1163,26 @@ A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons) {
                     (int32_t)(wrap_n * fbytes)) {
                     wf     += wrap_n;
                     done_n += wrap_n;
+                } else {
+                    tail_io_err = true;
                 }
             }
             V310_STORE_REL(&ctrl->written_frames, wf);
             V310_STORE_REL(&ctrl->read_seq, r + done_n);
+        } else {
+            tail_io_err = true;
         }
     }
 
-    (void)v310_consumer_drain_lpcm(cons);
+    if (v310_consumer_drain_lpcm(cons) != A7R3_OK) {
+        tail_io_err = true;
+    }
     v310_consumer_patch_and_close_files(cons);
+    if (tail_io_err) {
+        V310_STORE_REL(&ctrl->io_error_count, V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
+        V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
+        return A7R3_ERR_IO_WRITE;
+    }
     V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ARMED);
     return A7R3_OK;
 }

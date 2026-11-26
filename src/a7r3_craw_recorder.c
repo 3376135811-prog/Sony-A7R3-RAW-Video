@@ -832,11 +832,17 @@ A7R3Status a7r3_craw_on_rec_stop(A7R3CrawRecorder *rec) {
         return st;
     }
 
-    /* 3. Drain remaining 1..7 tail frames (respecting safe_max_frames ceiling) */
+    /* 3. Drain remaining 1..7 tail frames in strict chronological order */
     uint32_t w   = CRAW_LOAD_ACQ(&rec->ctrl.write_seq);
     uint32_t r   = CRAW_LOAD_ACQ(&rec->ctrl.read_seq);
     uint32_t rem = w - r;
     if (rem > rec->ctrl.ring_frames) {
+        /* Advance `r` past overwritten slots so tail frames stay strictly chronological! */
+        uint32_t drop = rem - rec->ctrl.ring_frames;
+        r += drop;
+        CRAW_STORE_REL(&rec->ctrl.read_seq, r);
+        CRAW_STORE_REL(&rec->ctrl.dropped_frames,
+                       CRAW_LOAD_ACQ(&rec->ctrl.dropped_frames) + drop);
         rem = rec->ctrl.ring_frames;
     }
     uint32_t cur_wf = CRAW_LOAD_ACQ(&rec->ctrl.written_frames);
