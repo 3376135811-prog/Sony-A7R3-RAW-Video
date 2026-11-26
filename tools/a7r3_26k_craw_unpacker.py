@@ -770,18 +770,24 @@ def bundle_or_salvage_sync_wav(wav_src: Path, dst_wav: Path) -> tuple[bool, bool
     if hdr44[:4] != b"RIFF" or hdr44[8:12] != b"WAVE" or hdr44[36:40] != b"data":
         return False, False
 
+    riff_decl = struct.unpack_from("<I", hdr44, 4)[0]
     decl_data = struct.unpack_from("<I", hdr44, 40)[0]
     actual_pcm = min(0xFFFF0000, (raw_sz - 44) & ~3)  # Exact 4-byte stereo S16LE sample frame multiple
     if actual_pcm < 4:
         return False, False
-    if (decl_data == 0 and actual_pcm > 0) or decl_data > actual_pcm:
-        riff_sz = min(0xFFFFFFFF, 36 + actual_pcm)
-        struct.pack_into("<I", hdr44, 4, riff_sz)
-        struct.pack_into("<I", hdr44, 40, actual_pcm)
+    # If `0 < decl_data <= actual_pcm`, honor the patched clip length (trimming any stale trailing
+    # bytes from an un-truncated older clip); otherwise salvage all `actual_pcm` bytes on disk.
+    target_pcm = (decl_data & ~3) if (0 < decl_data <= actual_pcm) else actual_pcm
+    if target_pcm < 4:
+        return False, False
+    expected_riff = min(0xFFFFFFFF, 36 + target_pcm)
+    if decl_data != target_pcm or riff_decl != expected_riff or raw_sz != 44 + target_pcm:
+        struct.pack_into("<I", hdr44, 4, expected_riff)
+        struct.pack_into("<I", hdr44, 40, target_pcm)
         with open(wav_src, "rb") as rf, open(dst_wav, "wb") as wf:
             wf.write(hdr44)
             rf.seek(44)
-            rem = actual_pcm
+            rem = target_pcm
             while rem > 0:
                 chunk = rf.read(min(1024 * 1024, rem))
                 if not chunk:

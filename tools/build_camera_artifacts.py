@@ -593,7 +593,7 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
         shndx = 4
         raw_addr = svma & ~1
         for m_i, (mname, _mt, _mf, mvma, msz) in enumerate(out_sec_meta):
-            if mvma <= raw_addr < mvma + max(1, msz):
+            if msz > 0 and mvma <= raw_addr < mvma + msz:
                 shndx = m_i + 1
                 break
         noff = strtab.add(name)
@@ -747,7 +747,7 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
                 else:
                     raise ValueError(f"Unsupported external relocation {rel.r_type} on {sym.name}")
             elif rel.r_type == R_ARM_GOT_PREL:
-                key = ("def", o_i, sym.name if sym.st_bind in (STB_GLOBAL, STB_WEAK) else f"{o_i}:{sym.idx}")
+                key = ("def", 0, sym.name) if sym.st_bind in (STB_GLOBAL, STB_WEAK) else ("def", o_i, f"{o_i}:{sym.idx}")
                 if key not in got_keys:
                     got_keys.append(key)
 
@@ -962,7 +962,7 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
                 if sym.st_shndx == SHN_UNDEF and sym.name not in def_globals:
                     key = ("ext", 0, sym.name)
                 else:
-                    key = ("def", o_i, sym.name if sym.st_bind in (STB_GLOBAL, STB_WEAK) else f"{o_i}:{sym.idx}")
+                    key = ("def", 0, sym.name) if sym.st_bind in (STB_GLOBAL, STB_WEAK) else ("def", o_i, f"{o_i}:{sym.idx}")
                 addend = struct.unpack_from("<i", tsec.data, rel.r_offset)[0]
                 val = (got_key_vma[key] + addend - P) & 0xFFFFFFFF
                 struct.pack_into("<I", tsec.data, rel.r_offset, val)

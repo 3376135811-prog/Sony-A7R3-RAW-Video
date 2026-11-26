@@ -1652,6 +1652,25 @@ static void v310_fill_wav_hdr44(A7R3WavHeader44 *wh, uint32_t data_bytes) {
     wh->data_bytes      = data_bytes;
 }
 
+/* Flush active `.CRW` handle (binding PrFILE2 thread context) and drop ALL `16 KiB` PrFILE2
+ * data cache pages (`[vol + 0x705c]`) via `pf2_sync(drv, 1) -> PFCACHE_FreeAllCaches(vol)`!
+ * Prevents `PFCACHE_WriteDataNumSectorAndFreeIfNeeded` (`0x327E0`) from executing
+ * `pf_memcpy(cache_page, direct_token_0x00000001 + off, len)` -> instant `SIGSEGV`! */
+static void v310_consumer_drop_prfile_cache(const A7R3LinuxConsumer *cons) {
+    if (!cons) {
+        return;
+    }
+    if (cons->craw_hndl && cons->fsys.fsys_flush) {
+        (void)cons->fsys.fsys_flush(cons->craw_hndl);
+    }
+    /* `PFVOL_GetVolumeFromDrvChar` (`0x4C07C`) strictly accepts `'A'..'F'` (`cmp r0, #5`)! */
+    if (cons->fsys.pf2_sync &&
+        cons->media_dir[0] >= 'A' && cons->media_dir[0] <= 'F' &&
+        cons->media_dir[1] == ':') {
+        (void)cons->fsys.pf2_sync((int32_t)(uint8_t)cons->media_dir[0], 1);
+    }
+}
+
 static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
     A7R3CrawRingCtrl *ctrl = cons->shared_ctrl;
     const uint32_t ring_sz = (ctrl ? V310_LOAD_ACQ(&ctrl->lpcm_ring_bytes) : 0U) &
@@ -1675,6 +1694,7 @@ static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
         return A7R3_OK;
     }
     uint32_t max_add = (kMaxWavBytes - cur_wav) & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
+    uint32_t wrote_b = 0U;
 
     if (wp > rp) {
         uint32_t chunk = wp - rp;
@@ -1683,6 +1703,7 @@ static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
             cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va + rp, chunk) != (int32_t)chunk) {
             return A7R3_ERR_IO_WRITE;
         }
+        wrote_b = chunk;
         V310_STORE_REL(&ctrl->wav_data_bytes, cur_wav + chunk);
     } else {
         uint32_t tail_b = ring_sz - rp;
@@ -1697,9 +1718,16 @@ static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
             cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va, w2) != (int32_t)w2) {
             return A7R3_ERR_IO_WRITE;
         }
-        V310_STORE_REL(&ctrl->wav_data_bytes, cur_wav + w1 + w2);
+        wrote_b = w1 + w2;
+        V310_STORE_REL(&ctrl->wav_data_bytes, cur_wav + wrote_b);
     }
     V310_STORE_REL(&ctrl->lpcm_read_off, wp);
+    /* On small-cluster (`< 16 KiB`) FAT32 SD cards, a sub-sector `.WAV` write (`PFSEC_WriteData`)
+     * populates a `16 KiB` PrFILE2 data cache page that can overlap a neighbor `.CRW` cluster!
+     * Drop the PrFILE2 data cache immediately so the next `ADMA2` direct token never hits `pf_memcpy`! */
+    if (wrote_b > 0U && cons->sd_cluster_bytes > 0U && cons->sd_cluster_bytes < 16384U) {
+        v310_consumer_drop_prfile_cache(cons);
+    }
     return A7R3_OK;
 }
 
@@ -1760,7 +1788,7 @@ bool a7r3_calc_fsys_space_bytes(const A7R3FsysFreeSpace *fs,
     return true;
 }
 
-static bool v310_has_sd_free_reserve(const A7R3LinuxConsumer *cons) {
+static bool v310_has_sd_free_reserve(A7R3LinuxConsumer *cons) {
     if (!cons->fsys.get_free_space || cons->media_dir[0] < 'A' ||
         cons->media_dir[0] > 'Z' || cons->media_dir[1] != ':') {
         return true;
@@ -1775,6 +1803,7 @@ static bool v310_has_sd_free_reserve(const A7R3LinuxConsumer *cons) {
     if (!a7r3_calc_fsys_space_bytes(&info, &free_b, &total_b)) {
         return true;
     }
+    cons->sd_cluster_bytes = info.bytes_per_sector * info.sectors_per_cluster;
     return free_b >= A7R3_SD_MIN_FREE_RESERVE_BYTES;
 }
 
@@ -1859,6 +1888,7 @@ static A7R3Status v310_consumer_rollover_segment(A7R3LinuxConsumer *cons,
         cons->craw_hndl = NULL;
         return A7R3_ERR_IO_WRITE;
     }
+    v310_consumer_drop_prfile_cache(cons);
     return A7R3_OK;
 }
 
@@ -2174,6 +2204,10 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         (void)v310_udivmod32(raw_off, lpcm_bytes, &init_wp);
         V310_STORE_REL(&ctrl->lpcm_read_off, init_wp & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U));
     }
+
+    /* Flush headers & free ALL resident `16 KiB` PrFILE2 data cache pages (`pf2_sync(drv, 1)`)
+     * BEFORE the first synthetic direct-IO token (`0x00000001`) enters `Fsys_Write`! */
+    v310_consumer_drop_prfile_cache(cons);
 
     /* Reset ONLY Consumer Cache Line 1 (+0x40..+0x7F)!
      * Clear ONLY `CMD_START_REC` so any `CMD_STOP_REC`, `CMD_DISARM`, or power-switch

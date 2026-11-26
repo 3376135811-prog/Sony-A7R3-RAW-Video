@@ -104,6 +104,12 @@ typedef int32_t  (*a7r3_fsys_close_fn)(void *hndl);
  *   - `Fsys_GetFreeSpace(drive_letter, out_info40)` returns `0` when `'A'..'Z'` is mounted & ready! */
 typedef int32_t  (*a7r3_fsys_get_drive_letter_fn)(const char *dev_path);
 typedef int32_t  (*a7r3_fsys_get_free_space_fn)(int32_t drive_letter, void *out_info40);
+/* Verified `libInfraFsys.so @ 0x2D38C` (`pf2_sync -> PFVOL_sync @ 0x4DB0C`):
+ *   `pf2_sync(drv_char, 1)` flushes dirty FAT/data caches and calls `PFCACHE_FreeAllCaches(vol)`
+ *   (`0x4DF8A -> 0x4E0A8`), guaranteeing zero resident `16 KiB` PrFILE2 data cache pages overlap
+ *   subsequent `ADMA2` direct-token (`0x00000001`) writes in `PFCACHE_WriteDataNumSectorAndFreeIfNeeded`!
+ *   Caller MUST restrict `drv_char` to `'A'..'F'` (`PFVOL_GetVolumeFromDrvChar @ 0x4C07C: cmp r0, #5`). */
+typedef int32_t  (*a7r3_pf2_sync_fn)(int32_t drv_char, int32_t free_caches);
 typedef int32_t  (*a7r3_mcmn_set_direct_area_fn)(uint32_t total_bytes,
                                                  uint32_t align_bytes,
                                                  const A7R3FsysDirectArea *area_list,
@@ -121,9 +127,10 @@ typedef struct A7R3InfraFsysSymtab {
     a7r3_fsys_close_fn             fsys_close;
     a7r3_mcmn_set_direct_area_fn   set_direct_area;
     a7r3_mcmn_clear_direct_area_fn clear_direct_area;
-    /* Optional dynamic PrFILE2 drive discovery (`NULL`-safe for host tests) */
+    /* Optional dynamic PrFILE2 drive discovery & cache-drop (`NULL`-safe for host tests) */
     a7r3_fsys_get_drive_letter_fn  get_drive_letter;
     a7r3_fsys_get_free_space_fn    get_free_space;
+    a7r3_pf2_sync_fn               pf2_sync;
 } A7R3InfraFsysSymtab;
 
 /* Optional `LIRO` kernel symbol override table (NULL on real ARMv7 hardware -> uses verified
@@ -362,6 +369,7 @@ typedef struct A7R3LinuxConsumer {
     uint32_t            seg_index;        /* Current segment index (`0` = `.CRW`, `1..99` = `.Cxx`) */
     uint32_t            seg_first_frame;  /* Global clip frame index at start of active segment */
     uint32_t            seg_written_frames;/* Frames written into active `.CRW/.Cxx` segment */
+    uint32_t            sd_cluster_bytes; /* Cached SD cluster size from `Fsys_GetFreeSpace` (0 if unknown) */
     char                media_dir[224];   /* Dynamic PrFILE2 drive ("A:".."Z:") or host dir */
     char                craw_path[256];
     char                wav_path[256];

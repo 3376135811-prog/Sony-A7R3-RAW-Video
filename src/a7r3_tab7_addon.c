@@ -668,6 +668,7 @@ A7R3Status a7r3_tab7_addon_resolve_camera_fsys(A7R3InfraFsysSymtab *out_syms) {
     TAB7_LOAD_FN(out_syms->clear_direct_area, a7r3_mcmn_clear_direct_area_fn,"mcmn_buf_ClearDirectFileArea");
     TAB7_LOAD_FN(out_syms->get_drive_letter,  a7r3_fsys_get_drive_letter_fn, "Fsys_GetDriveLetter");
     TAB7_LOAD_FN(out_syms->get_free_space,    a7r3_fsys_get_free_space_fn,   "Fsys_GetFreeSpace");
+    TAB7_LOAD_FN(out_syms->pf2_sync,          a7r3_pf2_sync_fn,              "pf2_sync");
 
     if (!out_syms->fsys_open || !out_syms->fsys_write || !out_syms->fsys_close ||
         !out_syms->set_direct_area || !out_syms->clear_direct_area) {
@@ -908,11 +909,20 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
             A7R3Status wst = a7r3_tab7_addon_worker_step(addon, NULL);
             if (wst != A7R3_OK) {
                 TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+                if (TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
+                    a7r3_linux_consumer_abort_salvage(&addon->consumer);
+                    TAB7_STORE_REL(&addon->clip_open, 0U);
+                }
+                TAB7_STORE_REL(&addon->rec_requested, 0U);
                 return wst;
             }
         }
         uint32_t prod_st = TAB7_LOAD_ACQ(&addon->ctrl->state);
         if (prod_st == (uint32_t)A7R3_REC_QUARANTINED || prod_st == (uint32_t)A7R3_REC_ERROR) {
+            if (!has_bg_worker && TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
+                a7r3_linux_consumer_abort_salvage(&addon->consumer);
+                TAB7_STORE_REL(&addon->clip_open, 0U);
+            }
             if (TAB7_LOAD_ACQ(&addon->ctrl->host_cmd) == (uint32_t)A7R3_CMD_START_REC) {
                 TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_NONE);
             }
@@ -952,6 +962,11 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
         }
         uint32_t prod_st = TAB7_LOAD_ACQ(&addon->ctrl->state);
         if (prod_st == (uint32_t)A7R3_REC_QUARANTINED) {
+            if (!has_bg_worker && TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
+                a7r3_linux_consumer_abort_salvage(&addon->consumer);
+                TAB7_STORE_REL(&addon->clip_open, 0U);
+            }
+            TAB7_STORE_REL(&addon->rec_requested, 0U);
             return A7R3_ERR_HW_START;
         }
         if (prod_st == (uint32_t)A7R3_REC_ARMED &&
@@ -961,6 +976,12 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
         }
         tab7_sleep_1ms();
         ++stop_waited;
+    }
+    /* Never leak open SD handles (`clip_open == 1`) if `LIRO` failed to reach `ARMED` before timeout! */
+    if (!has_bg_worker && TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
+        a7r3_linux_consumer_abort_salvage(&addon->consumer);
+        TAB7_STORE_REL(&addon->clip_open,     0U);
+        TAB7_STORE_REL(&addon->rec_requested, 0U);
     }
 
     if (out_report) {

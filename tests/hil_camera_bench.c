@@ -405,6 +405,11 @@ typedef struct MockInfraFsysState {
     uint32_t inject_cmd_mid_open;
     bool     override_c_free_clusters;
     uint32_t c_free_clusters;
+    uint32_t override_c_spc;
+    uint32_t last_open_mode;
+    uint32_t pf2_sync_free_calls;
+    bool     prfile_data_cache_dirty;
+    uint32_t direct_cache_hazard_hits;
     uint32_t seek_unaligned_errors;
     char     prfile_drive_dir[224];
     int32_t  mock_slot1_drive;
@@ -445,20 +450,38 @@ static int32_t mock_fsys_get_free_space(int32_t drive_letter, void *out_info40) 
         fs->free_clusters       = free_cl;
         fs->free_block_clusters = free_cl;
         fs->bytes_per_sector    = 512U;
-        fs->sectors_per_cluster = 256U;
+        fs->sectors_per_cluster = (g_mock_fsys.override_c_spc > 0U) ? g_mock_fsys.override_c_spc : 256U;
         fs->bytes_per_dirent    = 32U;
         return 0;
     }
     return -1;
 }
 
+static int32_t mock_pf2_sync(int32_t drv_char, int32_t free_caches) {
+    /* Replicate `PFVOL_GetVolumeFromDrvChar` (`'A'..'F'` bound @ 0x4C07C) & `PFVOL_sync(drv, 1)`! */
+    if (drv_char < 'A' || drv_char > 'F') {
+        return -1;
+    }
+    if (free_caches == 1) {
+        g_mock_fsys.pf2_sync_free_calls++;
+        g_mock_fsys.prfile_data_cache_dirty = false;
+    }
+    return 0;
+}
+
 static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) {
-    if (g_mock_fsys.fail_open || !path || !out_hndl || mode != A7R3_FSYS_OPEN_MODE_CREATE_RW) return -1;
+    if (g_mock_fsys.fail_open || !path || !out_hndl ||
+        (mode != A7R3_FSYS_OPEN_MODE_CREATE_RW && mode != 0x06U)) return -1;
     if (g_mock_fsys.fail_open_after_calls > 0U &&
         g_mock_fsys.open_calls >= g_mock_fsys.fail_open_after_calls) {
         return -1;
     }
     g_mock_fsys.open_calls++;
+    g_mock_fsys.last_open_mode = mode;
+    if ((mode & 0x08U) != 0U) {
+        /* Truncating/reclaiming prior clusters can leave stale 16 KiB PrFILE2 cache pages until `pf2_sync(drv, 1)`! */
+        g_mock_fsys.prfile_data_cache_dirty = true;
+    }
     if (g_mock_fsys.inject_stop_mid_open) {
         /* Simulate user double-tapping STOP while `im.elf` is blocked inside exFAT `Fsys_Open`! */
         g_mock_fsys.inject_stop_mid_open = false;
@@ -493,7 +516,9 @@ static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) 
         }
     }
     if (slot < 0) return -1;
-    int fd = open(host_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    /* Replicate real `libInfraFsys.so` `Fsys_Open`: ONLY `mode & 0x08` (`"w+"`) truncates existing files! */
+    int oflags = O_CREAT | O_WRONLY | (((mode & 0x08U) != 0U) ? O_TRUNC : 0);
+    int fd = open(host_path, oflags, 0644);
     if (fd < 0) return -1;
     g_mock_fsys.fds[slot] = fd;
     *out_hndl             = &g_mock_fsys.fds[slot];
@@ -553,6 +578,9 @@ static int32_t mock_fsys_write(void *hndl, const void *buf, uint32_t bytes) {
     if (fd < 0) return -1;
     if (buf == (void *)(uintptr_t)0x20000001UL) {
         if (!g_mock_fsys.direct_active || bytes != g_mock_fsys.direct_bytes) return -1;
+        if (g_mock_fsys.prfile_data_cache_dirty) {
+            g_mock_fsys.direct_cache_hazard_hits++;
+        }
         if (g_mock_fsys.fail_after_adma2_batches > 0U &&
             g_mock_fsys.adma2_batches >= g_mock_fsys.fail_after_adma2_batches) {
             return -1;
@@ -570,6 +598,11 @@ static int32_t mock_fsys_write(void *hndl, const void *buf, uint32_t bytes) {
         }
         g_mock_fsys.adma2_batches++;
         return total_w;
+    }
+    /* Sub-sector writes (`< 512 B` or non-512B multiple, e.g. 44B `.WAV` header/PCM) hit
+     * `PFSEC_WriteData` and populate a `16 KiB` PrFILE2 data cache page in `[vol + 0x705c]`! */
+    if ((bytes & 511U) != 0U) {
+        g_mock_fsys.prfile_data_cache_dirty = true;
     }
     return (int32_t)write(fd, buf, bytes);
 }
@@ -3198,6 +3231,163 @@ static int run_self_tests(const char *tmp_dir) {
         free(backing25);
     }
     printf("  [PASS] Test 25: cave_boot_init context preservation + tick error unlock + O_SYNC magic & >64B cmdline\n");
+
+    /* --- Test 26: `Fsys_Open` `0x0E` ("w+") Truncation + `pf2_sync` 16KB Cache Drop + Stage 3 Timeout Salvage --- */
+    {
+        if (A7R3_FSYS_OPEN_MODE_CREATE_RW != 0x0000000EUL) {
+            fprintf(stderr, "FAIL: Test 26 A7R3_FSYS_OPEN_MODE_CREATE_RW must be 0x0E ('w+')!\n");
+            return 1;
+        }
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+        g_mock_fsys.override_c_spc   = 16U; /* 512 * 16 = 8 KiB small-cluster FAT32 (< 16 KiB PrFILE2 cache page!) */
+
+        const uint32_t kPool160M_26  = 160U * 1024U * 1024U;
+        uint8_t *backing26           = (uint8_t *)calloc(1U, kPool160M_26);
+        uint8_t *lpcm26              = (uint8_t *)calloc(1U, 65536U);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_26;
+        g_mock_liro.pool_backing     = backing26;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_26;
+        g_mock_fsys.ddr1_backing     = backing26;
+
+        /* 26.1: Pre-plant huge stale Session #1 `MOV00001.CRW` & `MOV00001.WAV` on SD card! */
+        char stale_crw[256], stale_wav[256], seg1_c01[256];
+        snprintf(stale_crw, sizeof(stale_crw), "%s/MOV00001.CRW", tmp_dir);
+        snprintf(stale_wav, sizeof(stale_wav), "%s/MOV00001.WAV", tmp_dir);
+        snprintf(seg1_c01,  sizeof(seg1_c01),  "%s/MOV00001.C01", tmp_dir);
+        {
+            uint8_t *junk = (uint8_t *)malloc(128U * 1024U);
+            memset(junk, 0xA5, 128U * 1024U);
+            FILE *fc = fopen(stale_crw, "wb");
+            if (fc) {
+                for (int k = 0; k < 200; ++k) fwrite(junk, 1U, 128U * 1024U, fc); /* 25 MiB stale Session #1 CRW! */
+                fclose(fc);
+            }
+            FILE *fw = fopen(stale_wav, "wb");
+            if (fw) {
+                fwrite(junk, 1U, 65536U, fw); /* 64 KiB stale Session #1 WAV! */
+                fclose(fw);
+            }
+            free(junk);
+        }
+
+        const A7R3InfraFsysSymtab fsys_t26 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+
+        A7R3R3V310TargetCtx ctx26;
+        memset(&ctx26, 0, sizeof(ctx26));
+        (void)a7r3_liro_producer_bind_symtab(&ctx26, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx26, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index      = 0U; /* Pure-RAM battery-pull reset -> overwrites MOV00001! */
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 65536U;
+        g_a7r3_shared_ring_ctrl.lpcm_write_off  = 0U;
+
+        A7R3LinuxConsumer cons26;
+        (void)a7r3_linux_consumer_init(&cons26, &g_a7r3_shared_ring_ctrl, &fsys_t26, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_linux_consumer_attach_lpcm(&cons26, lpcm26);
+        a7r3_linux_consumer_set_spanning(&cons26, true);
+
+        if (a7r3_liro_producer_start(&ctx26, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 26.1 producer_start failed!\n");
+            return 1;
+        }
+        g_a7r3_shared_ring_ctrl.safe_max_frames = 8U; /* Trigger 1 rollover to `.C01` + 2nd ADMA2 batch! */
+        if (a7r3_linux_consumer_open_clip(&cons26, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 26.1 open_clip failed!\n");
+            return 1;
+        }
+        /* Step 10 frames (1x 8f batch + `.WAV` write + `.C01` rollover + 2f tail) on 8 KiB small-cluster FAT32! */
+        for (uint32_t fn = 0U; fn < 10U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, kPool160M_26);
+            (void)a7r3_liro_producer_sync_dma(&ctx26, &g_a7r3_shared_ring_ctrl);
+            g_a7r3_shared_ring_ctrl.lpcm_write_off = (g_a7r3_shared_ring_ctrl.lpcm_write_off + 260U) % 65536U;
+            if (a7r3_linux_consumer_step(&cons26, NULL) != A7R3_OK) {
+                fprintf(stderr, "FAIL: Test 26.2 consumer_step failed at frame %u!\n", fn);
+                return 1;
+            }
+        }
+        a7r3_liro_producer_stop_dma(&ctx26, &g_a7r3_shared_ring_ctrl);
+        if (a7r3_linux_consumer_close_clip(&cons26) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 26.2 close_clip failed!\n");
+            return 1;
+        }
+        a7r3_liro_producer_release_ring(&ctx26, &g_a7r3_shared_ring_ctrl);
+
+        /* Verify exact truncated `.WAV` size (ZERO stale 64 KiB Session #1 tail!) & ZERO PrFILE2 cache hazards! */
+        struct stat st_wav26;
+        struct stat st_crw26;
+        if (stat(stale_wav, &st_wav26) != 0 || (uint64_t)st_wav26.st_size != (44ULL + 10ULL * 260ULL) ||
+            stat(stale_crw, &st_crw26) != 0 || (uint64_t)st_crw26.st_size != (4096ULL + 8ULL * A7R3_CRAW_HW_SLOT_26K_BYTES) ||
+            g_mock_fsys.last_open_mode != 0x0EU ||
+            g_mock_fsys.pf2_sync_free_calls < 3U ||
+            g_mock_fsys.direct_cache_hazard_hits != 0U) {
+            fprintf(stderr,
+                    "FAIL: Test 26.1/26.2 trunc or pf2_sync cache guard failed (wav=%llu crw=%llu syncs=%u hazards=%u)!\n",
+                    (unsigned long long)st_wav26.st_size, (unsigned long long)st_crw26.st_size,
+                    g_mock_fsys.pf2_sync_free_calls, g_mock_fsys.direct_cache_hazard_hits);
+            return 1;
+        }
+        unlink(stale_crw); unlink(stale_wav); unlink(seg1_c01);
+
+        /* 26.3: Stage 3 stop-timeout handle salvage when `!has_bg_worker` (`LIRO` stuck in `RUNNING`)! */
+        A7R3Tab7Addon addon26;
+        (void)a7r3_tab7_addon_init(&addon26, &g_a7r3_shared_ring_ctrl, &fsys_t26, lpcm26, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_tab7_set_value(&addon26, A7R3_TAB7_PROC_ENABLE, 1);
+        g_a7r3_shared_ring_ctrl.clip_index = 27U;
+        if (a7r3_liro_producer_start(&ctx26, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 26.3 producer_start failed!\n");
+            return 1;
+        }
+        /* Open clip via worker_step (no bg worker), then call Stage 3 while LIRO stays stuck in RUNNING! */
+        addon26.rec_requested = 1U;
+        (void)a7r3_tab7_addon_worker_step(&addon26, NULL);
+        if (addon26.clip_open == 0U || addon26.consumer.craw_hndl == NULL) {
+            fprintf(stderr, "FAIL: Test 26.3 expected clip_open==1 before timeout!\n");
+            return 1;
+        }
+        A7R3BringupStageReport rep26;
+        /* Call Stage 3 with short 10ms timeout -> LIRO never acknowledges STOP -> MUST close handles & clear clip_open! */
+        A7R3Status st26_3 = a7r3_bringup_stage3_short_clip(&addon26, 999U, 10U, &rep26);
+        int open_fd_leaks = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (g_mock_fsys.fds[i] >= 0) open_fd_leaks++;
+        }
+        a7r3_liro_producer_stop_dma(&ctx26, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_release_ring(&ctx26, &g_a7r3_shared_ring_ctrl);
+        /* Verify Stage 1 works immediately after Stage 3 timeout (proves zero lockout!) */
+        A7R3BringupStageReport stg1_after;
+        A7R3Status s1_rc = a7r3_bringup_stage1_sd_4k_check(&addon26, &stg1_after);
+        char p28_crw[256], p28_wav[256], p_t4k[256];
+        snprintf(p28_crw, sizeof(p28_crw), "%s/MOV00028.CRW", tmp_dir);
+        snprintf(p28_wav, sizeof(p28_wav), "%s/MOV00028.WAV", tmp_dir);
+        snprintf(p_t4k,   sizeof(p_t4k),   "%s/TEST4K.BIN",   tmp_dir);
+        unlink(p28_crw); unlink(p28_wav); unlink(p_t4k);
+        if (st26_3 != A7R3_ERR_IO_WRITE || addon26.clip_open != 0U || addon26.rec_requested != 0U ||
+            addon26.consumer.craw_hndl != NULL || addon26.consumer.wav_hndl != NULL ||
+            open_fd_leaks != 0 || s1_rc != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 26.3 Stage 3 timeout leaked handles/lockout (st=%d open=%u req=%u leaks=%d s1=%d)!\n",
+                    (int)st26_3, addon26.clip_open, addon26.rec_requested, open_fd_leaks, (int)s1_rc);
+            return 1;
+        }
+        free(lpcm26);
+        free(backing26);
+    }
+    printf("  [PASS] Test 26: Fsys_Open 0x0E ('w+') trunc + pf2_sync 16KB cache drop + Stage 3 timeout salvage\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

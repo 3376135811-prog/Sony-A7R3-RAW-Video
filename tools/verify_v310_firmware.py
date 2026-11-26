@@ -582,12 +582,33 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
         assert struct.unpack_from("<2H", fsys_so, fsys_info["vma_to_foff"](0x28B14)) == (0xFB02, 0xF803)  # mul r8, r2, r3
         assert struct.unpack_from("<2H", fsys_so, fsys_info["vma_to_foff"](0x28B20)) == (0xFBA8, 0x890E)  # umull r8, r9, r8, lr
 
+        # Verify `Fsys_Open` `tbh` table @ `0x1C1CE`: `mode = 0x0E` (`r3 = 0x0C`) -> `0x1C4AA` (`"w+"`),
+        # whereas `0x06` (`r3 = 0x04`) -> `0x1C5AA` (`"r+"` no-truncation)!
+        tbh_foff = fsys_info["vma_to_foff"](0x1C1CE)
+        tbh_04 = struct.unpack_from("<H", fsys_so, tbh_foff + 4 * 2)[0]
+        tbh_0c = struct.unpack_from("<H", fsys_so, tbh_foff + 12 * 2)[0]
+        assert 0x1C1CE + 2 * tbh_04 == 0x1C5AA, f"Fsys_Open case 0x04 target mismatch: {hex(0x1C1CE + 2 * tbh_04)}"
+        assert 0x1C1CE + 2 * tbh_0c == 0x1C4AA, f"Fsys_Open case 0x0C target mismatch: {hex(0x1C1CE + 2 * tbh_0c)}"
+        mode_tbl_foff = fsys_info["vma_to_foff"](0x6C04C)
+        wplus_vma = struct.unpack_from("<I", fsys_so, mode_tbl_foff + 4)[0]
+        assert _read_cstr(fsys_so, fsys_info["vma_to_foff"](wplus_vma)) == "w+", "Fsys_Open mode_tbl[1] != 'w+'"
+
+        # Verify `pf2_sync` export (`0x2D38C`), `PFVOL_sync @ 0x4DF8A` (`cmp.w r9, #1` -> `PFCACHE_FreeAllCaches`),
+        # and `PFVOL_GetVolumeFromDrvChar @ 0x4C07C` (`cmp r0, #5` -> valid drives `'A'..'F'`)!
+        assert "pf2_sync" in fsys_info["defined_syms"], "Missing pf2_sync export in libInfraFsys.so!"
+        assert struct.unpack_from("<2H", fsys_so, fsys_info["vma_to_foff"](0x4DF8A)) == (0xF1B9, 0x0F01), (
+            "PFVOL_sync flag==1 FreeAllCaches branch opcode mismatch!"
+        )
+        assert struct.unpack_from("<H", fsys_so, fsys_info["vma_to_foff"](0x4C07C))[0] == 0x2805, (
+            "PFVOL_GetVolumeFromDrvChar 'A'..'F' (cmp r0, #5) bound mismatch!"
+        )
+
         # Verify `mcmn_buf_SetDirectFileArea @ 0xA0F8` (512 MiB cap) & `@ 0xA14E` (8-area scatter-gather limit)
         assert struct.unpack_from("<2H", mcmn_so, mcmn_info["vma_to_foff"](0xA0F8)) == (0xF1B0, 0x5F00)
         assert struct.unpack_from("<2H", mcmn_so, mcmn_info["vma_to_foff"](0xA14E)) == (0xF1B9, 0x0F08)
         print(
             "  [PASS] nflasha15 (libInfraFsys.so & libInfraMediaCommon.so): "
-            "FSYS_FREE_SPACE 40B cluster/sector ABI, Fsys_Seek strd & 8-area ADMA2 verified!"
+            "Fsys_Open 0x0E ('w+') trunc, pf2_sync FreeAllCaches, FSYS_FREE_SPACE 40B, Fsys_Seek strd & 8-area ADMA2 verified!"
         )
 
 

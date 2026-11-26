@@ -212,7 +212,12 @@ extern "C" {
 #define A7R3_CRAW_FILE_EXT             ".CRW"        /* Strict 8.3 short extension for Fsys_Open */
 #define A7R3_CRAW_LEGACY_EXT           ".CRAW"       /* Accepted by desktop unpacker for compat  */
 #define A7R3_WAV_FILE_EXT              ".WAV"        /* Strict 8.3 companion 48kHz audio         */
-#define A7R3_FSYS_OPEN_MODE_CREATE_RW  0x00000006UL  /* Verified in Fsys_WriteDirectFile @ 0x1CD38 */
+/* Verified in `libInfraFsys.so` `Fsys_Open @ 0x1C1CA..0x1C500` & mode table `0x6C04C`:
+ *   - `0x06` (`WRITE|CREATE`) opens existing files with `"r+"` (NO truncation -> leaves stale
+ *     Session #1 bytes at EOF after a Pure-RAM battery-pull `clip_index=0` reset!).
+ *   - `0x0E` (`WRITE|CREATE|TRUNC`) selects `mode_tbl[1] = "w+"` @ `0x1C4AA`, creating if
+ *     missing AND truncating pre-existing clips cleanly to 0 bytes! */
+#define A7R3_FSYS_OPEN_MODE_CREATE_RW  0x0000000EUL  /* WRITE(0x2)|CREATE(0x4)|TRUNC(0x8) -> "w+" */
 #define A7R3_MCMN_MAX_DIRECT_BYTES     0x20000000UL  /* 512 MiB cap enforced @ libInfraMediaCommon 0xA0F8 */
 #define A7R3_MCMN_MAX_DIRECT_AREAS     8U            /* Max scatter-gather extents @ 0xA152 (`cmp.w r9,#8`) */
 #define A7R3_MAX_SPANNED_SEGMENTS      100U          /* `.CRW` (0) + `.C01`..`.C99` (1..99) = 375 GiB max take */
