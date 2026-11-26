@@ -586,6 +586,11 @@ int a7r3_studio_init(const char *out_dir) {
 
 int a7r3_studio_load_arw(const char *arw_path) {
     if (!g_initialized || !arw_path) return -1;
+    if (g_studio.rec.ctrl.state == (uint32_t)A7R3_REC_STARTING ||
+        g_studio.rec.ctrl.state == (uint32_t)A7R3_REC_RUNNING  ||
+        g_studio.rec.ctrl.state == (uint32_t)A7R3_REC_STOPPING) {
+        return -9; /* Never free/swap scene_arw2_strip while simulated DMA is active! */
+    }
     FILE *fp = fopen(arw_path, "rb");
     if (!fp) return -2;
 
@@ -666,6 +671,23 @@ int a7r3_studio_load_arw(const char *arw_path) {
         slen < w * h || slen > (256UL * 1024UL * 1024UL)) {
         fclose(fp);
         return -6;
+    }
+    /* Sanitize corrupt/fuzzed ARW curve, black/white levels & WB gains before preview math */
+    if (!(meta.y_knots_7010[0] > 0U &&
+          meta.y_knots_7010[0] <= meta.y_knots_7010[1] &&
+          meta.y_knots_7010[1] <= meta.y_knots_7010[2] &&
+          meta.y_knots_7010[2] <= meta.y_knots_7010[3] &&
+          meta.y_knots_7010[3] < 16380U)) {
+        A7R3ClipCameraMeta def_m;
+        a7r3_craw_default_camera_meta(&def_m);
+        memcpy(meta.y_knots_7010, def_m.y_knots_7010, sizeof(meta.y_knots_7010));
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (meta.black_level[k] >= 16000U) meta.black_level[k] = 512U;
+        if (meta.wb_rggb[k] <= 0)          meta.wb_rggb[k]     = 1024;
+    }
+    if (meta.white_level <= (uint32_t)meta.black_level[0] || meta.white_level > 65535U) {
+        meta.white_level = 16383U;
     }
 
     uint8_t *strip = (uint8_t *)malloc(slen);
@@ -871,7 +893,7 @@ void a7r3_studio_get_telemetry(A7R3StudioTelemetry *out) {
     out->ring_frames    = g_studio.rec.ctrl.ring_frames;
     out->write_seq      = g_studio.rec.ctrl.write_seq;
     out->read_seq       = g_studio.rec.ctrl.read_seq;
-    out->ring_occupancy = (out->write_seq >= out->read_seq) ? (out->write_seq - out->read_seq) : 0U;
+    out->ring_occupancy = out->write_seq - out->read_seq;
     out->written_frames = g_studio.rec.ctrl.written_frames;
     out->dropped_frames = g_studio.rec.ctrl.dropped_frames;
     out->wav_samples    = g_studio.rec.ctrl.wav_data_bytes / 4U;

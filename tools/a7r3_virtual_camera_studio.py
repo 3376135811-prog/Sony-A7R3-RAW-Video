@@ -365,8 +365,11 @@ def run_self_test(donor_arw: Path = None) -> int:
         tel0 = eng.get_telemetry_dict()
         assert tel0["osd_line"].startswith("cRAW "), f"Unexpected OSD: {tel0['osd_line']}"
 
-        # Record 16 frames on V90 speed (zero drops)
+        # Record 16 frames on V90 speed (zero drops) + verify mid-recording ARW hot-swap is rejected!
         assert eng.rec_toggle() == 0
+        assert not eng.load_uploaded_arw("mid_rec_reject.ARW", b"II*\x00" + b"\x00" * 128), (
+            "Expected mid-recording ARW load to be rejected safely!"
+        )
         for _ in range(16):
             eng.step_once()
         assert eng.rec_toggle() == 0

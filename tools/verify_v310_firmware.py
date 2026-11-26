@@ -165,6 +165,13 @@ def verify_built_artifacts(build_dir: Path) -> None:
         off = (fn_vma & ~1) - 0x647EC000
         assert 0x1000 <= off < len(cave_raw), f"{nm} ({hex(fn_vma)}) outside cave image!"
 
+    # Verify naked ARMv7 Thumb-2 hook trampoline preserves 8B stack (`push {r0-r4,lr}` = 0xB51F) & tail-calls `bx r12` (0x4760)!
+    hook_off = (hook_vma & ~1) - 0x647EC000
+    hook_hws = struct.unpack_from("<14H", cave_raw, hook_off)
+    assert hook_hws[0] == 0xB51F and 0x4760 in hook_hws, (
+        f"Unexpected hook trampoline opcodes at {hex(hook_vma)}: {[hex(x) for x in hook_hws]}"
+    )
+
     # 2. Audit `a7r3_craw_tab7_ram.so`
     so_raw = so_path.read_bytes()
     info = parse_elf32_dynamic_info(so_raw)

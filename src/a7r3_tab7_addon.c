@@ -898,7 +898,8 @@ A7R3Tab7Addon *a7r3_craw_addon_instance(void) {
 }
 
 A7R3Status a7r3_craw_addon_boot_singleton(void) {
-    if (TAB7_LOAD_ACQ(&g_a7r3_singleton_ready) != 0U) {
+    if (TAB7_LOAD_ACQ(&g_a7r3_singleton_ready) != 0U ||
+        TAB7_LOAD_ACQ(&g_a7r3_tab7_singleton.worker_running) != 0U) {
         return A7R3_OK;
     }
     A7R3Status st = a7r3_tab7_addon_init_camera_ram(&g_a7r3_tab7_singleton);

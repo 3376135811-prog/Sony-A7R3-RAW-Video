@@ -400,6 +400,7 @@ typedef struct MockInfraFsysState {
     uint32_t fail_after_adma2_batches;
     bool     fail_open;
     bool     inject_stop_mid_open;
+    uint32_t inject_cmd_mid_open;
     char     prfile_drive_dir[224];
     int32_t  mock_slot1_drive;
 } MockInfraFsysState;
@@ -443,6 +444,11 @@ static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) 
         __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_STOP_REC, __ATOMIC_RELEASE);
         struct timespec ts = { 0, 2000000L }; /* 2 ms slow exFAT open window */
         nanosleep(&ts, NULL);
+    }
+    if (g_mock_fsys.inject_cmd_mid_open != 0U) {
+        uint32_t icmd = g_mock_fsys.inject_cmd_mid_open;
+        g_mock_fsys.inject_cmd_mid_open = 0U;
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, icmd, __ATOMIC_RELEASE);
     }
     char translated[512];
     const char *host_path = path;
@@ -2471,6 +2477,82 @@ static int run_self_tests(const char *tmp_dir) {
         free(g_mock_liro.pool_backing);
     }
     printf("  [PASS] Test 19: 2-pass red-team chaos (2.6K u32 wrap + lazy .C02 + rollover fault + 2x Stage 3 & 8.3 wrap)\n");
+
+    /* --- Test 20: 3-Round Full-Repo Audit (Mid-Fsys_Open STANDBY_INACT + DDR1 Odd-Size LPCM Sync) --- */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const uint32_t kPool160M_20  = 160U * 1024U * 1024U;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_20;
+        g_mock_liro.pool_backing     = (uint8_t *)calloc(1U, kPool160M_20);
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_20;
+        g_mock_fsys.ddr1_backing     = g_mock_liro.pool_backing;
+        uint8_t *lpcm20              = (uint8_t *)calloc(1U, 32768U);
+
+        A7R3LiroKernelSymtab syms20 = liro_syms;
+        syms20.query_lpcm_ring      = mock_liro_query_lpcm_ring;
+
+        A7R3R3V310TargetCtx ctx20;
+        memset(&ctx20, 0, sizeof(ctx20));
+        (void)a7r3_liro_producer_bind_symtab(&ctx20, &syms20);
+        (void)a7r3_liro_producer_init(&ctx20, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index = 20U;
+
+        /* 20.1: High `DDR1 PA >= 0x80000000` + odd/unaligned `lpcm_ring_bytes = 32771` (`32768 + 3`)!
+         * Prove producer masks `32771 -> 32768` BEFORE modulus so producer & consumer agree 100%! */
+        g_mock_liro.mock_lpcm_pa    = 0x80E80000UL;
+        g_mock_liro.mock_lpcm_bytes = 32771U;
+        g_mock_liro.mock_lpcm_wp    = 0x80E80000UL + 32770U;
+
+        A7R3Tab7Addon addon20;
+        (void)a7r3_tab7_addon_init(&addon20, &g_a7r3_shared_ring_ctrl, &fsys_t13, lpcm20, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_tab7_set_value(&addon20, A7R3_TAB7_PROC_ENABLE, 1);
+        (void)a7r3_tab7_on_movie_rec_button(&addon20, NULL);
+        a7r3_liro_producer_tick(&ctx20, &g_a7r3_shared_ring_ctrl);
+
+        if (g_a7r3_shared_ring_ctrl.lpcm_ring_bytes != 32768U ||
+            g_a7r3_shared_ring_ctrl.lpcm_write_off != 0U) {
+            fprintf(stderr, "FAIL: Test 20.1 odd-size DDR1 LPCM modulus mismatch (sz=%u wp=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.lpcm_ring_bytes, g_a7r3_shared_ring_ctrl.lpcm_write_off);
+            return 1;
+        }
+
+        /* 20.2: Physical power-switch `CMD_STANDBY_INACT` arriving mid-`Fsys_Open`!
+         * Prove `open_clip` preserves `CMD_STANDBY_INACT` (never overwrites with `CMD_NONE`),
+         * and cooperative `LIRO` + `im.elf` ticks halt DMA, close files & release DMM to `IDLE`! */
+        g_mock_fsys.inject_cmd_mid_open = (uint32_t)A7R3_CMD_STANDBY_INACT;
+        if (a7r3_tab7_addon_worker_step(&addon20, NULL) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.host_cmd != (uint32_t)A7R3_CMD_STANDBY_INACT) {
+            fprintf(stderr, "FAIL: Test 20.2 open_clip swallowed CMD_STANDBY_INACT (cmd=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.host_cmd);
+            return 1;
+        }
+        /* Tick 1 (`LIRO`): halts CamAif DMA (`STOPPING`), waits for consumer to close files */
+        a7r3_liro_producer_tick(&ctx20, &g_a7r3_shared_ring_ctrl);
+        /* Step (`im.elf`): closes `MOV00021.CRW/.WAV` and sets `consumer_ack_st = ARMED` */
+        (void)a7r3_tab7_addon_worker_step(&addon20, NULL);
+        /* Tick 2 (`LIRO`): releases DMM pool and transitions cleanly to `A7R3_REC_IDLE`! */
+        a7r3_liro_producer_tick(&ctx20, &g_a7r3_shared_ring_ctrl);
+
+        char c21[256];
+        snprintf(c21, sizeof(c21), "%s/MOV00021.CRW", tmp_dir); unlink(c21);
+        snprintf(c21, sizeof(c21), "%s/MOV00021.WAV", tmp_dir); unlink(c21);
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_IDLE ||
+            addon20.clip_open || ctx20.dmm_allocated || g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 20.2 mid-open STANDBY_INACT teardown failed (st=%u open=%d dmm=%d)!\n",
+                    g_a7r3_shared_ring_ctrl.state, (int)addon20.clip_open, (int)ctx20.dmm_allocated);
+            return 1;
+        }
+        free(lpcm20);
+        free(g_mock_liro.pool_backing);
+    }
+    printf("  [PASS] Test 20: Mid-Fsys_Open STANDBY_INACT preservation + DDR1 odd-size WriteLpcm0 modulus sync\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

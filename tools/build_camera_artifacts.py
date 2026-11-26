@@ -905,6 +905,7 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
             # +0x00: Thumb-2 interworking veneer `bx pc; nop` (`0x4778, 0x46c0` — identical to `libObj.so`)
             struct.pack_into("<HH", plt_buf, slot_off, 0x4778, 0x46C0)
             delta = g_slot_vma - (arm_vma + 8)
+            assert 0 <= delta < (1 << 28), f"PLT delta out of 28-bit positive range: {hex(delta)}"
             w0 = 0xE28FC600 | ((delta >> 20) & 0xFF)
             w1 = 0xE28CCA00 | ((delta >> 12) & 0xFF)
             w2 = 0xE5BCF000 | (delta & 0xFFF)
@@ -1181,7 +1182,11 @@ def check_zero_forbidden_insns(objdump: str, binary_paths: list[Path]) -> None:
         [objdump, "-d", "--section=.text", "--mcpu=cortex-a9"] + [str(p) for p in binary_paths],
         text=True,
     )
-    forbidden = ("vmov", "vldr", "vstr", "vpush", "vpop", "vadd", "vmul", "udiv", "sdiv", "ldrex", "strex")
+    forbidden = (
+        "vmov", "vldr", "vstr", "vpush", "vpop", "vld", "vst",
+        "vadd", "vsub", "vmul", "vdiv", "vcmp", "vcvt", "vmrs", "vmsr", "vneg", "vabs",
+        "udiv", "sdiv", "ldrex", "strex",
+    )
     for line in dis.splitlines():
         if "<unknown>" in line:
             raise AssertionError(f"Undecoded <unknown> instruction in .text of {binary_paths}: {line}")

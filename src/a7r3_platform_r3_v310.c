@@ -771,22 +771,26 @@ static bool r3v310_sync_live_lpcm_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRi
                     const a7r3_liro_virt_to_phys_fn va_to_pa =
                         (a7r3_liro_virt_to_phys_fn)(uintptr_t)A7R3_VMA_LIRO_VA_TO_PHYS;
                     ring_pa = va_to_pa((const void *)(uintptr_t)base_val);
-                    if (wp_raw >= base_val && wp_raw < base_val + ring_sz) {
+                    if (wp_raw >= base_val && (wp_raw - base_val) < ring_sz) {
                         wp_raw -= base_val;
                     }
                 } else {
                     ring_pa = base_val;
-                    if (wp_raw >= ring_pa && wp_raw < ring_pa + ring_sz) {
+                    if (wp_raw >= ring_pa && (wp_raw - ring_pa) < ring_sz) {
                         wp_raw -= ring_pa;
                     }
                 }
-                got_live = (ring_pa != 0U && ring_sz >= A7R3_AUDIO_BLOCK_ALIGN);
+                got_live = (ring_pa != 0U &&
+                            ring_sz >= A7R3_AUDIO_BLOCK_ALIGN &&
+                            ring_sz <= (16U * 1024U * 1024U));
             }
         }
 #endif
     }
 
-    if (!got_live || ring_pa == 0U || ring_sz < A7R3_AUDIO_BLOCK_ALIGN) {
+    ring_sz &= ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
+    if (!got_live || ring_pa == 0U || (ring_pa & (A7R3_AUDIO_BLOCK_ALIGN - 1U)) != 0U ||
+        ring_sz < A7R3_AUDIO_BLOCK_ALIGN || ring_sz > (16U * 1024U * 1024U)) {
         return false;
     }
     uint32_t wp_mod = 0U;
@@ -1192,6 +1196,36 @@ static void v310_flush_slot_cacheline(const volatile uintptr_t *slot_va) {
 #endif
 }
 
+#if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD) && !defined(__PIC__) && !defined(__pic__)
+static __attribute__((used, noinline)) uintptr_t v310_tick_and_fetch_orig(void) {
+    a7r3_r3v310_cave_periodic_tick();
+    return V310_LOAD_ACQ(&g_a7r3_hooked_orig_fn);
+}
+
+/* True zero-frame ARMv7 Thumb-2 tail-call trampoline:
+ * Pushes 6 regs (24B -> exact 8B AAPCS stack alignment), runs `cave_periodic_tick()`,
+ * restores exact entry `r0..r3`, `r4`, `sp`, and `lr`, and jumps via `bx r12` so
+ * 5th+ stack arguments AND 64-bit `r0:r1` return values pass through 100% intact! */
+__attribute__((naked))
+uintptr_t a7r3_r3v310_hooked_slot_passthrough(__attribute__((unused)) uintptr_t a0,
+                                              __attribute__((unused)) uintptr_t a1,
+                                              __attribute__((unused)) uintptr_t a2,
+                                              __attribute__((unused)) uintptr_t a3) {
+    __asm__ volatile(
+        "push {r0, r1, r2, r3, r4, lr}\n\t"
+        "bl v310_tick_and_fetch_orig\n\t"
+        "mov r12, r0\n\t"
+        "cmp r12, #0\n\t"
+        "beq 1f\n\t"
+        "pop {r0, r1, r2, r3, r4, lr}\n\t"
+        "bx r12\n\t"
+        "1:\n\t"
+        "pop {r0, r1, r2, r3, r4, lr}\n\t"
+        "movs r0, #0\n\t"
+        "bx lr\n\t"
+    );
+}
+#else
 uintptr_t a7r3_r3v310_hooked_slot_passthrough(uintptr_t a0, uintptr_t a1,
                                               uintptr_t a2, uintptr_t a3) {
     a7r3_r3v310_cave_periodic_tick();
@@ -1202,6 +1236,7 @@ uintptr_t a7r3_r3v310_hooked_slot_passthrough(uintptr_t a0, uintptr_t a1,
     const a7r3_generic_4arg_fn fn = (a7r3_generic_4arg_fn)orig;
     return fn(a0, a1, a2, a3);
 }
+#endif
 
 A7R3Status a7r3_liro_install_verified_tick_slot(volatile uintptr_t *writable_fn_slot,
                                                 uintptr_t expected_orig_fn) {
@@ -1980,8 +2015,9 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     }
 
     /* Reset ONLY Consumer Cache Line 1 (+0x40..+0x7F)!
-     * Preserve `CMD_STOP_REC` if user already pressed STOP during slow exFAT `Fsys_Open`! */
-    if (V310_LOAD_ACQ(&ctrl->host_cmd) != (uint32_t)A7R3_CMD_STOP_REC &&
+     * Clear ONLY `CMD_START_REC` so any `CMD_STOP_REC`, `CMD_DISARM`, or power-switch
+     * `CMD_STANDBY_INACT` arriving during slow exFAT `Fsys_Open` is NEVER lost! */
+    if (V310_LOAD_ACQ(&ctrl->host_cmd) == (uint32_t)A7R3_CMD_START_REC &&
         V310_LOAD_ACQ(&ctrl->state) == (uint32_t)A7R3_REC_RUNNING) {
         V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_NONE);
     }

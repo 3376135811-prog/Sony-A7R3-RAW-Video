@@ -694,12 +694,18 @@ def cmd_simulate(args):
 
     src_w, src_h = meta["width"], meta["height"]
     out_w, out_h = args.width, args.height
-    if out_w % 32 != 0 or out_h % 2 != 0:
-        raise ValueError("Width must be a multiple of 32 (RDC block) and height must be even (Bayer pair).")
+    if args.frames <= 0:
+        raise ValueError("Frame count (--frames) must be >= 1.")
+    if out_w <= 0 or out_h <= 0 or out_w % 32 != 0 or out_h % 2 != 0:
+        raise ValueError("Width must be a positive multiple of 32 (RDC block) and height must be positive even.")
+    if out_w > src_w or out_h > src_h:
+        raise ValueError(f"Requested crop {out_w}x{out_h} exceeds donor ARW dimensions {src_w}x{src_h}.")
 
     with open(arw_path, "rb") as f:
         f.seek(meta["strip_offset"])
         full_strip = memoryview(f.read(meta["strip_byte_count"]))
+    if len(full_strip) < src_w * src_h:
+        raise ValueError(f"Donor ARW strip truncated ({len(full_strip)} B < {src_w * src_h} B).")
 
     out_craw = Path(args.output)
     out_craw.parent.mkdir(parents=True, exist_ok=True)
@@ -842,9 +848,12 @@ def cmd_unpack(args):
     shutter_den = int(meta.get("shutter_den", 48))
     start_tc_frame = int(meta.get("first_frame_idx", 0))
     y_knots = meta.get("y_knots_7010", DEFAULT_Y_KNOTS)
-    black_level = meta.get("black_level", DEFAULT_BLACK_LEVEL)
+    raw_bl = meta.get("black_level", DEFAULT_BLACK_LEVEL)
+    black_level = [int(x) for x in raw_bl] if len(raw_bl) == 4 else list(DEFAULT_BLACK_LEVEL)
+    if any(b < 0 or b >= 16000 for b in black_level):
+        black_level = list(DEFAULT_BLACK_LEVEL)
     white_level = int(meta.get("white_level", DEFAULT_WHITE_LEVEL))
-    if white_level <= max(black_level):
+    if white_level <= max(black_level) or white_level > 65535:
         white_level = DEFAULT_WHITE_LEVEL
     wb_rggb = tuple(int(x) for x in meta.get("wb_rggb", DEFAULT_WB_RGGB))
     if len(wb_rggb) != 4 or any(x <= 0 for x in wb_rggb):

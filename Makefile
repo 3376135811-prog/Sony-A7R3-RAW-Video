@@ -44,7 +44,8 @@ armv7-check: src/a7r3_craw_recorder.c src/a7r3_platform_r3_v310.c src/a7r3_tab7_
 	$(CC) $(ARM_CFLAGS) -fPIC -c src/a7r3_tab7_addon.c -o $(TAB7_OBJ)
 	@(! nm $(ARM_OBJ) $(PLAT_OBJ) $(TAB7_OBJ) | grep -qE "__aeabi_|\$$a\b") || (echo "Unexpected libgcc or ARM32 instruction!" && exit 1)
 	@(! nm -u $(ARM_OBJ) | grep -q ".") || (echo "Unexpected undefined symbol in recorder!" && exit 1)
-	@(! xcrun llvm-objdump -d $(ARM_OBJ) $(PLAT_OBJ) $(TAB7_OBJ) | grep -qiE "\b(ldrex|strex|udiv|sdiv|vmov|vldr|vstr|vpush|vpop|vld|vst|vadd|vsub|vmul)\b") || (echo "Forbidden NEON/VFP/LDREX/DIV instruction in target object!" && exit 1)
+	@OBJDUMP_BIN="$$(command -v llvm-objdump || xcrun -f llvm-objdump)"; \
+	  (! "$$OBJDUMP_BIN" -d --mcpu=cortex-a9 $(ARM_OBJ) $(PLAT_OBJ) $(TAB7_OBJ) | grep -qiE "<unknown>|\b(ldrex|strex|udiv|sdiv|vmov|vldr|vstr|vpush|vpop|vld|vst|vadd|vsub|vmul|vdiv|vcmp|vcvt|vmrs|vmsr)\b") || (echo "Forbidden NEON/VFP/LDREX/DIV/<unknown> instruction in target object!" && exit 1)
 
 test: $(HIL_BIN) verify-fw
 	./$(HIL_BIN) --self-test --out-dir $(BUILD_DIR)/selftest_tmp
