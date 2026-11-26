@@ -124,6 +124,26 @@ A7R3Status  a7r3_tab7_on_movie_rec_button(A7R3Tab7Addon *addon, const A7R3ClipCa
 /* Handle physical `ON/OFF` standby (`INACT`): safely stops clip & notifies `LIRO` to release DMM */
 void        a7r3_tab7_on_power_inact(A7R3Tab7Addon *addon);
 
+/* ============================================================================
+ * 5. Standalone `.so` Process-Local Singleton & One-Line Drop-In C Exports
+ *    When `/tmp_bt/craw_arm` is present inside `im.elf`, the ELF `INIT_ARRAY`
+ *    constructor auto-initializes `g_a7r3_tab7_singleton` in `/tmp_bt` RAM!
+ * ============================================================================ */
+
+#define A7R3_PURE_RAM_GATE_FILE "/tmp_bt/craw_arm"
+
+A7R3Tab7Addon *a7r3_craw_addon_instance(void);
+A7R3Status     a7r3_craw_addon_boot_singleton(void);
+A7R3Status     a7r3_craw_addon_shutdown_singleton(void);
+
+int32_t        a7r3_craw_addon_tab7_owns(uint32_t proc_id);
+int32_t        a7r3_craw_addon_tab7_get(uint32_t proc_id);
+int32_t        a7r3_craw_addon_tab7_set(uint32_t proc_id, int32_t val);
+int32_t        a7r3_craw_addon_tab7_gray(uint32_t proc_id);
+const char    *a7r3_craw_addon_tab7_label(uint32_t synth_res_id);
+A7R3Status     a7r3_craw_addon_on_rec_key(const A7R3ClipCameraMeta *meta);
+void           a7r3_craw_addon_on_standby(void);
+
 #ifdef __cplusplus
 }
 #endif

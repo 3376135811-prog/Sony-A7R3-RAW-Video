@@ -319,6 +319,7 @@ void a7r3_tab7_on_power_inact(A7R3Tab7Addon *addon) {
  * cross-builds need ZERO external ARM Linux header sysroot! */
 extern void *dlsym(void *handle, const char *symbol);
 extern int   open(const char *pathname, int flags, ...);
+extern int   read(int fd, void *buf, size_t count);
 extern int   close(int fd);
 extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
 extern int   munmap(void *addr, size_t length);
@@ -502,3 +503,98 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
     addon->mapped_page_bytes = A7R3_PAGE_ALIGN_BYTES;
     return A7R3_OK;
 }
+
+/* ============================================================================
+ * 4. Process-Local Singleton & Safe `im.elf` `/tmp_bt/craw_arm` Constructor
+ * ============================================================================ */
+
+static A7R3Tab7Addon g_a7r3_tab7_singleton;
+static volatile uint32_t g_a7r3_singleton_ready;
+
+A7R3Tab7Addon *a7r3_craw_addon_instance(void) {
+    return &g_a7r3_tab7_singleton;
+}
+
+A7R3Status a7r3_craw_addon_boot_singleton(void) {
+    if (TAB7_LOAD_ACQ(&g_a7r3_singleton_ready) != 0U) {
+        return A7R3_OK;
+    }
+    A7R3Status st = a7r3_tab7_addon_init_camera_ram(&g_a7r3_tab7_singleton);
+    if (st != A7R3_OK) {
+        return st;
+    }
+    st = a7r3_tab7_addon_start_worker(&g_a7r3_tab7_singleton);
+    if (st != A7R3_OK) {
+        (void)a7r3_tab7_addon_stop_and_join(&g_a7r3_tab7_singleton);
+        return st;
+    }
+    TAB7_STORE_REL(&g_a7r3_singleton_ready, 1U);
+    return A7R3_OK;
+}
+
+A7R3Status a7r3_craw_addon_shutdown_singleton(void) {
+    TAB7_STORE_REL(&g_a7r3_singleton_ready, 0U);
+    return a7r3_tab7_addon_stop_and_join(&g_a7r3_tab7_singleton);
+}
+
+int32_t a7r3_craw_addon_tab7_owns(uint32_t proc_id) {
+    return a7r3_tab7_owns_proc_id(proc_id) ? 1 : 0;
+}
+
+int32_t a7r3_craw_addon_tab7_get(uint32_t proc_id) {
+    return a7r3_tab7_get_value(&g_a7r3_tab7_singleton, proc_id);
+}
+
+int32_t a7r3_craw_addon_tab7_set(uint32_t proc_id, int32_t val) {
+    return a7r3_tab7_set_value(&g_a7r3_tab7_singleton, proc_id, val);
+}
+
+int32_t a7r3_craw_addon_tab7_gray(uint32_t proc_id) {
+    return a7r3_tab7_is_grayout(&g_a7r3_tab7_singleton, proc_id);
+}
+
+const char *a7r3_craw_addon_tab7_label(uint32_t synth_res_id) {
+    return a7r3_tab7_get_utf8_label(synth_res_id);
+}
+
+A7R3Status a7r3_craw_addon_on_rec_key(const A7R3ClipCameraMeta *meta) {
+    return a7r3_tab7_on_movie_rec_button(&g_a7r3_tab7_singleton, meta);
+}
+
+void a7r3_craw_addon_on_standby(void) {
+    a7r3_tab7_on_power_inact(&g_a7r3_tab7_singleton);
+}
+
+#if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD)
+static bool tab7_is_running_inside_im_elf(void) {
+    char comm[16];
+    tab7_memzero(comm, sizeof(comm));
+    int fd = open("/proc/self/comm", 0 /* O_RDONLY */);
+    if (fd < 0) {
+        return false;
+    }
+    int nr = read(fd, comm, 15U);
+    (void)close(fd);
+    if (nr < 6) {
+        return false;
+    }
+    return (comm[0] == 'i' && comm[1] == 'm' && comm[2] == '.' &&
+            comm[3] == 'e' && comm[4] == 'l' && comm[5] == 'f' &&
+            (comm[6] == '\n' || comm[6] == '\0'));
+}
+
+__attribute__((constructor, used))
+static void a7r3_craw_ram_so_ctor(void) {
+    /* Safety Gate 1: ONLY activate inside `im.elf` (ignore any forked helper process) */
+    if (!tab7_is_running_inside_im_elf()) {
+        return;
+    }
+    /* Safety Gate 2: Require explicit `/tmp_bt/craw_arm` gate file in `tmpfs` RAM! */
+    int gate_fd = open(A7R3_PURE_RAM_GATE_FILE, 0 /* O_RDONLY */);
+    if (gate_fd < 0) {
+        return;
+    }
+    (void)close(gate_fd);
+    (void)a7r3_craw_addon_boot_singleton();
+}
+#endif

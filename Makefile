@@ -10,15 +10,18 @@ ARM_OBJ   := $(BUILD_DIR)/a7r3_craw_recorder_armv7.o
 PLAT_OBJ  := $(BUILD_DIR)/a7r3_platform_r3_v310_armv7.o
 TAB7_OBJ  := $(BUILD_DIR)/a7r3_tab7_addon_armv7.o
 
-.PHONY: all test studio armv7-check camera-artifacts clean
+.PHONY: all test studio armv7-check camera-artifacts verify-fw clean
 
-all: $(HIL_BIN) armv7-check
+all: $(HIL_BIN) armv7-check camera-artifacts
 
 studio:
 	python3 tools/a7r3_virtual_camera_studio.py
 
-camera-artifacts:
-	python3 tools/build_camera_artifacts.py
+camera-artifacts: | $(BUILD_DIR)
+	python3 tools/build_camera_artifacts.py --self-test
+
+verify-fw: camera-artifacts
+	python3 tools/verify_v310_firmware.py --allow-skip
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -42,9 +45,8 @@ armv7-check: src/a7r3_craw_recorder.c src/a7r3_platform_r3_v310.c src/a7r3_tab7_
 	@(! nm $(ARM_OBJ) $(PLAT_OBJ) $(TAB7_OBJ) | grep -qE "__aeabi_|\$$a\b") || (echo "Unexpected libgcc or ARM32 instruction!" && exit 1)
 	@(! nm -u $(ARM_OBJ) | grep -q ".") || (echo "Unexpected undefined symbol in recorder!" && exit 1)
 	@(! xcrun llvm-objdump -d $(ARM_OBJ) $(PLAT_OBJ) $(TAB7_OBJ) | grep -qiE "\b(ldrex|strex|udiv|sdiv|vmov|vldr|vstr|vpush|vpop|vld|vst|vadd|vsub|vmul)\b") || (echo "Forbidden NEON/VFP/LDREX/DIV instruction in target object!" && exit 1)
-	@python3 tools/build_camera_artifacts.py --self-test
 
-test: $(HIL_BIN)
+test: $(HIL_BIN) verify-fw
 	./$(HIL_BIN) --self-test --out-dir $(BUILD_DIR)/selftest_tmp
 
 clean:

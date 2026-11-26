@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""
+Clean-Room Read-Only Cross-Verifier Against Decoded ILCE-7RM3 v3.10 Firmware
+============================================================================
+Audits our compiled Pure-RAM camera artifacts (`build/a7r3_liro_cave_v310.bin`
+and `build/a7r3_craw_tab7_ram.so`) and every hardware VMA / `dlsym` symbol in
+`include/a7r3_craw_protocol.h` & `include/a7r3_tab7_addon.h` against a locally
+decoded Sony `ILCE-7RM3 v3.10` firmware directory (`nflasha3.img` + `libObj.so`)
+in strictly READ-ONLY mode.
+
+- Contains ZERO copyrighted firmware bytes (only structural & symbol assertions).
+- If `--allow-skip` is passed and no decoded firmware directory is present on the
+  machine (e.g., CI or fresh clone), still audits the compiled `build/` artifacts
+  and exits 0 with `[SKIP]` for the external firmware image checks.
+
+License: MIT License (100% Clean-Room)
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import struct
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BUILD_DIR = REPO_ROOT / "build"
+
+ET_DYN = 3
+EM_ARM = 40
+PT_LOAD = 1
+PT_DYNAMIC = 2
+SHT_DYNSYM = 11
+
+DT_NULL = 0
+DT_NEEDED = 1
+DT_STRTAB = 5
+DT_SYMTAB = 6
+DT_STRSZ = 10
+DT_REL = 17
+DT_RELSZ = 18
+DT_JMPREL = 23
+DT_INIT_ARRAY = 25
+DT_INIT_ARRAYSZ = 27
+DT_RELCOUNT = 0x6FFFFFFA
+DT_TEXTREL = 22
+
+
+def _read_cstr(blob: bytes, off: int) -> str:
+    end = blob.find(b"\x00", off)
+    return blob[off : (end if end >= 0 else len(blob))].decode("utf-8", errors="replace")
+
+
+def parse_elf32_dynamic_info(elf_bytes: bytes) -> dict[str, object]:
+    if len(elf_bytes) < 52 or elf_bytes[:4] != b"\x7fELF" or elf_bytes[4] != 1 or elf_bytes[5] != 1:
+        raise ValueError("Not a valid 32-bit little-endian ELF binary")
+
+    e_type, e_machine, _ev, _ee, e_phoff, e_shoff, e_flags, _ehs, e_phentsize, e_phnum, e_shentsize, e_shnum, _eshstr = (
+        struct.unpack_from("<HHIIIIIHHHHHH", elf_bytes, 16)
+    )
+    assert e_machine == EM_ARM, f"Expected EM_ARM (40), got {e_machine}"
+
+    loads: list[tuple[int, int, int, int, int, int]] = []
+    dyn_off, dyn_sz = 0, 0
+    for i in range(e_phnum):
+        p_type, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, p_flags, p_align = struct.unpack_from(
+            "<8I", elf_bytes, e_phoff + i * e_phentsize
+        )
+        if p_type == PT_LOAD:
+            loads.append((p_offset, p_vaddr, p_filesz, p_memsz, p_flags, p_align))
+        elif p_type == PT_DYNAMIC:
+            dyn_off, dyn_sz = p_offset, p_filesz
+
+    def vma_to_foff(vma: int) -> int:
+        for foff, vaddr, filesz, _memsz, _fl, _al in loads:
+            if vaddr <= vma < vaddr + filesz:
+                return foff + (vma - vaddr)
+        raise ValueError(f"VMA {hex(vma)} not mapped in PT_LOAD")
+
+    dyn_tags: list[tuple[int, int]] = []
+    for pos in range(dyn_off, dyn_off + dyn_sz - 7, 8):
+        d_tag, d_val = struct.unpack_from("<II", elf_bytes, pos)
+        if d_tag == DT_NULL:
+            break
+        dyn_tags.append((d_tag, d_val))
+
+    tag_map = {t: v for t, v in dyn_tags if t != DT_NEEDED}
+    strtab_foff = vma_to_foff(tag_map[DT_STRTAB])
+    dynstr = elf_bytes[strtab_foff : strtab_foff + tag_map[DT_STRSZ]]
+    needed = [_read_cstr(dynstr, v) for t, v in dyn_tags if t == DT_NEEDED]
+
+    # Collect `.dynsym` symbol names (via SHT_DYNSYM if present, else bounded by strtab)
+    dynsym_foff = vma_to_foff(tag_map[DT_SYMTAB])
+    dynsym_bytes_len = 0
+    if e_shoff and e_shnum:
+        for i in range(e_shnum):
+            sh = struct.unpack_from("<10I", elf_bytes, e_shoff + i * e_shentsize)
+            if sh[1] == SHT_DYNSYM:
+                dynsym_foff, dynsym_bytes_len = sh[4], sh[5]
+                break
+    if dynsym_bytes_len == 0 and strtab_foff > dynsym_foff:
+        dynsym_bytes_len = strtab_foff - dynsym_foff
+
+    defined_syms: dict[str, int] = {}
+    all_syms: set[str] = set()
+    for pos in range(dynsym_foff, dynsym_foff + dynsym_bytes_len - 15, 16):
+        st_name, st_value, _sz, _info, _other, st_shndx = struct.unpack_from("<IIIBBH", elf_bytes, pos)
+        if st_name == 0:
+            continue
+        nm = _read_cstr(dynstr, st_name)
+        all_syms.add(nm)
+        if st_shndx != 0:
+            defined_syms[nm] = st_value
+
+    return {
+        "e_type": e_type,
+        "e_flags": e_flags,
+        "loads": loads,
+        "dyn_tags": dyn_tags,
+        "tag_map": tag_map,
+        "needed": needed,
+        "defined_syms": defined_syms,
+        "all_syms": all_syms,
+        "vma_to_foff": vma_to_foff,
+    }
+
+
+def verify_built_artifacts(build_dir: Path) -> None:
+    cave_bin_path = build_dir / "a7r3_liro_cave_v310.bin"
+    so_path = build_dir / "a7r3_craw_tab7_ram.so"
+    if not cave_bin_path.is_file() or not so_path.is_file():
+        raise FileNotFoundError(
+            f"Missing built camera artifacts in {build_dir}. Run `make camera-artifacts` first!"
+        )
+
+    # 1. Audit `a7r3_liro_cave_v310.bin`
+    cave_raw = cave_bin_path.read_bytes()
+    max_cave_bytes = 0x648C5FFC - 0x647EC000
+    assert 0x1000 < len(cave_raw) <= max_cave_bytes, f"Invalid cave .bin size: {len(cave_raw)}"
+
+    magic, abi_ver, cave_base, ring_pa, ring_vma, isr_vma, tick_vma, hook_vma = struct.unpack_from(
+        "<8s7I", cave_raw, 0
+    )
+    assert magic == b"A7R3MOD2" and abi_ver == 2, f"Bad cave header magic: {magic!r} v{abi_ver}"
+    assert cave_base == 0x647EC000 and ring_pa == 0x047EC040 and ring_vma == 0x647EC040
+    for nm, fn_vma in (("isr_irq0f_vma", isr_vma), ("tick_entry_vma", tick_vma), ("hook_wrapper_vma", hook_vma)):
+        assert (fn_vma & 1) == 1, f"{nm} ({hex(fn_vma)}) missing Thumb bit 0!"
+        off = (fn_vma & ~1) - 0x647EC000
+        assert 0x1000 <= off < len(cave_raw), f"{nm} ({hex(fn_vma)}) outside cave image!"
+
+    # 2. Audit `a7r3_craw_tab7_ram.so`
+    so_raw = so_path.read_bytes()
+    info = parse_elf32_dynamic_info(so_raw)
+    assert info["e_type"] == ET_DYN
+    loads = info["loads"]
+    assert len(loads) == 2, f"Expected 2 PT_LOAD segments, got {len(loads)}"
+    for foff, vaddr, _fsz, _msz, _fl, align in loads:
+        assert align == 0x8000, f"Expected 32KB (0x8000) PT_LOAD align, got {hex(align)}"
+        assert (foff % 0x8000) == (vaddr % 0x8000), f"Broken PT_LOAD congruence: foff={hex(foff)} vaddr={hex(vaddr)}"
+
+    tmap = info["tag_map"]
+    assert DT_RELCOUNT not in tmap, "FATAL: DT_RELCOUNT present in .so (crashes glibc 2.11.2 ld.so)!"
+    assert DT_TEXTREL not in tmap, "FATAL: DT_TEXTREL present in .so!"
+    assert tmap[DT_REL] + tmap[DT_RELSZ] == tmap[DT_JMPREL], (
+        "FATAL: .rel.dyn and .rel.plt must be strictly contiguous for glibc 2.11.2 RTLD_NOW!"
+    )
+    assert tmap[DT_INIT_ARRAYSZ] == 4, "Expected 1 constructor in .init_array"
+    init_foff = info["vma_to_foff"](tmap[DT_INIT_ARRAY])
+    ctor_vma = struct.unpack_from("<I", so_raw, init_foff)[0]
+    assert (ctor_vma & 1) == 1 and 0 < (ctor_vma & ~1) < loads[0][2], "Invalid Thumb constructor in .init_array"
+
+    required_exports = [
+        "a7r3_craw_addon_instance",
+        "a7r3_craw_addon_boot_singleton",
+        "a7r3_craw_addon_shutdown_singleton",
+        "a7r3_craw_addon_tab7_owns",
+        "a7r3_craw_addon_tab7_get",
+        "a7r3_craw_addon_tab7_set",
+        "a7r3_craw_addon_tab7_gray",
+        "a7r3_craw_addon_tab7_label",
+        "a7r3_craw_addon_on_rec_key",
+        "a7r3_craw_addon_on_standby",
+    ]
+    defs = info["defined_syms"]
+    for exp in required_exports:
+        assert exp in defs and (defs[exp] & 1) == 1, f"Missing or non-Thumb export '{exp}' in .so!"
+
+    print(
+        f"  [PASS] Artifact Audit: {cave_bin_path.name} ({len(cave_raw):,} B) & "
+        f"{so_path.name} ({len(so_raw):,} B, {len(defs)} exports, DT_RELCOUNT=0, contiguous REL)"
+    )
+
+
+def verify_against_v310_firmware(fw_dir: Path) -> None:
+    nflasha3 = fw_dir / "nflasha3.img"
+    libobj = fw_dir / "libObj.so"
+    if not nflasha3.is_file() or not libobj.is_file():
+        raise FileNotFoundError(f"Expected nflasha3.img and libObj.so inside {fw_dir}")
+
+    # 1. Read-only `nflasha3.img` (`av-cam.bin` / `LIRO`) verification
+    nf = nflasha3.read_bytes()
+    oril_pos = nf.find(b"ORIL")
+    assert oril_pos >= 4, "ORIL magic not found in nflasha3.img"
+    av_base = oril_pos - 4  # +0x00 is ARM reset branch, +0x04 is "ORIL"
+
+    def read_u32(vma: int, count: int = 1) -> tuple[int, ...]:
+        off = av_base + (vma - 0x635C6000)
+        return struct.unpack_from(f"<{count}I", nf, off)
+
+    def read_u16(vma: int, count: int = 1) -> tuple[int, ...]:
+        off = av_base + (vma - 0x635C6000)
+        return struct.unpack_from(f"<{count}H", nf, off)
+
+    # Verify ORIL memory bounds (`+0xB8` data_vma, `+0xC8` bss_tail, `+0xD0` memrsv_limit)
+    data_vma, data_sz = read_u32(0x635C60B8, 2)
+    bss_tail, bss_tail_sz, memrsv_limit, _lim_sz = read_u32(0x635C60C8, 4)
+    assert data_vma == 0x6466E500 and data_sz == 0x000B8FF8, f"ORIL data mismatch: {hex(data_vma)}"
+    assert bss_tail + bss_tail_sz <= 0x647EC000, f"ORIL bss_tail {hex(bss_tail)} overlaps cave 0x647EC000!"
+    assert memrsv_limit == 0x648C5FFC, f"ORIL memrsv_limit mismatch: {hex(memrsv_limit)}"
+
+    # Verify DFECore::CamAif vtable @ 0x64691FD0 (5 slots checked by `a7r3_check_v310_preflight_words`)
+    vtbl = read_u32(0x64691FD0, 5)
+    expected_vtbl = (0x63CD0371, 0x63CD031F, 0x63CD02AF, 0x63CCF015, 0x637966E5)
+    assert vtbl == expected_vtbl, f"CamAif vtable mismatch: {[hex(x) for x in vtbl]}"
+
+    # Verify GOT static singletons (Port 5 DfeCamAif, Port 5 AifSubDma, CamRdc0)
+    assert read_u32(0x6472E928)[0] == 0x641FDC3C, "Port 5 DfeCamAif GOT mismatch"
+    assert read_u32(0x6472D1FC)[0] == 0x641FDD20, "Port 5 AifSubDma GOT mismatch"
+    assert read_u32(0x6472F11C)[0] == 0x641FDC90, "CamRdc0 GOT mismatch"
+
+    # Verify all 4 Port 5 sensor mode descriptors (`sensor_w, 0, 0, sensor_w, sensor_h`)
+    expected_modes = [
+        ("0x17 2.6K NTSC", 0x63E02DDC, (2656, 0, 0, 2656, 1542)),
+        ("0x18 2.6K PAL",  0x63E0569C, (2656, 0, 0, 2656, 1542)),
+        ("0x26 2.6K HFR",  0x63E07C78, (2656, 0, 0, 2656, 1022)),
+        ("0x00 4K FULL",   0x63E0C518, (4032, 0, 0, 4032, 2277)),
+    ]
+    for label, vma, exp_geom in expected_modes:
+        got_geom = read_u16(vma, 5)
+        assert got_geom == exp_geom, f"Port 5 {label} @ {hex(vma)} mismatch: {got_geom} != {exp_geom}"
+
+    # Verify every Thumb-2 / ARM function target in `a7r3_craw_protocol.h` points to non-zero code
+    verified_fn_vmas = [
+        0x635E4945,  # cache_flush_range
+        0x635E4961,  # cache_inv_range
+        0x635E497D,  # arch_phys_to_noncache
+        0x635E4999,  # arch_phys_to_cache
+        0x635E49B5,  # arch_va_to_phys
+        0x635E49D1,  # arch_phys_to_va
+        0x63D2601B,  # DmmFree
+        0x63D260C9,  # DmmAlloc
+        0x6379B5E5,  # CamRdc0::Setup
+        0x63CD042B,  # BuildTransferRingWindow
+        0x63CCF4AB,  # AifSubDma::GetCurAddr
+        0x63CCF3AD,  # AifSubDma::SetWindow
+        0x63CCF2B1,  # AifSubDma::SetTrig
+        0x63CCF47F,  # AifSubDma::SetThresh
+        0x63CD0371,  # CamAif::Start
+        0x63CD031F,  # CamAif::StopTrig
+        0x63CD02AF,  # CamAif::Stop
+    ]
+    for fvma in verified_fn_vmas:
+        hw0, hw1 = read_u16(fvma & ~1, 2)
+        assert (hw0, hw1) not in ((0, 0), (0xFFFF, 0xFFFF)), f"Empty code at VMA {hex(fvma)}!"
+
+    print(
+        f"  [PASS] nflasha3.img (LIRO v3.10): ORIL cave [0x647EC000..0x648C5FFC) verified free, "
+        f"CamAif vtable, 3 GOT singletons, 4 Port 5 modes & {len(verified_fn_vmas)} kernel entry VMAs exact!"
+    )
+
+    # 2. Read-only `libObj.so` (`im.elf` userland) dynamic symbol & SONAME verification
+    obj_info = parse_elf32_dynamic_info(libobj.read_bytes())
+    obj_syms = obj_info["all_syms"]
+    obj_needed = set(obj_info["needed"])
+
+    required_dlsyms = [
+        "Fsys_Open",
+        "Fsys_Write",
+        "Fsys_Seek",
+        "Fsys_Flush",
+        "Fsys_Close",
+        "Fsys_GetDriveLetter",
+        "Fsys_GetFreeSpace",
+        "mcmn_buf_SetDirectFileArea",
+        "mcmn_buf_ClearDirectFileArea",
+    ]
+    for sym in required_dlsyms:
+        assert sym in obj_syms, f"Symbol '{sym}' NOT found in v3.10 libObj.so .dynsym!"
+
+    for lib in ("libc.so.6", "libInfraFsys.so", "libInfraMediaCommon.so"):
+        assert lib in obj_needed, f"DT_NEEDED '{lib}' NOT found in v3.10 libObj.so!"
+
+    print(
+        f"  [PASS] libObj.so (im.elf v3.10): All {len(required_dlsyms)} dlsym Fsys/Mcmn symbols "
+        f"& global DT_NEEDED (libc.so.6, libInfraFsys.so, libInfraMediaCommon.so) verified!"
+    )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Read-only ILCE-7RM3 v3.10 firmware & artifact cross-verifier")
+    ap.add_argument(
+        "--fw-dir",
+        type=Path,
+        default=None,
+        help="Path to decoded ILCE-7RM3 v3.10 dir containing nflasha3.img & libObj.so (or set A7R3_V310_DECODED_DIR)",
+    )
+    ap.add_argument("--build-dir", type=Path, default=BUILD_DIR, help="Artifact build dir (default: build/)")
+    ap.add_argument("--allow-skip", action="store_true", help="Exit 0 if decoded firmware dir is not present")
+    args = ap.parse_args()
+
+    print("[v3.10 Cross-Verifier] Auditing Pure-RAM camera artifacts & hardware ABI...")
+    verify_built_artifacts(args.build_dir)
+
+    fw_dir = args.fw_dir
+    if fw_dir is None:
+        env_dir = os.environ.get("A7R3_V310_DECODED_DIR", "").strip()
+        if env_dir:
+            fw_dir = Path(env_dir)
+        else:
+            default_local = REPO_ROOT.parent / "Update_ILCE7RM3V310" / "r3-310-decoded"
+            if default_local.is_dir():
+                fw_dir = default_local
+
+    if fw_dir is None or not fw_dir.is_dir():
+        if args.allow_skip:
+            print("  [SKIP] External decoded v3.10 firmware directory not found (pass --fw-dir to run ROM checks).")
+            return
+        print("ERROR: Decoded v3.10 firmware directory not found. Pass --fw-dir PATH.", file=sys.stderr)
+        sys.exit(1)
+
+    verify_against_v310_firmware(fw_dir)
+    print("[v3.10 Cross-Verifier] ALL ARTIFACT & REAL FIRMWARE CHECKS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

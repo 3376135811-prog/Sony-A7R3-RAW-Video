@@ -34,21 +34,25 @@
 A7R3_SEC_RING_CTRL A7R3CrawRingCtrl    g_a7r3_shared_ring_ctrl;
 A7R3_SEC_STATE     A7R3CrawRecorder    g_a7r3_cave_recorder;
 A7R3_SEC_STATE     A7R3R3V310TargetCtx g_a7r3_cave_ctx;
+A7R3_SEC_STATE     static volatile uintptr_t *g_a7r3_hooked_slot_ptr;
+A7R3_SEC_STATE     static volatile uintptr_t  g_a7r3_hooked_orig_fn;
 
 A7R3_SEC_HEADER const A7R3CaveResidentHeader g_a7r3_cave_header = {
-    .magic          = A7R3_CAVE_HEADER_MAGIC,
-    .abi_version    = 2U,
-    .cave_vma_base  = (uint32_t)A7R3_AVCAM_VMA_CAVE_START,
-    .ring_ctrl_pa   = (uint32_t)A7R3_AVCAM_PA_RING_CTRL,
-    .ring_ctrl_vma  = (uint32_t)A7R3_AVCAM_VMA_RING_CTRL,
+    .magic            = A7R3_CAVE_HEADER_MAGIC,
+    .abi_version      = 2U,
+    .cave_vma_base    = (uint32_t)A7R3_AVCAM_VMA_CAVE_START,
+    .ring_ctrl_pa     = (uint32_t)A7R3_AVCAM_PA_RING_CTRL,
+    .ring_ctrl_vma    = (uint32_t)A7R3_AVCAM_VMA_RING_CTRL,
 #if defined(__arm__) && defined(__ELF__)
-    .isr_irq0f_vma  = (uint32_t)(uintptr_t)&a7r3_r3v310_dfe_irq0f_isr,
-    .tick_entry_vma = (uint32_t)(uintptr_t)&a7r3_r3v310_cave_periodic_tick,
+    .isr_irq0f_vma    = (uint32_t)(uintptr_t)&a7r3_r3v310_dfe_irq0f_isr,
+    .tick_entry_vma   = (uint32_t)(uintptr_t)&a7r3_r3v310_cave_periodic_tick,
+    .hook_wrapper_vma = (uint32_t)(uintptr_t)&a7r3_r3v310_hooked_slot_passthrough,
 #else
-    .isr_irq0f_vma  = 0U,
-    .tick_entry_vma = 0U,
+    .isr_irq0f_vma    = 0U,
+    .tick_entry_vma   = 0U,
+    .hook_wrapper_vma = 0U,
 #endif
-    .reserved_pad   = { 0U }
+    .reserved_pad     = { 0U }
 };
 
 /* ============================================================================
@@ -1010,6 +1014,73 @@ void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ct
 
 void a7r3_r3v310_cave_periodic_tick(void) {
     a7r3_liro_producer_tick(&g_a7r3_cave_ctx, &g_a7r3_shared_ring_ctrl);
+}
+
+static void v310_flush_slot_cacheline(const volatile uintptr_t *slot_va) {
+#if defined(__arm__) && !defined(__linux__)
+    const a7r3_liro_virt_to_phys_fn va_to_pa =
+        (a7r3_liro_virt_to_phys_fn)(uintptr_t)A7R3_VMA_LIRO_VA_TO_PHYS;
+    const a7r3_liro_cache_op_fn flush_fn =
+        (a7r3_liro_cache_op_fn)(uintptr_t)A7R3_VMA_LIRO_CACHE_FLUSH;
+    uint32_t pa = va_to_pa((const void *)slot_va);
+    if (pa != 0U) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        flush_fn(pa & ~63UL, 64U);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+#else
+    (void)slot_va;
+#endif
+}
+
+uintptr_t a7r3_r3v310_hooked_slot_passthrough(uintptr_t a0, uintptr_t a1,
+                                              uintptr_t a2, uintptr_t a3) {
+    a7r3_r3v310_cave_periodic_tick();
+    uintptr_t orig = V310_LOAD_ACQ(&g_a7r3_hooked_orig_fn);
+    if (orig == 0U) {
+        return 0U;
+    }
+    const a7r3_generic_4arg_fn fn = (a7r3_generic_4arg_fn)orig;
+    return fn(a0, a1, a2, a3);
+}
+
+A7R3Status a7r3_liro_install_tick_slot(volatile uintptr_t *writable_fn_slot) {
+    if (!writable_fn_slot || (uintptr_t)writable_fn_slot & (sizeof(uintptr_t) - 1U)) {
+        return A7R3_ERR_ALIGNMENT;
+    }
+#if defined(__arm__) && !defined(__linux__)
+    /* On real `LIRO`, enforce writable `.data`/`.got`/cave bounds (`0x6466E500..0x648C5FFC`),
+     * strictly forbidding any write into read-only `.text` (`0x635C6000..0x6466E4FF`)! */
+    uintptr_t va = (uintptr_t)writable_fn_slot;
+    if (va < (uintptr_t)A7R3_AVCAM_VMA_DATA || va >= (uintptr_t)A7R3_AVCAM_VMA_LIMIT) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+#endif
+    if (g_a7r3_hooked_slot_ptr != NULL) {
+        return A7R3_ERR_BAD_STATE;
+    }
+    uintptr_t cur_fn = V310_LOAD_ACQ(writable_fn_slot);
+    if (cur_fn == 0U || cur_fn == (uintptr_t)&a7r3_r3v310_hooked_slot_passthrough) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    V310_STORE_REL(&g_a7r3_hooked_orig_fn, cur_fn);
+    g_a7r3_hooked_slot_ptr = writable_fn_slot;
+    V310_STORE_REL(writable_fn_slot, (uintptr_t)&a7r3_r3v310_hooked_slot_passthrough);
+    v310_flush_slot_cacheline(writable_fn_slot);
+    return A7R3_OK;
+}
+
+A7R3Status a7r3_liro_uninstall_tick_slot(void) {
+    volatile uintptr_t *slot = g_a7r3_hooked_slot_ptr;
+    uintptr_t orig           = V310_LOAD_ACQ(&g_a7r3_hooked_orig_fn);
+    if (!slot || orig == 0U) {
+        return A7R3_ERR_BAD_STATE;
+    }
+    V310_STORE_REL(slot, orig);
+    v310_flush_slot_cacheline(slot);
+    g_a7r3_hooked_slot_ptr = NULL;
+    V310_STORE_REL(&g_a7r3_hooked_orig_fn, 0U);
+    return A7R3_OK;
 }
 
 A7R3HostCmd a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl) {

@@ -194,7 +194,8 @@ typedef struct A7R3CaveResidentHeader {
     uint32_t ring_ctrl_vma;      /* +0x14: 0x647EC040 */
     uint32_t isr_irq0f_vma;      /* +0x18: Thumb VMA of a7r3_r3v310_dfe_irq0f_isr */
     uint32_t tick_entry_vma;     /* +0x1C: Thumb VMA of a7r3_r3v310_cave_periodic_tick */
-    uint32_t reserved_pad[8];    /* +0x20..+0x3F: Exact 64-byte L1/L2 cache line */
+    uint32_t hook_wrapper_vma;   /* +0x20: Thumb VMA of a7r3_r3v310_hooked_slot_passthrough */
+    uint32_t reserved_pad[7];    /* +0x24..+0x3F: Exact 64-byte L1/L2 cache line */
 } A7R3CaveResidentHeader;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
@@ -256,6 +257,15 @@ void a7r3_liro_producer_on_standby_inact(A7R3R3V310TargetCtx *liro_ctx, A7R3Craw
 /* Single-call O(1) cooperative state-machine tick for zero-`.text` GOT/vtable hooking in `LIRO` */
 void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
 void a7r3_r3v310_cave_periodic_tick(void);
+
+/* Reversible zero-`.text` writable `.got` / `vtable` slot chain helper:
+ * Atomically redirects `*writable_fn_slot` through `a7r3_r3v310_hooked_slot_passthrough`,
+ * which runs one `tick` and transparently forwards `(r0..r3)` + return value to original fn! */
+typedef uintptr_t (*a7r3_generic_4arg_fn)(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3);
+uintptr_t  a7r3_r3v310_hooked_slot_passthrough(uintptr_t a0, uintptr_t a1,
+                                               uintptr_t a2, uintptr_t a3);
+A7R3Status a7r3_liro_install_tick_slot(volatile uintptr_t *writable_fn_slot);
+A7R3Status a7r3_liro_uninstall_tick_slot(void);
 
 /* Invalidates L1 + PL310 L2 on Consumer Cache Line 1 (+0x40..+0x7F) and reads `host_cmd` / `consumer_ack_st` */
 A7R3HostCmd  a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl);

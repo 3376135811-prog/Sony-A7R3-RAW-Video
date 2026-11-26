@@ -828,6 +828,15 @@ static void *liro_producer_thread_fn(void *arg) {
  * Automated Self-Test Suite (Exercises Presets, Tail Drain, Audio Wrap & Stall)
  * ============================================================================ */
 
+static uint32_t g_mock_hook_orig_calls = 0U;
+static uintptr_t g_mock_hook_last_sum  = 0U;
+
+static uintptr_t mock_liro_periodic_fn(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    g_mock_hook_orig_calls++;
+    g_mock_hook_last_sum = (a0 ^ a1) + (a2 ^ a3);
+    return (uintptr_t)0x5AA5C33CUL;
+}
+
 static int run_self_tests(const char *tmp_dir) {
     printf("[HIL Self-Test] Running automated C11 in-camera recorder verification...\n");
     mkdir(tmp_dir, 0755);
@@ -1746,6 +1755,80 @@ static int run_self_tests(const char *tmp_dir) {
         free(g_mock_liro.pool_backing);
     }
     printf("  [PASS] Test 14: Tab 7 Page 2 worker + LIRO single-tick + INACT standby + Fail-Closed Quarantine\n");
+
+    /* --- Test 15: Reversible Zero-`.text` GOT Slot Chain (`a7r3_liro_install_tick_slot`) & `.so` Singleton --- */
+    {
+        if (a7r3_r3v310_cave_boot_init(&sim_camaif, &fsys_t13) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 15 cave_boot_init failed!\n");
+            return 1;
+        }
+        A7R3Tab7Addon *single = a7r3_craw_addon_instance();
+        if (!single ||
+            a7r3_tab7_addon_init(single, &g_a7r3_shared_ring_ctrl, &fsys_t13,
+                                 NULL, A7R3_FSYS_SLOT1_MOUNT) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 15 singleton init failed!\n");
+            return 1;
+        }
+
+        /* Disarm first so `g_a7r3_shared_ring_ctrl.state` starts from `IDLE` */
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_IDLE, __ATOMIC_RELEASE);
+        (void)a7r3_craw_addon_tab7_set(A7R3_TAB7_PROC_ENABLE, 0);
+        if (a7r3_craw_addon_tab7_owns(A7R3_TAB7_PROC_ENABLE) != 1 ||
+            a7r3_craw_addon_tab7_gray(A7R3_TAB7_PROC_PRESET) != 1 ||
+            a7r3_craw_addon_tab7_label(A7R3_TAB7_RES_PAGE2_TITLE) == NULL) {
+            fprintf(stderr, "FAIL: Test 15 singleton C exports check failed!\n");
+            return 1;
+        }
+
+        /* Install zero-`.text` writable GOT function-pointer slot hook */
+        volatile uintptr_t fake_got_slot = (uintptr_t)&mock_liro_periodic_fn;
+        g_mock_hook_orig_calls = 0U;
+        g_mock_hook_last_sum   = 0U;
+
+        if (a7r3_liro_install_tick_slot(NULL) != A7R3_ERR_ALIGNMENT ||
+            a7r3_liro_install_tick_slot(&fake_got_slot) != A7R3_OK ||
+            a7r3_liro_install_tick_slot(&fake_got_slot) != A7R3_ERR_BAD_STATE ||
+            fake_got_slot != (uintptr_t)&a7r3_r3v310_hooked_slot_passthrough) {
+            fprintf(stderr, "FAIL: Test 15 install_tick_slot validation failed!\n");
+            return 1;
+        }
+
+        /* Toggle Tab 7 Enable -> posts `CMD_ARM`, then call through hooked GOT slot! */
+        if (a7r3_craw_addon_tab7_set(A7R3_TAB7_PROC_ENABLE, 1) != 0 ||
+            a7r3_craw_addon_tab7_get(A7R3_TAB7_PROC_ENABLE) != 1) {
+            fprintf(stderr, "FAIL: Test 15 singleton set/get ENABLE failed!\n");
+            return 1;
+        }
+        const a7r3_generic_4arg_fn call_slot = (a7r3_generic_4arg_fn)fake_got_slot;
+        uintptr_t rv = call_slot((uintptr_t)0x11112222UL, (uintptr_t)0x33334444UL,
+                                 (uintptr_t)0x55556666UL, (uintptr_t)0x77778888UL);
+        uintptr_t exp_sum = ((uintptr_t)0x11112222UL ^ (uintptr_t)0x33334444UL) +
+                            ((uintptr_t)0x55556666UL ^ (uintptr_t)0x77778888UL);
+        if (rv != (uintptr_t)0x5AA5C33CUL || g_mock_hook_orig_calls != 1U ||
+            g_mock_hook_last_sum != exp_sum ||
+            __atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_ARMED) {
+            fprintf(stderr, "FAIL: Test 15 hooked GOT passthrough or auto-tick failed!\n");
+            return 1;
+        }
+
+        /* Test standby export (`INACT`) through hooked GOT slot -> returns cleanly to `IDLE` */
+        a7r3_craw_addon_on_standby();
+        (void)call_slot(1U, 2U, 3U, 4U);
+        if (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_IDLE ||
+            g_mock_hook_orig_calls != 2U) {
+            fprintf(stderr, "FAIL: Test 15 standby via hooked GOT slot failed!\n");
+            return 1;
+        }
+
+        /* Uninstall hook and prove original GOT function pointer is 100% restored */
+        if (a7r3_liro_uninstall_tick_slot() != A7R3_OK ||
+            fake_got_slot != (uintptr_t)&mock_liro_periodic_fn ||
+            a7r3_liro_uninstall_tick_slot() != A7R3_ERR_BAD_STATE) {
+            fprintf(stderr, "FAIL: Test 15 uninstall_tick_slot did not restore original pointer!\n");
+            return 1;
+        }
+    }
+    printf("  [PASS] Test 15: Zero-.text writable GOT slot passthrough + atomic restore + .so singleton exports\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];
