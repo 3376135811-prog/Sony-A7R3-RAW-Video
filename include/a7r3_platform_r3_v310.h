@@ -66,7 +66,8 @@ typedef int32_t  (*a7r3_build_transfer_ring_fn)(void *camaif_this,
                                                 uint32_t ring_frames,
                                                 uint32_t y_off_lines);
 
-/* Verified AifSubDma::SetWindow (0x63CCF3AD), SetTrigger (0x63CCF2B1) & SetThresh (0x63CCF47F) */
+/* Verified AifSubDma::GetCurPa (0x63CCF1A9), SetWindow (0x63CCF3AD), SetTrigger & SetThresh */
+typedef uint32_t (*a7r3_aif_subdma_get_cur_pa_fn)(void *mmio_base, uint32_t ch_idx);
 typedef void     (*a7r3_aif_subdma_set_window_fn)(void *subdma_this,
                                                   const A7R3AifRingWindow *win);
 typedef void     (*a7r3_aif_subdma_set_trig_fn)(void *subdma_this,
@@ -120,6 +121,8 @@ typedef struct A7R3R3V310TargetCtx {
     uint32_t            active_ring_pa;
     uint8_t            *active_ring_va;
     uint32_t            active_ring_bytes;
+    uint32_t            active_raw_bytes;
+    uint32_t            last_hw_slot;
 
     /* Bound `libInfraFsys.so` dispatch table & open file handle slots */
     A7R3InfraFsysSymtab fsys;
@@ -155,6 +158,23 @@ extern A7R3CrawRingCtrl g_a7r3_shared_ring_ctrl;
  * ============================================================================ */
 
 /* --- Domain A: `LIRO` Kernel Producer (`av-cam.bin`, VMA `0x647EC000`) --- */
+
+/* Pure read-only fingerprint validator (rejects `ILCE-7RM3A v4.00` or non-`v3.10` firmware
+ * BEFORE any register or memory write can execute!) */
+A7R3Status a7r3_check_v310_preflight_words(uint32_t camaif_vptr,
+                                           uint8_t camaif_port_id,
+                                           const void *sub_dma_ptr,
+                                           const uint32_t vtbl_words[5],
+                                           const uint16_t port5_desc_words[5]);
+
+/* Pure lock-free ring frame-completion calculator from `AifSubDma` live `CurAddr` PA */
+uint32_t a7r3_calc_hw_ring_delta(uint32_t cur_pa,
+                                 uint32_t ring_pa,
+                                 uint32_t slot_bytes,
+                                 uint32_t raw_bytes,
+                                 uint32_t ring_frames,
+                                 uint32_t *inout_last_slot);
+
 A7R3Status a7r3_liro_producer_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_port5_this);
 
 /* Non-blocking (`TMO_POL=0`) DMM allocation (with 64->32->16 step-down) + CamRdc0/CamAif start */
@@ -163,7 +183,11 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
                                     A7R3CrawPresetId preset_id,
                                     uint32_t preferred_ring_frames);
 
-/* Masks IRQ 0x0F, stops CamAif/CamRdc cleanly, and transitions state to STOPPING */
+/* IRQ-free hardware `AifSubDma::GetCurAddr` (`0x63CCF1A9`) poller: updates `ctrl->write_seq`
+ * with ZERO CPU IRQ vector patching and ZERO spinlock contention! */
+uint32_t a7r3_liro_producer_sync_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
+
+/* Stops CamAif/CamRdc cleanly, snapshots final `CurAddr` frame count, and sets STOPPING */
 void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
 
 /* Releases Dmm 0x02B4 after Linux consumer finishes draining tail frames */

@@ -827,6 +827,59 @@ static int run_self_tests(const char *tmp_dir) {
     unlink(fuzz_path);
     printf("  [PASS] Test 7: Pass-3 VSYNC 4KB slot geometry (4,096,000B), 3.75GiB cap & corrupt ARW fuzz\n");
 
+    /* --- Test 8: Pass-4 IRQ-Free `AifSubDma::GetCurAddr` Ring Math & `v3.10` Preflight Guard --- */
+    const uint32_t vtbl_ok[5] = {
+        (uint32_t)A7R3_VMA_CAMAIF_START,
+        (uint32_t)A7R3_VMA_CAMAIF_STOP_TRIG_MASK,
+        (uint32_t)A7R3_VMA_CAMAIF_STOP,
+        (uint32_t)A7R3_VMA_CAMAIF_NOP_SLOT3,
+        (uint32_t)A7R3_VMA_CAMAIF_PREPARE_CTX
+    };
+    const uint16_t desc_ok[5] = { 2656U, 0U, 0U, 2656U, 1542U };
+    uint32_t vtbl_bad[5];
+    memcpy(vtbl_bad, vtbl_ok, sizeof(vtbl_ok));
+    vtbl_bad[0] ^= 0x100U; /* Simulated ILCE-7RM3A v4.00 / non-v3.10 address shift */
+
+    int dummy_subdma = 1;
+    if (a7r3_check_v310_preflight_words((uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID,
+                                        &dummy_subdma, vtbl_ok, desc_ok) != A7R3_OK ||
+        a7r3_check_v310_preflight_words((uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID,
+                                        &dummy_subdma, vtbl_bad, desc_ok) != A7R3_ERR_FW_MISMATCH ||
+        a7r3_check_v310_preflight_words((uint32_t)A7R3_VMA_CAMAIF_VTABLE, 0x04U,
+                                        &dummy_subdma, vtbl_ok, desc_ok) != A7R3_ERR_FW_MISMATCH) {
+        fprintf(stderr, "FAIL: Test 8 v3.10 preflight guard check failed!\n");
+        return 1;
+    }
+
+    /* Verify IRQ-free `a7r3_calc_hw_ring_delta` across mid-frame, 448B tail-pad, slot-step & 32f wrap */
+    const uint32_t r_pa   = 0x80E00000UL;
+    const uint32_t s_sz   = 4096000UL;
+    const uint32_t raw_sz = 4095552UL;
+    uint32_t last_slot    = 0U;
+    uint32_t w_seq        = 0U;
+    /* 1) Mid-frame 0 (2.0 MB written): 0 frames complete */
+    if (a7r3_calc_hw_ring_delta(r_pa + 2000000UL, r_pa, s_sz, raw_sz, 32U, &last_slot) != 0U) {
+        fprintf(stderr, "FAIL: Test 8 mid-frame false trigger!\n");
+        return 1;
+    }
+    /* 2) Frame 0 hits exact raw_bytes (sitting inside 448B pad) -> +1f complete, AND subsequent
+     *    hardware step to Slot 1 start (`r_pa + 4,096,000`) -> +0f (zero double-count!) */
+    w_seq += a7r3_calc_hw_ring_delta(r_pa + raw_sz, r_pa, s_sz, raw_sz, 32U, &last_slot);
+    w_seq += a7r3_calc_hw_ring_delta(r_pa + s_sz,   r_pa, s_sz, raw_sz, 32U, &last_slot);
+    if (w_seq != 1U || last_slot != 1U) {
+        fprintf(stderr, "FAIL: Test 8 tail-pad -> slot-boundary double count (w_seq=%u)\n", w_seq);
+        return 1;
+    }
+    /* 3) Advance through Slot 30, then finish Slot 31 (`31*s_sz + raw_sz`) + wrap to Slot 0 (`r_pa + 128`) */
+    w_seq += a7r3_calc_hw_ring_delta(r_pa + 31U * s_sz + 1024U,  r_pa, s_sz, raw_sz, 32U, &last_slot);
+    w_seq += a7r3_calc_hw_ring_delta(r_pa + 31U * s_sz + raw_sz, r_pa, s_sz, raw_sz, 32U, &last_slot);
+    w_seq += a7r3_calc_hw_ring_delta(r_pa + 128U,                r_pa, s_sz, raw_sz, 32U, &last_slot);
+    if (w_seq != 32U || last_slot != 0U) {
+        fprintf(stderr, "FAIL: Test 8 32-slot wrap math mismatch (w_seq=%u last_slot=%u)\n", w_seq, last_slot);
+        return 1;
+    }
+    printf("  [PASS] Test 8: Pass-4 IRQ-free CurAddr (0x63CCF1A9) wrap math & ILCE-7RM3 v3.10 preflight fuse\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 8; ++ci) {

@@ -27,7 +27,8 @@ typedef enum A7R3Status {
     A7R3_ERR_IO_OPEN        = -5,
     A7R3_ERR_IO_WRITE       = -6,
     A7R3_ERR_HW_START       = -7,
-    A7R3_ERR_CLIP_LIMIT     = -8
+    A7R3_ERR_CLIP_LIMIT     = -8,
+    A7R3_ERR_FW_MISMATCH    = -9
 } A7R3Status;
 
 /* Per-clip camera exposure & calibration metadata captured at REC start */

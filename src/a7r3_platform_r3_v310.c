@@ -431,13 +431,17 @@ static int r3v310_camaif_setup_ring(void *ctx, uint8_t drive_mode, uint32_t ring
 
 static void r3v310_camaif_enable_irq(void *ctx, uint8_t dfe_irq_num) {
     (void)ctx;
-    /* Use Sony's spinlock-protected `DFECore_EnableIrq` (`0x63796D35`, lock `0x2A`)
-     * + `CamAif_TrigIrqEnable` (`0x63CD09D1` -> `0xFC0A0000`)! */
-    const a7r3_dfecore_irq_ctl_fn cpu_en_fn =
-        (a7r3_dfecore_irq_ctl_fn)(uintptr_t)A7R3_VMA_DFECORE_ENABLE_IRQ;
+    /*
+     * PASS-4 SAFETY CRITICAL (`static-view.o @ 0x1D100C..0x1D1156`):
+     * NEVER call `DFECore_EnableIrq(0x0F)` (`0x63796D35` -> `0xFC0A0014`)!
+     * Disassembly proves Sony's CPU ISR `0x1D100C` has NO handler for bit 15 (`0x8000`)
+     * and spams unhandled-IRQ logs if `0xFC0A0014` bit 15 is unmasked!
+     * Instead, only enable the DFE hardware event bit (`0xFC0A0000` via `0x63CD09D1`,
+     * matching `CamAif::Start @ 0x70A3AC`) and track frame completion lock-free via
+     * `AifSubDma::GetCurAddr` (`0x63CCF1A9`, `[0xFC098200 + ch*0x80 + 0x10]`)!
+     */
     const a7r3_dfecore_irq_ctl_fn trig_en_fn =
         (a7r3_dfecore_irq_ctl_fn)(uintptr_t)A7R3_VMA_CAMAIF_TRIG_IRQ_EN;
-    cpu_en_fn((uint32_t)dfe_irq_num);
     trig_en_fn((uint32_t)dfe_irq_num);
 }
 
@@ -471,23 +475,108 @@ static void r3v310_camaif_stop(void *ctx) {
 
 static void r3v310_camaif_mask_irq(void *ctx, uint8_t dfe_irq_num) {
     (void)ctx;
-    /* Use Sony's `CamAif_TrigIrqMask` (`0x63CD09DB` -> `0xFC0A0004`)
-     * + spinlock-protected `DFECore_DisableIrq` (`0x63796D85`, lock `0x2A`)! */
+    /* Mask ONLY `0xFC0A0004` via `CamAif_TrigIrqMask` (`0x63CD09DB`), matching `0x70A36A`! */
     const a7r3_dfecore_irq_ctl_fn trig_msk_fn =
         (a7r3_dfecore_irq_ctl_fn)(uintptr_t)A7R3_VMA_CAMAIF_TRIG_IRQ_MASK;
-    const a7r3_dfecore_irq_ctl_fn cpu_dis_fn =
-        (a7r3_dfecore_irq_ctl_fn)(uintptr_t)A7R3_VMA_DFECORE_DISABLE_IRQ;
     trig_msk_fn((uint32_t)dfe_irq_num);
-    cpu_dis_fn((uint32_t)dfe_irq_num);
 }
 
 /* ============================================================================
  * 2. Dedicated Split-OS Domain A: `LIRO` Kernel Producer (`av-cam.bin`)
  * ============================================================================ */
 
+A7R3Status a7r3_check_v310_preflight_words(uint32_t camaif_vptr,
+                                           uint8_t camaif_port_id,
+                                           const void *sub_dma_ptr,
+                                           const uint32_t vtbl_words[5],
+                                           const uint16_t port5_desc_words[5]) {
+    if (!sub_dma_ptr || !vtbl_words || !port5_desc_words) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    if (camaif_vptr != (uint32_t)A7R3_VMA_CAMAIF_VTABLE ||
+        camaif_port_id != A7R3_CAMAIF_PORT5_ID) {
+        return A7R3_ERR_FW_MISMATCH;
+    }
+    if (vtbl_words[0] != (uint32_t)A7R3_VMA_CAMAIF_START ||
+        vtbl_words[1] != (uint32_t)A7R3_VMA_CAMAIF_STOP_TRIG_MASK ||
+        vtbl_words[2] != (uint32_t)A7R3_VMA_CAMAIF_STOP ||
+        vtbl_words[3] != (uint32_t)A7R3_VMA_CAMAIF_NOP_SLOT3 ||
+        vtbl_words[4] != (uint32_t)A7R3_VMA_CAMAIF_PREPARE_CTX) {
+        return A7R3_ERR_FW_MISMATCH;
+    }
+    if (port5_desc_words[0] != 2656U || port5_desc_words[1] != 0U ||
+        port5_desc_words[2] != 0U    || port5_desc_words[3] != 2656U ||
+        port5_desc_words[4] != 1542U) {
+        return A7R3_ERR_FW_MISMATCH;
+    }
+    return A7R3_OK;
+}
+
+static A7R3Status r3v310_verify_live_v310_hw(const void *camaif_port5_this) {
+    if (!camaif_port5_this) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+#if defined(__arm__) && !defined(__linux__)
+    const uint8_t *obj = (const uint8_t *)camaif_port5_this;
+    uint32_t vptr      = 0U;
+    void    *sub_dma   = NULL;
+    v310_memcpy(&vptr,    obj + 0x00U, sizeof(uint32_t));
+    v310_memcpy(&sub_dma, obj + 0x0CU, sizeof(void *));
+    uint8_t port_id = obj[0x08U];
+    if (vptr != (uint32_t)A7R3_VMA_CAMAIF_VTABLE) {
+        return A7R3_ERR_FW_MISMATCH;
+    }
+    const uint32_t *vtbl = (const uint32_t *)(uintptr_t)A7R3_VMA_CAMAIF_VTABLE;
+    const uint16_t *desc = (const uint16_t *)(uintptr_t)A7R3_VMA_PORT5_DESC_26K;
+    return a7r3_check_v310_preflight_words(vptr, port_id, sub_dma, vtbl, desc);
+#else
+    (void)camaif_port5_this;
+    return A7R3_OK;
+#endif
+}
+
+uint32_t a7r3_calc_hw_ring_delta(uint32_t cur_pa,
+                                 uint32_t ring_pa,
+                                 uint32_t slot_bytes,
+                                 uint32_t raw_bytes,
+                                 uint32_t ring_frames,
+                                 uint32_t *inout_last_slot) {
+    if (!inout_last_slot || ring_pa == 0U || slot_bytes == 0U ||
+        raw_bytes == 0U || raw_bytes > slot_bytes || ring_frames < 2U ||
+        (ring_frames & (ring_frames - 1U)) != 0U || cur_pa < ring_pa) {
+        return 0U;
+    }
+    const uint32_t ring_mask = ring_frames - 1U;
+    const uint32_t ring_span = slot_bytes * ring_frames;
+    const uint32_t rel       = cur_pa - ring_pa;
+    if (rel > ring_span) {
+        return 0U;
+    }
+
+    uint32_t hw_slot = 0U;
+    if (rel < ring_span) {
+        uint32_t rem_in_slot = 0U;
+        hw_slot = v310_udivmod32(rel, slot_bytes, &rem_in_slot);
+        if (rem_in_slot >= raw_bytes) {
+            /* All `raw_bytes` of `hw_slot` are committed to DDR (pointer sits in tail pad) */
+            hw_slot = (hw_slot + 1U) & ring_mask;
+        }
+    }
+
+    uint32_t prev_slot = (*inout_last_slot) & ring_mask;
+    uint32_t delta     = (hw_slot - prev_slot) & ring_mask;
+    *inout_last_slot   = hw_slot;
+    return delta;
+}
+
 A7R3Status a7r3_liro_producer_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_port5_this) {
     if (!liro_ctx || !camaif_port5_this) {
         return A7R3_ERR_INVALID_ARG;
+    }
+    /* Hard pre-flight model/firmware verification BEFORE touching any state! */
+    A7R3Status pf = r3v310_verify_live_v310_hw(camaif_port5_this);
+    if (pf != A7R3_OK) {
+        return pf;
     }
     v310_memzero(liro_ctx, sizeof(*liro_ctx));
     liro_ctx->camaif_port5_this = camaif_port5_this;
@@ -510,12 +599,20 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     if (!liro_ctx || !ctrl || !preset || !liro_ctx->camaif_port5_this) {
         return A7R3_ERR_INVALID_ARG;
     }
+    A7R3Status pf = r3v310_verify_live_v310_hw(liro_ctx->camaif_port5_this);
+    if (pf != A7R3_OK) {
+        ctrl->last_hw_err = (int32_t)pf;
+        V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_ERROR);
+        v310_sync_producer_cacheline(ctrl);
+        return pf;
+    }
 
     V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_STARTING);
     v310_sync_producer_cacheline(ctrl);
 
     /* Allocate full 4KB-page-aligned VSYNC slot size (`4,096,000 B` @ 2.6K, `9,183,232 B` @ 4K)
      * across 240/200/150 MiB `:uc` pools with automatic `64 -> 32 -> 16` frame step-down! */
+    const uint32_t raw_bytes  = (uint32_t)preset->sensor_w * (uint32_t)preset->sensor_h;
     const uint32_t slot_bytes = A7R3_HW_SLOT_BYTES(preset->sensor_w, preset->sensor_h);
     uint32_t try_frames = (preferred_ring_frames >= A7R3_CRAW_RING_FRAMES_MIN &&
                            preferred_ring_frames <= A7R3_CRAW_RING_FRAMES_MAX)
@@ -539,6 +636,9 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
         v310_sync_producer_cacheline(ctrl);
         return A7R3_ERR_NO_MEM;
     }
+
+    liro_ctx->active_raw_bytes = raw_bytes;
+    liro_ctx->last_hw_slot     = 0U;
 
     ctrl->preset_id       = (uint32_t)preset_id;
     ctrl->ring_phys_base  = pa;
@@ -564,18 +664,62 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_RUNNING);
     v310_sync_producer_cacheline(ctrl);
 
-    r3v310_camaif_enable_irq(liro_ctx, A7R3_DFE_IRQ_PORT5_RDCW0);
+    /* `CamAif::Start` (`0x63CD0371`) internally enables `0xFC0A0000` event & kicks SubDma+CamRdc0 */
     (void)r3v310_camaif_start(liro_ctx);
     return A7R3_OK;
+}
+
+uint32_t a7r3_liro_producer_sync_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl) {
+    if (!liro_ctx || !ctrl || !liro_ctx->camaif_port5_this || ctrl->ring_phys_base == 0U) {
+        return 0U;
+    }
+    const uint8_t *aif_bytes = (const uint8_t *)liro_ctx->camaif_port5_this;
+    const uint8_t *sub_dma   = NULL;
+    v310_memcpy(&sub_dma, aif_bytes + 0x0CU, sizeof(void *));
+    if (!sub_dma) {
+        return 0U;
+    }
+
+    /* Verified @ `0x1CED14..0x1CED1A`: `mmio_base = **(sub_dma + 0x04)`, `ch = sub_dma[0x08]` */
+    const void *const *mmio_holder = NULL;
+    v310_memcpy(&mmio_holder, sub_dma + 0x04U, sizeof(void *));
+    if (!mmio_holder) {
+        return 0U;
+    }
+    void    *mmio_base = (void *)(uintptr_t)(*mmio_holder);
+    uint8_t  ch_idx    = sub_dma[0x08U];
+    if ((((uintptr_t)mmio_base) & 0xFFF00000UL) != 0xFC000000UL || ch_idx >= 16U) {
+        return 0U;
+    }
+
+    const a7r3_aif_subdma_get_cur_pa_fn get_cur_pa =
+        (a7r3_aif_subdma_get_cur_pa_fn)(uintptr_t)A7R3_VMA_AIF_SUBDMA_GET_CUR_PA;
+    uint32_t cur_pa = get_cur_pa(mmio_base, (uint32_t)ch_idx);
+
+    uint32_t hb = V310_LOAD_ACQ(&ctrl->isr_heartbeat);
+    V310_STORE_REL(&ctrl->isr_heartbeat, hb + 1U);
+
+    uint32_t raw_b = (liro_ctx->active_raw_bytes != 0U) ? liro_ctx->active_raw_bytes : ctrl->frame_bytes;
+    uint32_t delta = a7r3_calc_hw_ring_delta(cur_pa, ctrl->ring_phys_base,
+                                             ctrl->frame_bytes, raw_b,
+                                             ctrl->ring_frames, &liro_ctx->last_hw_slot);
+    if (delta > 0U) {
+        uint32_t w = V310_LOAD_ACQ(&ctrl->write_seq);
+        V310_STORE_REL(&ctrl->write_seq, w + delta);
+        v310_sync_producer_cacheline(ctrl);
+    }
+    return delta;
 }
 
 void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl) {
     if (!liro_ctx || !ctrl) {
         return;
     }
-    V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_STOPPING);
     r3v310_camaif_mask_irq(liro_ctx, A7R3_DFE_IRQ_PORT5_RDCW0);
     r3v310_camaif_stop(liro_ctx);
+    /* Snapshot any final frame that finished draining right as `CamAif::Stop` idled */
+    (void)a7r3_liro_producer_sync_dma(liro_ctx, ctrl);
+    V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_STOPPING);
     v310_sync_producer_cacheline(ctrl);
 }
 
