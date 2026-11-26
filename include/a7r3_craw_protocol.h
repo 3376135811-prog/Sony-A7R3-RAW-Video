@@ -170,6 +170,21 @@ extern "C" {
 #define A7R3_VMA_SEQ_MOVIE_SETPARAM    0x63936DF9UL  /* Sequence_Movie REC setup (0x370DF8) */
 #define A7R3_VMA_CODECA_START_LOG      0x63679A51UL  /* Reads [r6+4]=lpcm_start, [r6+8]=size */
 
+/* Instruction-verified writable `.data` / `.got` periodic `LIRO` task slots (`nflasha3.img`):
+ *   1. `ProcMsgSendYcPin::Execute` (`vtbl 0x6467B0D0 + 0x08 = 0x6467B0D8` -> `0x63BFE933`):
+ *      Dispatched on EVERY `SYNC0` LiveView/Movie YC frame (~24-60 Hz) inside normal `LIRO`
+ *      `ProcMsg` worker task context (2-arg `(this, msg)`, interrupts enabled, zero spinlocks!).
+ *   2. `VDF::VdfInputCmdUpdateCaptureTimingDispSysv::Execute` (`0x6468BCE0` -> `0x63C99037`):
+ *      Secondary 2-arg display `Sysv` timing command slot in writable `.data`.
+ *   3. `Sequence_Movie` `.got` state handler (`0x647284BC` -> `0x6393620D`):
+ *      Tertiary writable `.got` slot inside `Sequence_Movie` task. */
+#define A7R3_VMA_LIRO_TICK_SLOT_YCPIN     0x6467B0D8UL
+#define A7R3_VMA_LIRO_TICK_ORIG_YCPIN     0x63BFE933UL
+#define A7R3_VMA_LIRO_TICK_SLOT_DISPSYSV  0x6468BCE0UL
+#define A7R3_VMA_LIRO_TICK_ORIG_DISPSYSV  0x63C99037UL
+#define A7R3_VMA_LIRO_TICK_SLOT_SEQMOVIE  0x647284BCUL
+#define A7R3_VMA_LIRO_TICK_ORIG_SEQMOVIE  0x6393620DUL
+
 /* Verified Slot 1 / Slot 2 SDXC canonical device paths & PrFILE2 8.3 rules (`libObj.so @ 0x1581B8`):
  *   - High-level `Fsys_Open` calls `fsys_CreatePathInfo` (`0x1CFF8`), which strictly enforces
  *     8.3 short filenames (4-char `.CRAW` is rejected with `0x80000041`; 3-char `.CRW` passes!).

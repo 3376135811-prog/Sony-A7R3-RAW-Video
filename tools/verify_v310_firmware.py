@@ -139,12 +139,28 @@ def verify_built_artifacts(build_dir: Path) -> None:
     max_cave_bytes = 0x648C5FFC - 0x647EC000
     assert 0x1000 < len(cave_raw) <= max_cave_bytes, f"Invalid cave .bin size: {len(cave_raw)}"
 
-    magic, abi_ver, cave_base, ring_pa, ring_vma, isr_vma, tick_vma, hook_vma = struct.unpack_from(
-        "<8s7I", cave_raw, 0
-    )
+    (
+        magic,
+        abi_ver,
+        cave_base,
+        ring_pa,
+        ring_vma,
+        isr_vma,
+        tick_vma,
+        hook_vma,
+        boot_def_vma,
+        def_slot_vma,
+        def_orig_vma,
+    ) = struct.unpack_from("<8s10I", cave_raw, 0)
     assert magic == b"A7R3MOD2" and abi_ver == 2, f"Bad cave header magic: {magic!r} v{abi_ver}"
     assert cave_base == 0x647EC000 and ring_pa == 0x047EC040 and ring_vma == 0x647EC040
-    for nm, fn_vma in (("isr_irq0f_vma", isr_vma), ("tick_entry_vma", tick_vma), ("hook_wrapper_vma", hook_vma)):
+    assert def_slot_vma == 0x6467B0D8 and def_orig_vma == 0x63BFE933
+    for nm, fn_vma in (
+        ("isr_irq0f_vma", isr_vma),
+        ("tick_entry_vma", tick_vma),
+        ("hook_wrapper_vma", hook_vma),
+        ("boot_default_vma", boot_def_vma),
+    ):
         assert (fn_vma & 1) == 1, f"{nm} ({hex(fn_vma)}) missing Thumb bit 0!"
         off = (fn_vma & ~1) - 0x647EC000
         assert 0x1000 <= off < len(cave_raw), f"{nm} ({hex(fn_vma)}) outside cave image!"
@@ -177,10 +193,16 @@ def verify_built_artifacts(build_dir: Path) -> None:
         "a7r3_craw_addon_tab7_owns",
         "a7r3_craw_addon_tab7_get",
         "a7r3_craw_addon_tab7_set",
+        "a7r3_craw_addon_tab7_cycle",
         "a7r3_craw_addon_tab7_gray",
         "a7r3_craw_addon_tab7_label",
+        "a7r3_craw_addon_tab7_value_label",
+        "a7r3_craw_addon_tab7_item_spec",
         "a7r3_craw_addon_on_rec_key",
         "a7r3_craw_addon_on_standby",
+        "a7r3_craw_addon_run_stage0",
+        "a7r3_craw_addon_run_stage1",
+        "a7r3_craw_addon_run_stage3",
     ]
     defs = info["defined_syms"]
     for exp in required_exports:
@@ -228,6 +250,19 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
     assert read_u32(0x6472E928)[0] == 0x641FDC3C, "Port 5 DfeCamAif GOT mismatch"
     assert read_u32(0x6472D1FC)[0] == 0x641FDD20, "Port 5 AifSubDma GOT mismatch"
     assert read_u32(0x6472F11C)[0] == 0x641FDC90, "CamRdc0 GOT mismatch"
+
+    # Verify all 3 writable periodic LIRO task callback slots & their exact stock Thumb targets!
+    verified_tick_slots = [
+        ("ProcMsgSendYcPin::Execute (default)", 0x6467B0D8, 0x63BFE933),
+        ("VdfInputCmdUpdateCaptureTimingDispSysv::Execute", 0x6468BCE0, 0x63C99037),
+        ("Sequence_Movie GOT state handler", 0x647284BC, 0x6393620D),
+    ]
+    for sl_name, sl_vma, exp_fn in verified_tick_slots:
+        assert 0x6466E500 <= sl_vma < 0x647EB100, f"{sl_name} not in writable .data/.got!"
+        actual_fn = read_u32(sl_vma)[0]
+        assert actual_fn == exp_fn, f"{sl_name} @ {hex(sl_vma)} mismatch: {hex(actual_fn)} != {hex(exp_fn)}"
+        h0, h1 = read_u16(exp_fn & ~1, 2)
+        assert (h0, h1) not in ((0, 0), (0xFFFF, 0xFFFF)), f"Empty target code at {hex(exp_fn)}"
 
     # Verify all 4 Port 5 sensor mode descriptors (`sensor_w, 0, 0, sensor_w, sensor_h`)
     expected_modes = [

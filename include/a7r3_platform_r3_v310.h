@@ -195,7 +195,10 @@ typedef struct A7R3CaveResidentHeader {
     uint32_t isr_irq0f_vma;      /* +0x18: Thumb VMA of a7r3_r3v310_dfe_irq0f_isr */
     uint32_t tick_entry_vma;     /* +0x1C: Thumb VMA of a7r3_r3v310_cave_periodic_tick */
     uint32_t hook_wrapper_vma;   /* +0x20: Thumb VMA of a7r3_r3v310_hooked_slot_passthrough */
-    uint32_t reserved_pad[7];    /* +0x24..+0x3F: Exact 64-byte L1/L2 cache line */
+    uint32_t boot_default_vma;   /* +0x24: Thumb VMA of a7r3_r3v310_cave_boot_and_hook_default */
+    uint32_t default_slot_vma;   /* +0x28: 0x6467B0D8 (ProcMsgSendYcPin::Execute writable slot) */
+    uint32_t default_orig_vma;   /* +0x2C: 0x63BFE933 (Expected stock v3.10 target pointer) */
+    uint32_t reserved_pad[4];    /* +0x30..+0x3F: Exact 64-byte L1/L2 cache line */
 } A7R3CaveResidentHeader;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
@@ -205,7 +208,8 @@ _Static_assert((offsetof(A7R3R3V310TargetCtx, active_dmm_blk) % 8U) == 0U,
                "active_dmm_blk must be 8-byte aligned for ARMv7 kernel DmmAlloc STM/STRD!");
 #endif
 
-extern A7R3CrawRingCtrl g_a7r3_shared_ring_ctrl;
+extern const A7R3CaveResidentHeader g_a7r3_cave_header;
+extern A7R3CrawRingCtrl             g_a7r3_shared_ring_ctrl;
 
 /* ============================================================================
  * 3. Split-OS Safe Entry Points (LIRO Producer vs Linux `im.elf` Consumer)
@@ -260,12 +264,33 @@ void a7r3_r3v310_cave_periodic_tick(void);
 
 /* Reversible zero-`.text` writable `.got` / `vtable` slot chain helper:
  * Atomically redirects `*writable_fn_slot` through `a7r3_r3v310_hooked_slot_passthrough`,
- * which runs one `tick` and transparently forwards `(r0..r3)` + return value to original fn! */
+ * which runs one `tick` and transparently forwards `(r0..r3)` + stack args to original fn!
+ * `a7r3_liro_install_verified_tick_slot` also enforces `*writable_fn_slot == expected_orig_fn`
+ * BEFORE writing a single byte, preventing any mis-hook on non-`v3.10` firmware! */
 typedef uintptr_t (*a7r3_generic_4arg_fn)(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3);
 uintptr_t  a7r3_r3v310_hooked_slot_passthrough(uintptr_t a0, uintptr_t a1,
                                                uintptr_t a2, uintptr_t a3);
+A7R3Status a7r3_liro_install_verified_tick_slot(volatile uintptr_t *writable_fn_slot,
+                                                uintptr_t expected_orig_fn);
 A7R3Status a7r3_liro_install_tick_slot(volatile uintptr_t *writable_fn_slot);
+A7R3Status a7r3_liro_install_default_v310_tick_slot(void);
 A7R3Status a7r3_liro_uninstall_tick_slot(void);
+A7R3Status a7r3_r3v310_cave_boot_and_hook_default(void);
+
+/* Stage 2 Bring-Up Self-Test (`docs/09` Section 4):
+ * Non-blocking (`TMO_POL=0`) `DmmConfig` `:uc` pool alloc + immediate `DmmFree` (`0x63D2601B`)
+ * loopback without touching `CamAif` or `CamRdc0` hardware DMA! */
+typedef struct A7R3Stage2DmmReport {
+    uint16_t winning_pool_id;
+    uint16_t blk_handle;
+    uint32_t phys_addr;
+    uint32_t allocated_bytes;
+    uint32_t requested_bytes;
+} A7R3Stage2DmmReport;
+
+A7R3Status a7r3_liro_stage2_dmm_loopback(A7R3R3V310TargetCtx *liro_ctx,
+                                         uint32_t test_frames_26k,
+                                         A7R3Stage2DmmReport *out_report);
 
 /* Invalidates L1 + PL310 L2 on Consumer Cache Line 1 (+0x40..+0x7F) and reads `host_cmd` / `consumer_ack_st` */
 A7R3HostCmd  a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl);

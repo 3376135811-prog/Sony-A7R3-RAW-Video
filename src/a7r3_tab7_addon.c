@@ -244,6 +244,87 @@ int32_t a7r3_tab7_set_value(A7R3Tab7Addon *addon, uint32_t proc_id, int32_t val)
     }
 }
 
+static const A7R3Tab7ItemSpec k_tab7_page2_specs[A7R3_TAB7_PAGE2_ITEM_COUNT] = {
+    {
+        A7R3_TAB7_PROC_ENABLE,
+        A7R3_TAB7_RES_ITEM_ENABLE,
+        A7R3_TAB7_RES_GUIDE_ENABLE,
+        2U,
+        { A7R3_TAB7_RES_OPT_OFF, A7R3_TAB7_RES_OPT_ON, 0U, 0U }
+    },
+    {
+        A7R3_TAB7_PROC_PRESET,
+        A7R3_TAB7_RES_ITEM_PRESET,
+        A7R3_TAB7_RES_GUIDE_PRESET,
+        4U,
+        {
+            A7R3_TAB7_RES_OPT_26K_24P,
+            A7R3_TAB7_RES_OPT_26K_25P,
+            A7R3_TAB7_RES_OPT_26K_60P,
+            A7R3_TAB7_RES_OPT_37K_24P
+        }
+    },
+    {
+        A7R3_TAB7_PROC_RING_FRAMES,
+        A7R3_TAB7_RES_ITEM_RING,
+        A7R3_TAB7_RES_GUIDE_RING,
+        3U,
+        { A7R3_TAB7_RES_OPT_RING_64, A7R3_TAB7_RES_OPT_RING_32, A7R3_TAB7_RES_OPT_RING_16, 0U }
+    },
+    {
+        A7R3_TAB7_PROC_WAV_SYNC,
+        A7R3_TAB7_RES_ITEM_WAV,
+        A7R3_TAB7_RES_GUIDE_WAV,
+        2U,
+        { A7R3_TAB7_RES_OPT_OFF, A7R3_TAB7_RES_OPT_ON, 0U, 0U }
+    }
+};
+
+const A7R3Tab7ItemSpec *a7r3_tab7_get_item_spec(uint32_t row_index) {
+    if (row_index >= A7R3_TAB7_PAGE2_ITEM_COUNT) {
+        return NULL;
+    }
+    return &k_tab7_page2_specs[row_index];
+}
+
+const A7R3Tab7ItemSpec *a7r3_tab7_find_item_spec(uint32_t proc_id) {
+    for (uint32_t i = 0U; i < A7R3_TAB7_PAGE2_ITEM_COUNT; ++i) {
+        if (k_tab7_page2_specs[i].proc_id == proc_id) {
+            return &k_tab7_page2_specs[i];
+        }
+    }
+    return NULL;
+}
+
+int32_t a7r3_tab7_cycle_value(A7R3Tab7Addon *addon, uint32_t proc_id, int32_t step_delta) {
+    const A7R3Tab7ItemSpec *spec = a7r3_tab7_find_item_spec(proc_id);
+    if (!addon || !spec || spec->option_count == 0U || a7r3_tab7_is_grayout(addon, proc_id) != 0) {
+        return -1;
+    }
+    int32_t cur = a7r3_tab7_get_value(addon, proc_id);
+    int32_t cnt = (int32_t)spec->option_count;
+    int32_t step = (step_delta >= 0) ? 1 : -1;
+    int32_t nxt = cur + ((step_delta == 0) ? 0 : step);
+    if (nxt < 0) nxt = cnt - 1;
+    if (nxt >= cnt) nxt = 0;
+    if (a7r3_tab7_set_value(addon, proc_id, nxt) != 0) {
+        return -1;
+    }
+    return nxt;
+}
+
+const char *a7r3_tab7_get_current_value_label(const A7R3Tab7Addon *addon, uint32_t proc_id) {
+    const A7R3Tab7ItemSpec *spec = a7r3_tab7_find_item_spec(proc_id);
+    if (!addon || !spec) {
+        return NULL;
+    }
+    int32_t val = a7r3_tab7_get_value(addon, proc_id);
+    if (val < 0 || (uint32_t)val >= spec->option_count) {
+        return NULL;
+    }
+    return a7r3_tab7_get_utf8_label(spec->option_res_ids[(uint32_t)val]);
+}
+
 const char *a7r3_tab7_get_utf8_label(uint32_t synth_res_id) {
     switch (synth_res_id) {
         case A7R3_TAB7_RES_PAGE2_TITLE:  return "Pure-RAM RAW 视频扩展";
@@ -505,7 +586,223 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
 }
 
 /* ============================================================================
- * 4. Process-Local Singleton & Safe `im.elf` `/tmp_bt/craw_arm` Constructor
+ * 4. Staged Hardware Bring-Up Self-Tests (`docs/09` Section 4: Stage 0, 1, 3)
+ * ============================================================================ */
+
+static void tab7_copy_str(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0U) return;
+    size_t i = 0U;
+    if (src) {
+        while (src[i] != '\0' && i + 1U < cap) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+A7R3Status a7r3_bringup_stage0_readonly_probe(const A7R3InfraFsysSymtab *fsys_syms,
+                                              const void *optional_cave_page_ro,
+                                              A7R3BringupStageReport *out_report) {
+    if (out_report) {
+        tab7_memzero(out_report, sizeof(*out_report));
+        out_report->stage_executed = 0U;
+    }
+    if (!fsys_syms || !fsys_syms->fsys_open || !fsys_syms->fsys_write ||
+        !fsys_syms->fsys_close || !fsys_syms->set_direct_area || !fsys_syms->clear_direct_area) {
+        return A7R3_ERR_IO_OPEN;
+    }
+    if (out_report) {
+        out_report->fsys_syms_ok = 1U;
+    }
+
+    /* Read-only SD drive probe via `Fsys_GetDriveLetter` / `Fsys_GetFreeSpace` (ZERO writes!) */
+    int32_t drv = -1;
+    if (fsys_syms->get_drive_letter) {
+        const char *const k_devs[4] = {
+            A7R3_FSYS_SLOT1_PART, A7R3_FSYS_SLOT1_MOUNT,
+            A7R3_FSYS_SLOT2_PART, A7R3_FSYS_SLOT2_MOUNT
+        };
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            int32_t d = fsys_syms->get_drive_letter(k_devs[i]);
+            if (d >= 'A' && d <= 'Z') {
+                drv = d;
+                break;
+            }
+        }
+    }
+    if (drv < 0 && fsys_syms->get_free_space) {
+        for (int32_t d = 'A'; d <= 'Z'; ++d) {
+            _Alignas(8) uint32_t info[10];
+            tab7_memzero(info, sizeof(info));
+            if (fsys_syms->get_free_space(d, info) == 0) {
+                drv = d;
+                break;
+            }
+        }
+    }
+    if (out_report && drv >= 'A' && drv <= 'Z') {
+        out_report->sd_drive_root[0] = (char)drv;
+        out_report->sd_drive_root[1] = ':';
+        out_report->sd_drive_root[2] = '\0';
+    }
+
+    if (optional_cave_page_ro != NULL && out_report != NULL) {
+        const uint8_t *b = (const uint8_t *)optional_cave_page_ro;
+        bool all_zero = true;
+        for (uint32_t i = 0U; i < 64U; ++i) {
+            if (b[i] != 0U) {
+                all_zero = false;
+                break;
+            }
+        }
+        const A7R3CaveResidentHeader *ch = (const A7R3CaveResidentHeader *)optional_cave_page_ro;
+        out_report->cave_is_clean_zero = all_zero ? 1U : 0U;
+        out_report->cave_magic_present = (ch->magic == A7R3_CAVE_HEADER_MAGIC) ? 1U : 0U;
+    }
+    return A7R3_OK;
+}
+
+A7R3Status a7r3_bringup_stage1_sd_4k_check(A7R3Tab7Addon *addon,
+                                           A7R3BringupStageReport *out_report) {
+    if (out_report) {
+        tab7_memzero(out_report, sizeof(*out_report));
+        out_report->stage_executed = 1U;
+    }
+    if (!addon || addon->clip_open || tab7_is_busy_recording(addon)) {
+        return A7R3_ERR_BAD_STATE;
+    }
+    A7R3LinuxConsumer *cons = &addon->consumer;
+    if (!cons->fsys.fsys_open || !cons->fsys.fsys_write || !cons->fsys.fsys_close) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    if (cons->media_dir[0] == '/' && cons->media_dir[1] == 'd' &&
+        cons->media_dir[2] == 'e' && cons->media_dir[3] == 'v') {
+        (void)a7r3_linux_consumer_resolve_sd_drive(cons, NULL);
+    }
+    if (a7r3_is_forbidden_camera_flash_path(cons->media_dir)) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+
+    char path[64];
+    tab7_memzero(path, sizeof(path));
+    size_t n = 0U;
+    while (cons->media_dir[n] != '\0' && n < 48U) {
+        path[n] = cons->media_dir[n];
+        ++n;
+    }
+    if (n > 0U && path[n - 1U] != '/') {
+        path[n++] = '/';
+    }
+    const char *k_leaf = "TEST4K.BIN"; /* Strict 8.3 short filename */
+    for (size_t j = 0U; k_leaf[j] != '\0' && n + 1U < sizeof(path); ++j) {
+        path[n++] = k_leaf[j];
+    }
+    path[n] = '\0';
+
+    /* Reuse `addon->consumer.hdr_page` (4096B aligned) so stack stays < 128B! */
+    uint8_t *sector = (uint8_t *)&cons->hdr_page;
+    tab7_memzero(sector, A7R3_PAGE_ALIGN_BYTES);
+    const char *k_sig = "A7R3STG1";
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        sector[i] = (uint8_t)k_sig[i];
+    }
+
+    void *hndl = NULL;
+    if (cons->fsys.fsys_open(path, &hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW) != 0 || !hndl) {
+        return A7R3_ERR_IO_OPEN;
+    }
+    int32_t nw = cons->fsys.fsys_write(hndl, sector, A7R3_PAGE_ALIGN_BYTES);
+    if (cons->fsys.fsys_flush) {
+        (void)cons->fsys.fsys_flush(hndl);
+    }
+    (void)cons->fsys.fsys_close(hndl);
+    if (nw != (int32_t)A7R3_PAGE_ALIGN_BYTES) {
+        return A7R3_ERR_IO_WRITE;
+    }
+
+    if (out_report) {
+        out_report->fsys_syms_ok = 1U;
+        tab7_copy_str(out_report->sd_drive_root, sizeof(out_report->sd_drive_root), cons->media_dir);
+        tab7_copy_str(out_report->test_file_path, sizeof(out_report->test_file_path), path);
+    }
+    return A7R3_OK;
+}
+
+A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
+                                          uint32_t target_frames,
+                                          uint32_t timeout_ms,
+                                          A7R3BringupStageReport *out_report) {
+    if (out_report) {
+        tab7_memzero(out_report, sizeof(*out_report));
+        out_report->stage_executed = 3U;
+    }
+    if (!addon || !addon->ctrl || target_frames == 0U || timeout_ms == 0U) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    if (TAB7_LOAD_ACQ(&addon->enabled_ui) == 0U) {
+        if (a7r3_tab7_set_value(addon, A7R3_TAB7_PROC_ENABLE, 1) != 0) {
+            return A7R3_ERR_BAD_STATE;
+        }
+    }
+    /* Wait briefly for `LIRO` periodic tick to acknowledge `ARMED` */
+    uint32_t waited = 0U;
+    while (TAB7_LOAD_ACQ(&addon->ctrl->state) == (uint32_t)A7R3_REC_IDLE && waited < timeout_ms) {
+        tab7_sleep_1ms();
+        ++waited;
+    }
+    A7R3Status st = a7r3_tab7_on_movie_rec_button(addon, NULL);
+    if (st != A7R3_OK) {
+        return st;
+    }
+
+    const bool has_bg_worker = (TAB7_LOAD_ACQ(&addon->worker_running) != 0U);
+    while (waited < timeout_ms) {
+        if (!has_bg_worker) {
+            (void)a7r3_tab7_addon_worker_step(addon, NULL);
+        }
+        uint32_t prod_st = TAB7_LOAD_ACQ(&addon->ctrl->state);
+        if (prod_st == (uint32_t)A7R3_REC_QUARANTINED || prod_st == (uint32_t)A7R3_REC_ERROR) {
+            return A7R3_ERR_HW_START;
+        }
+        if (TAB7_LOAD_ACQ(&addon->ctrl->write_seq) >= target_frames) {
+            break;
+        }
+        tab7_sleep_1ms();
+        ++waited;
+    }
+
+    /* Request clean stop and wait for tail drain + `DmmFree` (`state == ARMED`) */
+    TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+    while (waited < timeout_ms * 2U) {
+        if (!has_bg_worker) {
+            (void)a7r3_tab7_addon_worker_step(addon, NULL);
+        }
+        uint32_t prod_st = TAB7_LOAD_ACQ(&addon->ctrl->state);
+        if (prod_st == (uint32_t)A7R3_REC_QUARANTINED) {
+            return A7R3_ERR_HW_START;
+        }
+        if (prod_st == (uint32_t)A7R3_REC_ARMED && !addon->clip_open) {
+            break;
+        }
+        tab7_sleep_1ms();
+        ++waited;
+    }
+
+    if (out_report) {
+        out_report->fsys_syms_ok   = 1U;
+        out_report->active_pool_id = TAB7_LOAD_ACQ(&addon->ctrl->active_pool_id);
+        out_report->written_frames = TAB7_LOAD_ACQ(&addon->ctrl->written_frames);
+        out_report->dropped_frames = TAB7_LOAD_ACQ(&addon->ctrl->dropped_frames);
+        out_report->wav_bytes      = TAB7_LOAD_ACQ(&addon->ctrl->wav_data_bytes);
+        tab7_copy_str(out_report->sd_drive_root, sizeof(out_report->sd_drive_root), addon->consumer.media_dir);
+        tab7_copy_str(out_report->test_file_path, sizeof(out_report->test_file_path), addon->consumer.craw_path);
+    }
+    return (TAB7_LOAD_ACQ(&addon->ctrl->written_frames) >= target_frames) ? A7R3_OK : A7R3_ERR_IO_WRITE;
+}
+
+/* ============================================================================
+ * 5. Process-Local Singleton & Safe `im.elf` `/tmp_bt/craw_arm` Constructor
  * ============================================================================ */
 
 static A7R3Tab7Addon g_a7r3_tab7_singleton;
@@ -549,6 +846,10 @@ int32_t a7r3_craw_addon_tab7_set(uint32_t proc_id, int32_t val) {
     return a7r3_tab7_set_value(&g_a7r3_tab7_singleton, proc_id, val);
 }
 
+int32_t a7r3_craw_addon_tab7_cycle(uint32_t proc_id, int32_t step_delta) {
+    return a7r3_tab7_cycle_value(&g_a7r3_tab7_singleton, proc_id, step_delta);
+}
+
 int32_t a7r3_craw_addon_tab7_gray(uint32_t proc_id) {
     return a7r3_tab7_is_grayout(&g_a7r3_tab7_singleton, proc_id);
 }
@@ -557,12 +858,41 @@ const char *a7r3_craw_addon_tab7_label(uint32_t synth_res_id) {
     return a7r3_tab7_get_utf8_label(synth_res_id);
 }
 
+const char *a7r3_craw_addon_tab7_value_label(uint32_t proc_id) {
+    return a7r3_tab7_get_current_value_label(&g_a7r3_tab7_singleton, proc_id);
+}
+
+const A7R3Tab7ItemSpec *a7r3_craw_addon_tab7_item_spec(uint32_t row_index) {
+    return a7r3_tab7_get_item_spec(row_index);
+}
+
 A7R3Status a7r3_craw_addon_on_rec_key(const A7R3ClipCameraMeta *meta) {
     return a7r3_tab7_on_movie_rec_button(&g_a7r3_tab7_singleton, meta);
 }
 
 void a7r3_craw_addon_on_standby(void) {
     a7r3_tab7_on_power_inact(&g_a7r3_tab7_singleton);
+}
+
+A7R3Status a7r3_craw_addon_run_stage0(A7R3BringupStageReport *out_report) {
+    A7R3InfraFsysSymtab syms;
+    A7R3Status st = a7r3_tab7_addon_resolve_camera_fsys(&syms);
+    if (st != A7R3_OK) {
+        return st;
+    }
+    const void *ro_page = g_a7r3_tab7_singleton.mapped_page_base;
+    return a7r3_bringup_stage0_readonly_probe(&syms, ro_page, out_report);
+}
+
+A7R3Status a7r3_craw_addon_run_stage1(A7R3BringupStageReport *out_report) {
+    return a7r3_bringup_stage1_sd_4k_check(&g_a7r3_tab7_singleton, out_report);
+}
+
+A7R3Status a7r3_craw_addon_run_stage3(uint32_t target_frames,
+                                      uint32_t timeout_ms,
+                                      A7R3BringupStageReport *out_report) {
+    return a7r3_bringup_stage3_short_clip(&g_a7r3_tab7_singleton, target_frames,
+                                          timeout_ms, out_report);
 }
 
 #if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD)

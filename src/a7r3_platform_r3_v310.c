@@ -47,11 +47,15 @@ A7R3_SEC_HEADER const A7R3CaveResidentHeader g_a7r3_cave_header = {
     .isr_irq0f_vma    = (uint32_t)(uintptr_t)&a7r3_r3v310_dfe_irq0f_isr,
     .tick_entry_vma   = (uint32_t)(uintptr_t)&a7r3_r3v310_cave_periodic_tick,
     .hook_wrapper_vma = (uint32_t)(uintptr_t)&a7r3_r3v310_hooked_slot_passthrough,
+    .boot_default_vma = (uint32_t)(uintptr_t)&a7r3_r3v310_cave_boot_and_hook_default,
 #else
     .isr_irq0f_vma    = 0U,
     .tick_entry_vma   = 0U,
     .hook_wrapper_vma = 0U,
+    .boot_default_vma = 0U,
 #endif
+    .default_slot_vma = (uint32_t)A7R3_VMA_LIRO_TICK_SLOT_YCPIN,
+    .default_orig_vma = (uint32_t)A7R3_VMA_LIRO_TICK_ORIG_YCPIN,
     .reserved_pad     = { 0U }
 };
 
@@ -1044,7 +1048,8 @@ uintptr_t a7r3_r3v310_hooked_slot_passthrough(uintptr_t a0, uintptr_t a1,
     return fn(a0, a1, a2, a3);
 }
 
-A7R3Status a7r3_liro_install_tick_slot(volatile uintptr_t *writable_fn_slot) {
+A7R3Status a7r3_liro_install_verified_tick_slot(volatile uintptr_t *writable_fn_slot,
+                                                uintptr_t expected_orig_fn) {
     if (!writable_fn_slot || (uintptr_t)writable_fn_slot & (sizeof(uintptr_t) - 1U)) {
         return A7R3_ERR_ALIGNMENT;
     }
@@ -1063,11 +1068,28 @@ A7R3Status a7r3_liro_install_tick_slot(volatile uintptr_t *writable_fn_slot) {
     if (cur_fn == 0U || cur_fn == (uintptr_t)&a7r3_r3v310_hooked_slot_passthrough) {
         return A7R3_ERR_INVALID_ARG;
     }
+    /* Target-Pointer Fuse: verify stock function pointer matches BEFORE modifying slot! */
+    if (expected_orig_fn != 0U && cur_fn != expected_orig_fn) {
+        return A7R3_ERR_FW_MISMATCH;
+    }
     V310_STORE_REL(&g_a7r3_hooked_orig_fn, cur_fn);
     g_a7r3_hooked_slot_ptr = writable_fn_slot;
     V310_STORE_REL(writable_fn_slot, (uintptr_t)&a7r3_r3v310_hooked_slot_passthrough);
     v310_flush_slot_cacheline(writable_fn_slot);
     return A7R3_OK;
+}
+
+A7R3Status a7r3_liro_install_tick_slot(volatile uintptr_t *writable_fn_slot) {
+    return a7r3_liro_install_verified_tick_slot(writable_fn_slot, 0U);
+}
+
+A7R3Status a7r3_liro_install_default_v310_tick_slot(void) {
+#if defined(__arm__) && !defined(__linux__)
+    volatile uintptr_t *slot = (volatile uintptr_t *)(uintptr_t)A7R3_VMA_LIRO_TICK_SLOT_YCPIN;
+    return a7r3_liro_install_verified_tick_slot(slot, (uintptr_t)A7R3_VMA_LIRO_TICK_ORIG_YCPIN);
+#else
+    return A7R3_ERR_BAD_STATE;
+#endif
 }
 
 A7R3Status a7r3_liro_uninstall_tick_slot(void) {
@@ -1080,6 +1102,41 @@ A7R3Status a7r3_liro_uninstall_tick_slot(void) {
     v310_flush_slot_cacheline(slot);
     g_a7r3_hooked_slot_ptr = NULL;
     V310_STORE_REL(&g_a7r3_hooked_orig_fn, 0U);
+    return A7R3_OK;
+}
+
+A7R3Status a7r3_liro_stage2_dmm_loopback(A7R3R3V310TargetCtx *liro_ctx,
+                                         uint32_t test_frames_26k,
+                                         A7R3Stage2DmmReport *out_report) {
+    if (out_report) {
+        v310_memzero(out_report, sizeof(*out_report));
+    }
+    if (!liro_ctx || liro_ctx->dmm_allocated || liro_ctx->dma_quarantined) {
+        return A7R3_ERR_BAD_STATE;
+    }
+    if (!liro_ctx->has_custom_liro_syms && liro_ctx->camaif_port5_this != NULL) {
+        A7R3Status pf = r3v310_verify_boot_v310_rom(liro_ctx->camaif_port5_this);
+        if (pf != A7R3_OK) {
+            return pf;
+        }
+    }
+    uint32_t nf = (test_frames_26k >= 16U && test_frames_26k <= 64U) ? test_frames_26k : 32U;
+    uint32_t req_bytes = nf * A7R3_CRAW_HW_SLOT_26K_BYTES;
+    void *cpu_va = NULL;
+    uint32_t pa = r3v310_alloc_ring_uc(liro_ctx, A7R3_DMM_RAW_POOL_ID,
+                                       req_bytes, A7R3_PAGE_ALIGN_BYTES, &cpu_va);
+    if (pa == 0U || cpu_va == NULL) {
+        return A7R3_ERR_NO_MEM;
+    }
+    if (out_report) {
+        out_report->winning_pool_id = liro_ctx->active_pool_id;
+        out_report->blk_handle      = liro_ctx->active_dmm_blk.blk_handle;
+        out_report->phys_addr       = pa;
+        out_report->allocated_bytes = liro_ctx->active_ring_bytes;
+        out_report->requested_bytes = req_bytes;
+    }
+    /* Immediately return the `:uc` block via `DmmFree(blk_handle, 0)` (`0x63D2601B`)! */
+    r3v310_free_ring_uc(liro_ctx, pa, cpu_va, liro_ctx->active_ring_bytes);
     return A7R3_OK;
 }
 
@@ -1870,4 +1927,14 @@ A7R3Status a7r3_r3v310_cave_boot_init(void *camaif_port5_this,
         return st;
     }
     return a7r3_craw_recorder_init(&g_a7r3_cave_recorder, &ops, A7R3_FSYS_SLOT1_MOUNT);
+}
+
+A7R3Status a7r3_r3v310_cave_boot_and_hook_default(void) {
+    /* Pass `NULL` so `a7r3_liro_producer_init` resolves `*(0x6472E928) -> 0x641FDC3C` on ARM
+     * and runs the read-only `ILCE-7RM3 v3.10` preflight fuse BEFORE hooking `0x6467B0D8`! */
+    A7R3Status st = a7r3_r3v310_cave_boot_init(NULL, NULL);
+    if (st != A7R3_OK) {
+        return st;
+    }
+    return a7r3_liro_install_default_v310_tick_slot();
 }

@@ -1189,12 +1189,28 @@ def build_full_artifacts(out_dir: Path = BUILD_DIR, quiet: bool = False) -> int:
     cave_info = link_liro_cave([rec_o, plat_o], cave_elf, cave_bin)
 
     raw_bin = cave_bin.read_bytes()
-    magic, abi_ver, cave_base, ring_pa, ring_vma, isr_vma, tick_vma, hook_vma = struct.unpack_from(
-        "<8s7I", raw_bin, 0
-    )
+    (
+        magic,
+        abi_ver,
+        cave_base,
+        ring_pa,
+        ring_vma,
+        isr_vma,
+        tick_vma,
+        hook_vma,
+        boot_def_vma,
+        def_slot_vma,
+        def_orig_vma,
+    ) = struct.unpack_from("<8s10I", raw_bin, 0)
     assert magic == b"A7R3MOD2" and abi_ver == 2, f"Bad cave header magic/version: {magic!r}"
     assert cave_base == 0x647EC000 and ring_pa == 0x047EC040 and ring_vma == 0x647EC040
-    assert (isr_vma & 1) == 1 and (tick_vma & 1) == 1 and (hook_vma & 1) == 1, "Cave entry VMAs must have Thumb bit 0 set!"
+    assert def_slot_vma == 0x6467B0D8 and def_orig_vma == 0x63BFE933
+    assert (
+        (isr_vma & 1) == 1
+        and (tick_vma & 1) == 1
+        and (hook_vma & 1) == 1
+        and (boot_def_vma & 1) == 1
+    ), "Cave entry VMAs must have Thumb bit 0 set!"
 
     # 2. Compile & link `im.elf` Pure-RAM `.so` (`build/a7r3_craw_tab7_ram.so`)
     pic_flags = [

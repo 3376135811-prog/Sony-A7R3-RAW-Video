@@ -1830,6 +1830,149 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 15: Zero-.text writable GOT slot passthrough + atomic restore + .so singleton exports\n");
 
+    /* --- Test 16: Target-Pointer Fuse + Tab 7 Page 2 `A7R3Tab7ItemSpec` + Stage 0..3 Bring-Up Suite --- */
+    {
+        /* 1. Verify Target-Pointer Fuse (`a7r3_liro_install_verified_tick_slot`) rejects wrong stock ptr! */
+        volatile uintptr_t fuse_slot = (uintptr_t)&mock_liro_periodic_fn;
+        if (a7r3_liro_install_verified_tick_slot(&fuse_slot, (uintptr_t)0xDEADBEEFUL) != A7R3_ERR_FW_MISMATCH ||
+            fuse_slot != (uintptr_t)&mock_liro_periodic_fn) {
+            fprintf(stderr, "FAIL: Test 16 target-pointer fuse did not reject mismatched function pointer!\n");
+            return 1;
+        }
+        if (a7r3_liro_install_verified_tick_slot(&fuse_slot, (uintptr_t)&mock_liro_periodic_fn) != A7R3_OK ||
+            a7r3_liro_uninstall_tick_slot() != A7R3_OK ||
+            fuse_slot != (uintptr_t)&mock_liro_periodic_fn) {
+            fprintf(stderr, "FAIL: Test 16 verified tick slot install/uninstall roundtrip failed!\n");
+            return 1;
+        }
+        if (g_a7r3_cave_header.default_slot_vma != (uint32_t)A7R3_VMA_LIRO_TICK_SLOT_YCPIN ||
+            g_a7r3_cave_header.default_orig_vma != (uint32_t)A7R3_VMA_LIRO_TICK_ORIG_YCPIN) {
+            fprintf(stderr, "FAIL: Test 16 CaveResidentHeader default slot constants mismatch!\n");
+            return 1;
+        }
+
+        /* 2. Verify all 4 Native Tab 7 Page 2 `A7R3Tab7ItemSpec` descriptors & wheel cycling */
+        A7R3Tab7Addon *s_addon = a7r3_craw_addon_instance();
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_ARMED, __ATOMIC_RELEASE);
+        (void)a7r3_tab7_addon_init(s_addon, &g_a7r3_shared_ring_ctrl, &fsys_t13, NULL, A7R3_FSYS_SLOT1_MOUNT);
+        if (a7r3_craw_addon_tab7_item_spec(4U) != NULL) {
+            fprintf(stderr, "FAIL: Test 16 out-of-bounds item_spec did not return NULL!\n");
+            return 1;
+        }
+        for (uint32_t row = 0U; row < A7R3_TAB7_PAGE2_ITEM_COUNT; ++row) {
+            const A7R3Tab7ItemSpec *sp = a7r3_craw_addon_tab7_item_spec(row);
+            if (!sp || sp->proc_id != (A7R3_TAB7_PROC_ENABLE + row) ||
+                a7r3_craw_addon_tab7_label(sp->item_label_res_id) == NULL ||
+                a7r3_craw_addon_tab7_label(sp->guide_res_id) == NULL ||
+                a7r3_craw_addon_tab7_value_label(sp->proc_id) == NULL) {
+                fprintf(stderr, "FAIL: Test 16 incomplete Tab 7 Page 2 spec at row %u!\n", row);
+                return 1;
+            }
+        }
+        /* Cycle Preset (`0x7F08`: 4 options `0->1->2->3->0` and `-1` back to `3`) */
+        (void)a7r3_craw_addon_tab7_set(A7R3_TAB7_PROC_PRESET, 3);
+        if (a7r3_craw_addon_tab7_cycle(A7R3_TAB7_PROC_PRESET, +1) != 0 ||
+            a7r3_craw_addon_tab7_cycle(A7R3_TAB7_PROC_PRESET, -1) != 3) {
+            fprintf(stderr, "FAIL: Test 16 Tab 7 option wrap-around cycle failed!\n");
+            return 1;
+        }
+        (void)a7r3_craw_addon_tab7_set(A7R3_TAB7_PROC_PRESET, 0);
+
+        /* 3. Stage 0 (Read-Only Probe) & Stage 1 (`B:/TEST4K.BIN` 4096B SD check) */
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'B';
+
+        uint8_t zero_cave64[64] = { 0 };
+        A7R3BringupStageReport rep0_empty, rep0_loaded, rep1, rep3;
+        if (a7r3_bringup_stage0_readonly_probe(&fsys_t13, zero_cave64, &rep0_empty) != A7R3_OK ||
+            rep0_empty.cave_is_clean_zero != 1U || rep0_empty.cave_magic_present != 0U ||
+            strcmp(rep0_empty.sd_drive_root, "B:") != 0) {
+            fprintf(stderr, "FAIL: Test 16 Stage 0 clean-cave probe failed!\n");
+            return 1;
+        }
+        if (a7r3_bringup_stage0_readonly_probe(&fsys_t13, &g_a7r3_cave_header, &rep0_loaded) != A7R3_OK ||
+            rep0_loaded.cave_magic_present != 1U || rep0_loaded.cave_is_clean_zero != 0U) {
+            fprintf(stderr, "FAIL: Test 16 Stage 0 loaded-cave probe failed!\n");
+            return 1;
+        }
+
+        if (a7r3_craw_addon_run_stage1(&rep1) != A7R3_OK ||
+            strcmp(rep1.test_file_path, "B:/TEST4K.BIN") != 0) {
+            fprintf(stderr, "FAIL: Test 16 Stage 1 4KB SD write check failed!\n");
+            return 1;
+        }
+        char stg1_host_path[256];
+        snprintf(stg1_host_path, sizeof(stg1_host_path), "%s/TEST4K.BIN", tmp_dir);
+        FILE *f1 = fopen(stg1_host_path, "rb");
+        char sig8[8] = { 0 };
+        long f1_sz = 0;
+        if (f1) {
+            (void)fread(sig8, 1U, 8U, f1);
+            (void)fseek(f1, 0L, SEEK_END);
+            f1_sz = ftell(f1);
+            fclose(f1);
+        }
+        unlink(stg1_host_path);
+        if (!f1 || f1_sz != 4096L || memcmp(sig8, "A7R3STG1", 8U) != 0) {
+            fprintf(stderr, "FAIL: Test 16 Stage 1 TEST4K.BIN payload/size mismatch (sz=%ld)!\n", f1_sz);
+            return 1;
+        }
+
+        /* 4. Stage 2 (`DmmAlloc` + immediate `DmmFree` loopback, zero DMA start) & Stage 3 (16f short clip) */
+        const uint32_t kPool160M_16  = 160U * 1024U * 1024U;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_16;
+        g_mock_liro.pool_backing     = (uint8_t *)calloc(1U, kPool160M_16);
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_16;
+        g_mock_fsys.ddr1_backing     = g_mock_liro.pool_backing;
+
+        A7R3R3V310TargetCtx ctx16;
+        memset(&ctx16, 0, sizeof(ctx16));
+        (void)a7r3_liro_producer_bind_symtab(&ctx16, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx16, &sim_camaif);
+
+        A7R3Stage2DmmReport rep2;
+        if (a7r3_liro_stage2_dmm_loopback(&ctx16, 32U, &rep2) != A7R3_OK ||
+            rep2.winning_pool_id != A7R3_DMM_RAW_POOL_ALT_0 ||
+            rep2.requested_bytes != 32U * A7R3_CRAW_HW_SLOT_26K_BYTES ||
+            g_mock_liro.camaif_started || g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 16 Stage 2 DMM loopback failed or leaked handle!\n");
+            return 1;
+        }
+
+        uint8_t *lpcm16 = (uint8_t *)calloc(1U, 32768U);
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+        g_a7r3_shared_ring_ctrl.clip_index      = 14U;
+        (void)a7r3_tab7_addon_init(s_addon, &g_a7r3_shared_ring_ctrl, &fsys_t13, lpcm16, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_craw_addon_tab7_set(A7R3_TAB7_PROC_RING_FRAMES, 1 /* 32f */);
+
+        SplitThreadArgs ta16 = {
+            .liro_ctx = &ctx16, .ctrl = &g_a7r3_shared_ring_ctrl,
+            .lpcm_buf = lpcm16, .target_frames = 32U, .prod_err = 0
+        };
+        pthread_t prod16;
+        if (pthread_create(&prod16, NULL, liro_producer_thread_fn, &ta16) != 0) {
+            fprintf(stderr, "FAIL: Test 16 pthread_create\n");
+            return 1;
+        }
+        if (a7r3_craw_addon_run_stage3(18U, 2000U, &rep3) != A7R3_OK ||
+            rep3.written_frames < 18U || rep3.dropped_frames != 0U ||
+            strcmp(rep3.test_file_path, "B:/MOV00015.CRW") != 0 ||
+            g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 16 Stage 3 short-clip bring-up failed (wf=%u path=%s)!\n",
+                    rep3.written_frames, rep3.test_file_path);
+            return 1;
+        }
+        pthread_join(prod16, NULL);
+        free(lpcm16);
+        free(g_mock_liro.pool_backing);
+    }
+    printf("  [PASS] Test 16: Target-pointer fuse (0x6467B0D8) + Tab 7 ItemSpec table + Stage 0..3 bring-up suite\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 16; ++ci) {
