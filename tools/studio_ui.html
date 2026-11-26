@@ -467,7 +467,9 @@ const PRESET_NAMES = [
   "2.6K 16:9 23.98p (97.8 MB/s)",
   "2.6K 16:9 25.00p (102.0 MB/s)",
   "2.6K Scope 59.94p (163.0 MB/s)",
-  "3.7K Scope 23.98p (135.5 MB/s)"
+  "3.7K Scope 23.98p (135.5 MB/s)",
+  "3.2K 16:9 23.98p (137.5 MB/s)",
+  "2.5K HFR 119.88p (311.8 MB/s)"
 ];
 
 let menuOpen = false;
@@ -546,7 +548,7 @@ async function wheelCycle(dir) {
   let ring = latestTel.ring_frames;
 
   if (menuIdx === 0) enabled = enabled ? 0 : 1;
-  else if (menuIdx === 1) preset = (preset + dir + 4) % 4;
+  else if (menuIdx === 1) preset = (preset + dir + PRESET_NAMES.length) % PRESET_NAMES.length;
   else if (menuIdx === 2) ring = (ring === 64) ? 32 : (ring === 32 ? 16 : 64);
   else if (menuIdx === 3) wavSync = wavSync ? 0 : 1;
 

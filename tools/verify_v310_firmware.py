@@ -246,10 +246,31 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
     expected_vtbl = (0x63CD0371, 0x63CD031F, 0x63CD02AF, 0x63CCF015, 0x637966E5)
     assert vtbl == expected_vtbl, f"CamAif vtable mismatch: {[hex(x) for x in vtbl]}"
 
-    # Verify GOT static singletons (Port 5 DfeCamAif, Port 5 AifSubDma, CamRdc0)
+    # Verify GOT static singletons (DFECore, Port 5 DfeCamAif, Port 5 AifSubDma, CamRdc0)
+    assert read_u32(0x6472B3C8)[0] == 0x641FD4C4, "DFECore GOT mismatch"
     assert read_u32(0x6472E928)[0] == 0x641FDC3C, "Port 5 DfeCamAif GOT mismatch"
     assert read_u32(0x6472D1FC)[0] == 0x641FDD20, "Port 5 AifSubDma GOT mismatch"
     assert read_u32(0x6472F11C)[0] == 0x641FDC90, "CamRdc0 GOT mismatch"
+
+    # Verify CamRdc0 silicon companding literal pool @ 0x6379B79C (`[mmio + 0xA8720..0xA872C]`)
+    # and prove it is the exact zero-error forward transform of `y_knots_7010 = (8000, 10400, 12900, 14100)`!
+    camrdc_curve = read_u32(0x6379B79C, 4)
+    assert camrdc_curve == (0x0C8007D0, 0x1FA41644, 0x1C200FA0, 0x2F2B2742), (
+        f"CamRdc0 curve literal pool mismatch: {[hex(x) for x in camrdc_curve]}"
+    )
+    y_knots = (8000, 10400, 12900, 14100)
+    sc = [y >> 2 for y in y_knots]  # 12-bit input knots: [2000, 2600, 3225, 3525]
+    x_knees = [sc[0]]
+    for i in range(1, 4):
+        x_knees.append(x_knees[-1] + ((sc[i] - sc[i - 1]) << i))
+    y_intercepts = [y_knots[i] - (x_knees[i] << (1 - i) if i == 0 else (x_knees[i] >> (i - 1))) for i in range(4)]
+    packed_expected = (
+        (x_knees[1] << 16) | x_knees[0],
+        (x_knees[3] << 16) | x_knees[2],
+        (y_intercepts[1] << 16) | y_intercepts[0],
+        (y_intercepts[3] << 16) | y_intercepts[2],
+    )
+    assert packed_expected == camrdc_curve, f"0x7010 algebraic mismatch: {packed_expected} != {camrdc_curve}"
 
     # Verify all 3 writable periodic LIRO task callback slots & their exact stock Thumb targets!
     verified_tick_slots = [
@@ -286,6 +307,7 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
         0x63D2601B,  # DmmFree
         0x63D260C9,  # DmmAlloc
         0x6379B5E5,  # CamRdc0::Setup
+        0x63CD03F3,  # CamAif::LookupPortDesc
         0x63CD042B,  # BuildTransferRingWindow
         0x63CCF4AB,  # AifSubDma::GetCurAddr
         0x63CCF3AD,  # AifSubDma::SetWindow
@@ -294,6 +316,8 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
         0x63CD0371,  # CamAif::Start
         0x63CD031F,  # CamAif::StopTrig
         0x63CD02AF,  # CamAif::Stop
+        0x63606289,  # GetLpcmMgr(1 -> 0x641A3514)
+        0x63C01B0B,  # QueryLpcmStatus(mgr, out104)
     ]
     for fvma in verified_fn_vmas:
         hw0, hw1 = read_u16(fvma & ~1, 2)
@@ -301,7 +325,7 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
 
     print(
         f"  [PASS] nflasha3.img (LIRO v3.10): ORIL cave [0x647EC000..0x648C5FFC) verified free, "
-        f"CamAif vtable, 3 GOT singletons, 4 Port 5 modes & {len(verified_fn_vmas)} kernel entry VMAs exact!"
+        f"CamRdc0 0x7010 silicon regs, 4 GOT singletons, 4 Port 5 modes & {len(verified_fn_vmas)} kernel VMAs exact!"
     )
 
     # 2. Read-only `libObj.so` (`im.elf` userland) dynamic symbol & SONAME verification

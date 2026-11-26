@@ -168,6 +168,38 @@ static const A7R3CrawPresetDesc k_a7r3_presets[A7R3_PRESET_COUNT] = {
         .fps_num     = 24000UL,
         .fps_den     = 1001UL,
         .label       = "3.7K Scope 23.98p"
+    },
+    {
+        /* 3200 * 1792 = 5,734,400 B = 1400 * 4096 B (3.2K 16:9 from 4K Full, V90)
+         * lcut_px = 416 (13*32) & rcut_px = 416 (13*32): exact 32-byte ARW2 block boundaries! */
+        .preset_id   = (uint8_t)A7R3_PRESET_32K_16_9_24P,
+        .drive_mode  = A7R3_DRIVEMODE_4K_FULL,
+        .sensor_w    = 4032U,
+        .sensor_h    = 2277U,
+        .lcut_px     = 416U,
+        .rcut_px     = 416U,
+        .out_w       = 3200U,
+        .out_h       = 1792U,
+        .frame_bytes = 5734400UL,
+        .fps_num     = 24000UL,
+        .fps_den     = 1001UL,
+        .label       = "3.2K 16:9 23.98p"
+    },
+    {
+        /* 2560 * 1016 = 2,600,960 B = 635 * 4096 B (Native 0x26 2656x1022 S&Q / 119.88p HFR)
+         * lcut_px = 64 (2*32) & rcut_px = 32 (1*32): exact 32-byte ARW2 block boundaries! */
+        .preset_id   = (uint8_t)A7R3_PRESET_25K_HFR_120P,
+        .drive_mode  = A7R3_DRIVEMODE_26K_HFR,
+        .sensor_w    = 2656U,
+        .sensor_h    = 1022U,
+        .lcut_px     = 64U,
+        .rcut_px     = 32U,
+        .out_w       = 2560U,
+        .out_h       = 1016U,
+        .frame_bytes = 2600960UL,
+        .fps_num     = 120000UL,
+        .fps_den     = 1001UL,
+        .label       = "2.5K HFR 119.88p"
     }
 };
 

@@ -55,14 +55,16 @@ extern "C" {
 #define A7R3_TAB7_RES_GUIDE_PRESET    0x7F020010U
 #define A7R3_TAB7_RES_GUIDE_RING      0x7F020011U
 #define A7R3_TAB7_RES_GUIDE_WAV       0x7F020012U
+#define A7R3_TAB7_RES_OPT_32K_24P     0x7F020013U
+#define A7R3_TAB7_RES_OPT_25K_120P    0x7F020014U
 
 /* Structured Route-A1 Native Tab 7 Page 2 row descriptor (`a7r3-ram-extension-menu` compatible) */
 typedef struct A7R3Tab7ItemSpec {
     uint32_t proc_id;                 /* 0x7F07..0x7F0A */
     uint32_t item_label_res_id;       /* Left-hand row title resource ID */
     uint32_t guide_res_id;            /* In-Camera Guide popup description ID */
-    uint32_t option_count;            /* Number of selectable values (2..4) */
-    uint32_t option_res_ids[4];       /* Option label resource IDs for values 0..3 */
+    uint32_t option_count;            /* Number of selectable values (2..6) */
+    uint32_t option_res_ids[6];       /* Option label resource IDs for values 0..5 */
 } A7R3Tab7ItemSpec;
 
 /* ============================================================================
@@ -77,6 +79,9 @@ typedef struct A7R3Tab7Addon {
     /* `/dev/mem` mapping bookkeeping (only populated when mapped from real camera RAM) */
     void              *mapped_page_base;
     uint32_t           mapped_page_bytes;
+    void              *mapped_lpcm_base;
+    uint32_t           mapped_lpcm_bytes;
+    uint32_t           mapped_lpcm_pa;
     int                devmem_fd;
 
     /* Atomic worker & menu state (never touches `viewUnified2.so` from worker thread!) */

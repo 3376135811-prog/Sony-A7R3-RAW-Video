@@ -80,6 +80,15 @@ typedef void     (*a7r3_aif_subdma_set_thresh_fn)(void *subdma_this,
 
 /* Verified DFECore::CamAif vtable methods (0x63CD0371 Start, 0x63CD031F StopTrig, 0x63CD02AF Stop) */
 typedef void     (*a7r3_camaif_method_void_fn)(void *camaif_this);
+typedef const uint16_t *(*a7r3_camaif_lookup_desc_fn)(void *camaif_this, const void *mode_row);
+
+/* Verified WriteLpcm0 (`0x63606289(1) -> 0x641A3514`, `0x63C01B0B`) & optional host overrides */
+typedef void    *(*a7r3_lpcm_get_mgr_fn)(uint32_t lpcm_ch_id);
+typedef int32_t  (*a7r3_lpcm_query_status_fn)(void *lpcm_mgr, void *out_info104);
+typedef bool     (*a7r3_query_sensor_geom_fn)(uint16_t *out_sensor_w, uint16_t *out_sensor_h);
+typedef bool     (*a7r3_query_lpcm_ring_fn)(uint32_t *out_ring_pa,
+                                            uint32_t *out_ring_bytes,
+                                            uint32_t *out_wp_off);
 
 /* Verified `/lib/libInfraFsys.so` & `/lib/libInfraMediaCommon.so` dynamic symbols:
  *   CRITICAL: Disassembly @ `0xA0E8` (`libInfraMediaCommon.so`) & `0x1CD4A` (`libInfraFsys.so`)
@@ -136,6 +145,9 @@ typedef struct A7R3LiroKernelSymtab {
     a7r3_camaif_method_void_fn      camaif_stop;
     a7r3_dfecore_irq_ctl_fn         trig_irq_en;
     a7r3_dfecore_irq_ctl_fn         trig_irq_mask;
+    /* Optional live `DFECore` sensor geometry & `WriteLpcm0` hooks (`NULL`-safe) */
+    a7r3_query_sensor_geom_fn       query_sensor_geom;
+    a7r3_query_lpcm_ring_fn         query_lpcm_ring;
 } A7R3LiroKernelSymtab;
 
 /* Host 64-bit layout helper for simulating `DFECore::CamAif` + `AifSubDma` without 4B pointer overlap */
@@ -173,6 +185,9 @@ typedef struct A7R3R3V310TargetCtx {
     uint32_t              last_hw_slot;
     uint32_t              stop_settled_cur_pa;
     bool                  dma_quarantined;
+
+    /* Scratch buffer for `QueryLpcmStatus` (`0x63C01B0B`, 104B) so ARMv7 kernel stack stays <96B! */
+    _Alignas(8) uint8_t   lpcm_status_scratch[112];
 
     /* Bound `libInfraFsys.so` dispatch table & open file handle slots */
     A7R3InfraFsysSymtab   fsys;
@@ -232,6 +247,13 @@ uint32_t a7r3_calc_hw_ring_delta(uint32_t cur_pa,
                                  uint32_t raw_bytes,
                                  uint32_t ring_frames,
                                  uint32_t *inout_last_slot);
+
+/* Adapts `requested` preset to live `DFECore` Port 5 sensor geometry (`2656x1542`, `2656x1022`,
+ * or `4032x2277`) so `CamRdc0` + `AifSubDma` NEVER overflow or underflow VSYNC slots!
+ * Returns `(A7R3CrawPresetId)A7R3_PRESET_COUNT` if `(live_sw, live_sh)` is unsupported. */
+A7R3CrawPresetId a7r3_adapt_preset_to_sensor_geom(A7R3CrawPresetId requested,
+                                                  uint16_t live_sw,
+                                                  uint16_t live_sh);
 
 A7R3Status a7r3_liro_producer_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_port5_this);
 

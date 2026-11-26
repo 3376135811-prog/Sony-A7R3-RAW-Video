@@ -121,6 +121,8 @@ extern "C" {
 #define A7R3_DFECORE_OFF_CAMAIF_PORT5  0x7430U       /* GOT offset: *(0x647274F8 + 0x7430)    */
 #define A7R3_DFECORE_OFF_CAMRDC0       0x7C24U       /* GOT offset: *(0x647274F8 + 0x7C24)    */
 #define A7R3_VMA_DFECORE_GET_INSTANCE  0x63791C6DUL  /* 0x1CBC6C: DFECore::GetInstance()      */
+#define A7R3_VMA_DFECORE_GOT           0x6472B3C8UL  /* GOT slot holding 0x641FD4C4           */
+#define A7R3_VMA_DFECORE_INST          0x641FD4C4UL  /* DFECore singleton ([+0x14]=mode_row)  */
 #define A7R3_VMA_CAMAIF_PORT5_GOT      0x6472E928UL  /* GOT slot holding 0x641FDC3C           */
 #define A7R3_VMA_CAMAIF_PORT5_INST     0x641FDC3CUL  /* PA 0x041FDC3C: Port 5 DfeCamAif*      */
 #define A7R3_VMA_SUBDMA_PORT5_INST     0x641FDD20UL  /* PA 0x041FDD20: [camaif+0x0C] SubDma*  */
@@ -132,6 +134,7 @@ extern "C" {
 #define A7R3_VMA_CAMAIF_NOP_SLOT3      0x63CCF015UL  /* slot 3 (+0x0C, 0x709014): `bx lr` no-op                    */
 #define A7R3_VMA_CAMAIF_PREPARE_CTX    0x637966E5UL  /* slot 4 (+0x10, 0x1D06E4): 2-arg Prepare(this, mode_ctx)    */
 #define A7R3_VMA_DFECAMAIF_SETUP       0x6379678DUL  /* 0x1D078C: Full 3-arg DfeCamAif::Setup(this, ctx, ring_cfg) */
+#define A7R3_VMA_CAMAIF_LOOKUP_DESC    0x63CD03F3UL  /* 0x70A3F2: LookupPortDesc(camaif, mode_row) -> [desc+6/+8]  */
 #define A7R3_VMA_BUILD_TRANSFER_RING   0x63CD042BUL  /* 0x70A42A: 10-arg 40B A7R3AifRingWindow calculator          */
 #define A7R3_VMA_AIF_SUBDMA_GET_CUR_PA 0x63CCF1A9UL  /* 0x7091A8: Inner GetCurPa(mmio_base, ch)                    */
 #define A7R3_VMA_AIF_SUBDMA_GET_CUR    0x63CCF4ABUL  /* 0x7094AA: 1-arg AifSubDma::GetCurAddr(subdma_this)!        */
@@ -139,6 +142,7 @@ extern "C" {
 #define A7R3_VMA_AIF_SUBDMA_SET_TRIG   0x63CCF2B1UL  /* 0x7092B0: Programs [camaif+0x0C] trigger mode (0, 1) */
 #define A7R3_VMA_AIF_SUBDMA_SET_THRESH 0x63CCF47FUL  /* 0x70947E: Programs [camaif+0x0C] FIFO thresholds (0, 0) */
 #define A7R3_VMA_CAMRDC0_SETUP         0x6379B5E5UL  /* 0x1D55E4: [camrdc_vtbl+0x28] Setup(rdc0, A7R3CamRdcSetup*) */
+#define A7R3_VMA_CAMRDC0_CURVE_REGS    0x6379B79CUL  /* Exact silicon 0x7010 curve: 0x0C8007D0..0x2F2B2742         */
 #define A7R3_CAMAIF_PORT5_ID           0x05U         /* Verified @ 0x70A334 (`[camaif+0x08] == 5` -> IRQ 0x0F) */
 #define A7R3_DFE_IRQ_PORT5_RDCW0       0x0FU         /* Fired once per completed RAW frame */
 #define A7R3_CAMAIF_OUTER_REPEAT_INF   0xFFFFU       /* Autonomous 65,535-loop 3D DMA (emitted by 0x70A460) */
@@ -169,6 +173,9 @@ extern "C" {
 #define A7R3_DMM_INVALID_HANDLE        0xFFFFU       /* Sentinel checked @ 0x39638C         */
 #define A7R3_VMA_SEQ_MOVIE_SETPARAM    0x63936DF9UL  /* Sequence_Movie REC setup (0x370DF8) */
 #define A7R3_VMA_CODECA_START_LOG      0x63679A51UL  /* Reads [r6+4]=lpcm_start, [r6+8]=size */
+#define A7R3_VMA_LPCM_GET_MGR          0x63606289UL  /* GetLpcmMgr(1) -> WriteLpcm0 0x641A3514 */
+#define A7R3_VMA_LPCM_WRITE0_INST      0x641A3514UL  /* WriteLpcm0 ([+0x1C]==3, [+0x28]=base, [+0x2C]=sz) */
+#define A7R3_VMA_LPCM_QUERY_STATUS     0x63C01B0BUL  /* QueryLpcmStatus(mgr, info104) -> [+0x10]=live WP! */
 
 /* Instruction-verified writable `.data` / `.got` periodic `LIRO` task slots (`nflasha3.img`):
  *   1. `ProcMsgSendYcPin::Execute` (`vtbl 0x6467B0D0 + 0x08 = 0x6467B0D8` -> `0x63BFE933`):
@@ -212,6 +219,7 @@ extern "C" {
 #define A7R3_CRAW_ENC_TYPE             2U            /* 8 bit/px (1 Byte/px) Sony ARW2 */
 #define A7R3_CRAW_FRAME_BYTES          (A7R3_CRAW_WIDTH * A7R3_CRAW_HEIGHT) /* 4,079,616 B */
 #define A7R3_CRAW_HW_SLOT_26K_BYTES    A7R3_HW_SLOT_BYTES(2656U, 1542U)     /* 4,096,000 B (1000*4KB) */
+#define A7R3_CRAW_HW_SLOT_26K_HFR_BYTES A7R3_HW_SLOT_BYTES(2656U, 1022U)    /* 2,715,648 B (663*4KB)  */
 #define A7R3_CRAW_HW_SLOT_4K_BYTES     A7R3_HW_SLOT_BYTES(4032U, 2277U)     /* 9,183,232 B (2242*4KB) */
 #define A7R3_CRAW_RING_FRAMES_MAX      64U           /* Upper cap preventing uint32_t overflow */
 #define A7R3_CRAW_RING_FRAMES_DEFAULT  64U           /* 249.0 MiB (auto-steps down to 32f on 242M DDR1) */
@@ -226,13 +234,15 @@ extern "C" {
 #define A7R3_AUDIO_BLOCK_ALIGN         4U            /* 2ch * 2B = 4 bytes/sample frame */
 #define A7R3_AUDIO_BYTE_RATE           192000U
 
-/* All 4 presets satisfy: (width % 32 == 0) && (height % 2 == 0) && ((width * height) % 4096 == 0) */
+/* All 6 presets satisfy: (width % 32 == 0) && (height % 2 == 0) && ((width * height) % 4096 == 0) */
 typedef enum A7R3CrawPresetId {
-    A7R3_PRESET_26K_16_9_24P  = 0,  /* 2656x1536 @ 23.976p (996*4096 B/f,  97.81 MB/s, V60) */
-    A7R3_PRESET_26K_16_9_25P  = 1,  /* 2656x1536 @ 25.000p (996*4096 B/f, 101.99 MB/s, V60) */
-    A7R3_PRESET_26K_SCOPE_60P = 2,  /* 2656x1024 @ 59.940p (664*4096 B/f, 163.02 MB/s, V90) */
-    A7R3_PRESET_37K_SCOPE_24P = 3,  /* 3680x1536 @ 23.976p (1380*4096 B/f,135.52 MB/s, V90) */
-    A7R3_PRESET_COUNT         = 4
+    A7R3_PRESET_26K_16_9_24P  = 0,  /* 2656x1536 @ 23.976p (0x17,  996*4096 B/f,  97.81 MB/s, V60) */
+    A7R3_PRESET_26K_16_9_25P  = 1,  /* 2656x1536 @ 25.000p (0x18,  996*4096 B/f, 101.99 MB/s, V60) */
+    A7R3_PRESET_26K_SCOPE_60P = 2,  /* 2656x1024 @ 59.940p (0x17,  664*4096 B/f, 163.02 MB/s, V90) */
+    A7R3_PRESET_37K_SCOPE_24P = 3,  /* 3680x1536 @ 23.976p (0x00, 1380*4096 B/f, 135.52 MB/s, V90) */
+    A7R3_PRESET_32K_16_9_24P  = 4,  /* 3200x1792 @ 23.976p (0x00, 1400*4096 B/f, 137.49 MB/s, V90) */
+    A7R3_PRESET_25K_HFR_120P  = 5,  /* 2560x1016 @119.880p (0x26,  635*4096 B/f, 311.80 MB/s/S&Q)  */
+    A7R3_PRESET_COUNT         = 6
 } A7R3CrawPresetId;
 
 typedef struct A7R3CrawPresetDesc {
@@ -410,7 +420,7 @@ typedef struct A7R3CrawRingCtrl {
     volatile uint32_t isr_heartbeat;    /* +0x30: Monotonic poller/ISR alive counter */
     volatile uint32_t active_pool_id;   /* +0x34: Winning DmmConfig pool ID (e.g. 0x0321) */
     volatile uint32_t lpcm_start_off;   /* +0x38: Frame-0 LPCM offset | 1 (Fsys_Open A/V sync!) */
-    volatile uint32_t reserved_cl0[1];  /* +0x3C..+0x3F: Pad Producer line to exact 64B */
+    volatile uint32_t live_sensor_wh;   /* +0x3C: Live DFECore Port 5 `(sensor_h << 16) | sensor_w` */
 
     /* --- Cache Line 1 (+0x40..+0x7F, 64 Bytes): Consumer (`Linux`) Owned --- */
     volatile uint32_t host_cmd;         /* +0x40: A7R3HostCmd request from Tab 7 / im.elf */
@@ -420,12 +430,15 @@ typedef struct A7R3CrawRingCtrl {
     volatile uint32_t dropped_frames;   /* +0x50: Skipped frames if SD stalled > ring_frames */
     volatile uint32_t lpcm_read_off;    /* +0x54: Flushed to companion MOVxxxxx.WAV */
     volatile uint32_t wav_data_bytes;   /* +0x58: Total PCM bytes committed in clip */
-    volatile uint32_t clip_index;       /* +0x5C: Increments MOV00001.CRAW / MOV00001.WAV */
+    volatile uint32_t clip_index;       /* +0x5C: Increments MOV00001.CRW / MOV00001.WAV */
     volatile uint32_t io_error_count;   /* +0x60: SD write / Fsys error counter */
     volatile uint32_t auto_stopped_max; /* +0x64: 1 if clip hit safe 3.75 GiB ceiling */
     volatile uint32_t req_preset_id;    /* +0x68: Tab 7 requested A7R3CrawPresetId (Line 1!) */
     volatile uint32_t req_ring_frames;  /* +0x6C: Tab 7 requested ring frames (64/32/16, Line 1!) */
-    volatile uint32_t reserved_cl1[4];  /* +0x70..+0x7F: Pad Consumer line to exact 64B */
+    volatile uint32_t live_iso;         /* +0x70: Optional live camera ISO override (0 => default) */
+    volatile uint32_t live_shutter_den; /* +0x74: Optional live shutter denominator (0 => default) */
+    volatile uint32_t live_wb_rg;       /* +0x78: Optional live WB `(uint16_t)g0 << 16 | (uint16_t)r` */
+    volatile uint32_t live_wb_gb;       /* +0x7C: Optional live WB `(uint16_t)b  << 16 | (uint16_t)g1` */
 } A7R3CrawRingCtrl;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)

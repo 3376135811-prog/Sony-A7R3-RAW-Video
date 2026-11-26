@@ -564,6 +564,11 @@ typedef struct MockLiroKernelState {
     volatile uint32_t    live_cur_pa;
     bool                 camaif_started;
     bool                 inject_runaway_dma_after_stop;
+    uint16_t             mock_live_sw;
+    uint16_t             mock_live_sh;
+    uint32_t             mock_lpcm_pa;
+    uint32_t             mock_lpcm_bytes;
+    uint32_t             mock_lpcm_wp;
 } MockLiroKernelState;
 
 static MockLiroKernelState g_mock_liro;
@@ -722,6 +727,30 @@ static void mock_liro_camaif_stop(void *camaif_this) {
 
 static void mock_liro_trig_en(uint32_t irq)   { g_mock_liro.trig_en_mask |=  (1UL << irq); }
 static void mock_liro_trig_mask(uint32_t irq) { g_mock_liro.trig_en_mask &= ~(1UL << irq); }
+
+static bool mock_liro_query_sensor_geom(uint16_t *out_sw, uint16_t *out_sh) {
+    if (g_mock_liro.mock_live_sw == 0U || g_mock_liro.mock_live_sh == 0U) {
+        return false;
+    }
+    *out_sw = g_mock_liro.mock_live_sw;
+    *out_sh = g_mock_liro.mock_live_sh;
+    return true;
+}
+
+static bool mock_liro_query_lpcm_ring(uint32_t *out_pa, uint32_t *out_bytes, uint32_t *out_wp) {
+    if (g_mock_liro.mock_lpcm_pa == 0U || g_mock_liro.mock_lpcm_bytes == 0U) {
+        return false;
+    }
+    if (g_mock_liro.mock_lpcm_wp >= g_mock_liro.mock_lpcm_pa &&
+        g_mock_liro.mock_lpcm_wp < g_mock_liro.mock_lpcm_pa + g_mock_liro.mock_lpcm_bytes) {
+        *out_wp = g_mock_liro.mock_lpcm_wp - g_mock_liro.mock_lpcm_pa;
+    } else {
+        *out_wp = g_mock_liro.mock_lpcm_wp;
+    }
+    *out_pa    = g_mock_liro.mock_lpcm_pa;
+    *out_bytes = g_mock_liro.mock_lpcm_bytes;
+    return true;
+}
 
 /* Step simulated `AifSubDma` 3D DMA engine across 1 complete VSYNC frame line-by-line! */
 static void mock_liro_step_one_3d_dma_frame(uint32_t frame_idx, uint32_t ring_span_limit) {
@@ -1869,10 +1898,10 @@ static int run_self_tests(const char *tmp_dir) {
                 return 1;
             }
         }
-        /* Cycle Preset (`0x7F08`: 4 options `0->1->2->3->0` and `-1` back to `3`) */
-        (void)a7r3_craw_addon_tab7_set(A7R3_TAB7_PROC_PRESET, 3);
+        /* Cycle Preset (`0x7F08`: 6 options `0..5 -> 0` and `-1` back to `5`) */
+        (void)a7r3_craw_addon_tab7_set(A7R3_TAB7_PROC_PRESET, (int32_t)A7R3_PRESET_COUNT - 1);
         if (a7r3_craw_addon_tab7_cycle(A7R3_TAB7_PROC_PRESET, +1) != 0 ||
-            a7r3_craw_addon_tab7_cycle(A7R3_TAB7_PROC_PRESET, -1) != 3) {
+            a7r3_craw_addon_tab7_cycle(A7R3_TAB7_PROC_PRESET, -1) != (int32_t)A7R3_PRESET_COUNT - 1) {
             fprintf(stderr, "FAIL: Test 16 Tab 7 option wrap-around cycle failed!\n");
             return 1;
         }
@@ -1973,9 +2002,160 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 16: Target-pointer fuse (0x6467B0D8) + Tab 7 ItemSpec table + Stage 0..3 bring-up suite\n");
 
+    /* --- Test 17: 6-Preset Alignment + CamRdc0 0x7010 Proof + DFECore Mode Adapt + Live WriteLpcm0 & ISO/Shutter --- */
+    {
+        /* 1. Verify all 6 presets (`0..5`, incl. 3.2K 16:9 3200x1792 & 2.5K HFR 119.88p 2560x1016)
+         *    satisfy strict 32-px ARW2 block alignment, 4096B ADMA2 page alignment & 8B DMA pad! */
+        for (uint32_t pid = 0U; pid < (uint32_t)A7R3_PRESET_COUNT; ++pid) {
+            const A7R3CrawPresetDesc *pr = a7r3_craw_get_preset((A7R3CrawPresetId)pid);
+            if (!pr || (pr->out_w % 32U) != 0U || (pr->out_h % 2U) != 0U ||
+                (pr->lcut_px % 32U) != 0U || (pr->rcut_px % 32U) != 0U ||
+                (uint32_t)pr->lcut_px + (uint32_t)pr->out_w + (uint32_t)pr->rcut_px != (uint32_t)pr->sensor_w ||
+                pr->frame_bytes != (uint32_t)pr->out_w * (uint32_t)pr->out_h ||
+                (pr->frame_bytes % 4096U) != 0U) {
+                fprintf(stderr, "FAIL: Test 17 preset %u geometry/4KB alignment check failed!\n", pid);
+                return 1;
+            }
+            uint32_t raw_b  = (uint32_t)pr->sensor_w * (uint32_t)pr->sensor_h;
+            uint32_t slot_b = A7R3_HW_SLOT_BYTES(pr->sensor_w, pr->sensor_h);
+            if ((slot_b % 4096U) != 0U || ((slot_b - raw_b) % 8U) != 0U) {
+                fprintf(stderr, "FAIL: Test 17 preset %u VSYNC slot pad (%u) not 8B/4KB aligned!\n",
+                        pid, slot_b - raw_b);
+                return 1;
+            }
+        }
+
+        /* 2. Prove `a7r3_craw_default_camera_meta` `y_knots_7010` matches `CamRdc0` `0x6379B79C` silicon regs! */
+        A7R3ClipCameraMeta def_m;
+        a7r3_craw_default_camera_meta(&def_m);
+        uint32_t sc0 = def_m.y_knots_7010[0] >> 2U;
+        uint32_t sc1 = def_m.y_knots_7010[1] >> 2U;
+        uint32_t sc2 = def_m.y_knots_7010[2] >> 2U;
+        uint32_t sc3 = def_m.y_knots_7010[3] >> 2U;
+        uint32_t xk0 = sc0;
+        uint32_t xk1 = xk0 + ((sc1 - sc0) << 1U);
+        uint32_t xk2 = xk1 + ((sc2 - sc1) << 2U);
+        uint32_t xk3 = xk2 + ((sc3 - sc2) << 3U);
+        uint32_t yi0 = def_m.y_knots_7010[0] - (xk0 << 1U);
+        uint32_t yi1 = def_m.y_knots_7010[1] - xk1;
+        uint32_t yi2 = def_m.y_knots_7010[2] - (xk2 >> 1U);
+        uint32_t yi3 = def_m.y_knots_7010[3] - (xk3 >> 2U);
+        if (((xk1 << 16U) | xk0) != 0x0C8007D0UL || ((xk3 << 16U) | xk2) != 0x1FA41644UL ||
+            ((yi1 << 16U) | yi0) != 0x1C200FA0UL || ((yi3 << 16U) | yi2) != 0x2F2B2742UL) {
+            fprintf(stderr, "FAIL: Test 17 CamRdc0 0x7010 silicon curve proof mismatch!\n");
+            return 1;
+        }
+
+        /* 3. Verify live `DFECore` mode auto-adaptation + live `WriteLpcm0` sync + Consumer ISO/Shutter/WB */
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'B';
+
+        const uint32_t kPool160M_17  = 160U * 1024U * 1024U;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_17;
+        g_mock_liro.pool_backing     = (uint8_t *)calloc(1U, kPool160M_17);
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_17;
+        g_mock_fsys.ddr1_backing     = g_mock_liro.pool_backing;
+
+        A7R3LiroKernelSymtab syms17     = liro_syms;
+        syms17.query_sensor_geom        = mock_liro_query_sensor_geom;
+        syms17.query_lpcm_ring          = mock_liro_query_lpcm_ring;
+
+        A7R3R3V310TargetCtx ctx17;
+        memset(&ctx17, 0, sizeof(ctx17));
+        (void)a7r3_liro_producer_bind_symtab(&ctx17, &syms17);
+        (void)a7r3_liro_producer_init(&ctx17, &sim_camaif);
+
+        /* Case A: Invalid sensor geometry (`1234x567`) cleanly aborts before touching DMM! */
+        g_mock_liro.mock_live_sw = 1234U;
+        g_mock_liro.mock_live_sh = 567U;
+        if (a7r3_liro_producer_start(&ctx17, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 16U) != A7R3_ERR_HW_START ||
+            g_a7r3_shared_ring_ctrl.last_hw_err != -9 || g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 17 invalid sensor geometry did not fail-safe!\n");
+            return 1;
+        }
+
+        /* Case B: Live `DFECore` reports `4032x2277` (4K movie mode) while user selected `2.6K` ->
+         *         auto-promotes to `3.7K Scope` (`9,183,232 B`) + syncs live `WriteLpcm0` ring! */
+        g_mock_liro.mock_live_sw    = 4032U;
+        g_mock_liro.mock_live_sh    = 2277U;
+        g_mock_liro.mock_lpcm_pa    = 0x19008000UL;
+        g_mock_liro.mock_lpcm_bytes = 65536U;
+        g_mock_liro.mock_lpcm_wp    = 0x19008000UL + 8195U; /* Unaligned +3 -> rounds to 8192 */
+
+        g_a7r3_shared_ring_ctrl.clip_index       = 15U;
+        g_a7r3_shared_ring_ctrl.live_iso         = 3200U;
+        g_a7r3_shared_ring_ctrl.live_shutter_den = 96U;
+        g_a7r3_shared_ring_ctrl.live_wb_rg       = (1024UL << 16U) | 2680UL;
+        g_a7r3_shared_ring_ctrl.live_wb_gb       = (1592UL << 16U) | 1024UL;
+
+        if (a7r3_liro_producer_start(&ctx17, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 16U) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.preset_id != (uint32_t)A7R3_PRESET_37K_SCOPE_24P ||
+            g_a7r3_shared_ring_ctrl.frame_bytes != A7R3_CRAW_HW_SLOT_4K_BYTES ||
+            g_a7r3_shared_ring_ctrl.live_sensor_wh != ((2277UL << 16U) | 4032UL) ||
+            g_a7r3_shared_ring_ctrl.lpcm_phys_base != 0x19008000UL ||
+            g_a7r3_shared_ring_ctrl.lpcm_ring_bytes != 65536U ||
+            g_a7r3_shared_ring_ctrl.lpcm_write_off != 8192U ||
+            g_a7r3_shared_ring_ctrl.lpcm_start_off != (8192U | 1U)) {
+            fprintf(stderr, "FAIL: Test 17 live DFECore 4K promotion or WriteLpcm0 sync failed!\n");
+            return 1;
+        }
+
+        A7R3LinuxConsumer cons17;
+        if (a7r3_linux_consumer_init(&cons17, &g_a7r3_shared_ring_ctrl, &fsys_t13, A7R3_FSYS_SLOT1_MOUNT) != A7R3_OK ||
+            a7r3_linux_consumer_open_clip(&cons17, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 17 consumer open_clip failed!\n");
+            return 1;
+        }
+        mock_liro_step_one_3d_dma_frame(0U, kPool160M_17);
+        (void)a7r3_liro_producer_sync_dma(&ctx17, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_linux_consumer_step(&cons17, NULL);
+        a7r3_liro_producer_stop_dma(&ctx17, &g_a7r3_shared_ring_ctrl);
+        if (a7r3_linux_consumer_close_clip(&cons17) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 17 consumer close_clip failed!\n");
+            return 1;
+        }
+        a7r3_liro_producer_release_ring(&ctx17, &g_a7r3_shared_ring_ctrl);
+
+        char crw16_path[256];
+        snprintf(crw16_path, sizeof(crw16_path), "%s/MOV00016.CRW", tmp_dir);
+        FILE *f16 = fopen(crw16_path, "rb");
+        A7R3CrawHeaderV1 h16;
+        memset(&h16, 0, sizeof(h16));
+        if (f16) {
+            (void)fread(&h16, 1U, sizeof(h16), f16);
+            fclose(f16);
+        }
+        if (!f16 || h16.width != 3680U || h16.height != 1536U ||
+            h16.pitch_bytes != 4032U || h16.raw_lines != 2277U ||
+            h16.iso != 3200U || h16.shutter_den != 96U ||
+            h16.wb_rggb[0] != 2680 || h16.wb_rggb[3] != 1592 || h16.total_frames != 1U) {
+            fprintf(stderr, "FAIL: Test 17 MOV00016.CRW live metadata/geometry mismatch!\n");
+            return 1;
+        }
+
+        /* Case C: Live `DFECore` reports `2656x1022` (HFR mode) -> auto-adapts to `2.5K HFR 119.88p`! */
+        g_mock_liro.mock_live_sw = 2656U;
+        g_mock_liro.mock_live_sh = 1022U;
+        if (a7r3_liro_producer_start(&ctx17, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 16U) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.preset_id != (uint32_t)A7R3_PRESET_25K_HFR_120P ||
+            g_a7r3_shared_ring_ctrl.frame_bytes != A7R3_CRAW_HW_SLOT_26K_HFR_BYTES) {
+            fprintf(stderr, "FAIL: Test 17 live DFECore HFR adaptation failed!\n");
+            return 1;
+        }
+        a7r3_liro_producer_stop_dma(&ctx17, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_release_ring(&ctx17, &g_a7r3_shared_ring_ctrl);
+        free(g_mock_liro.pool_backing);
+    }
+    printf("  [PASS] Test 17: 6 presets (3.2K + 2.5K 120p) + CamRdc0 0x7010 silicon proof + DFECore/WriteLpcm0 live sync\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
-    for (int ci = 1; ci <= 16; ++ci) {
+    for (int ci = 1; ci <= 18; ++ci) {
         snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.CRW",  tmp_dir, ci); unlink(pbuf);
         snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.CRAW", tmp_dir, ci); unlink(pbuf);
         snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.WAV",  tmp_dir, ci); unlink(pbuf);
@@ -2105,7 +2285,7 @@ int main(int argc, char **argv) {
             preset = atoi(argv[++i]);
         } else {
             fprintf(stderr,
-                    "Usage: %s [--self-test] [--donor-arw DSC.ARW --out-dir DIR --frames 24 --preset 0..3]\n",
+                    "Usage: %s [--self-test] [--donor-arw DSC.ARW --out-dir DIR --frames 24 --preset 0..5]\n",
                     argv[0]);
             return 1;
         }

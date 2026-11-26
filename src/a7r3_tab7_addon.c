@@ -127,6 +127,35 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
 
     if (prod_st == (uint32_t)A7R3_REC_RUNNING) {
         if (!addon->clip_open && TAB7_LOAD_ACQ(&addon->rec_requested) != 0U) {
+            /* Dynamically `mmap` physical `WriteLpcm0` ring (`ctrl->lpcm_phys_base`) via `/dev/mem`
+             * on real camera hardware if `LIRO` discovered an active `48kHz` LPCM buffer! */
+            if (addon->consumer.lpcm_user_va == NULL && addon->devmem_fd >= 0) {
+                uint32_t l_pa = TAB7_LOAD_ACQ(&ctrl->lpcm_phys_base);
+                uint32_t l_sz = TAB7_LOAD_ACQ(&ctrl->lpcm_ring_bytes);
+                if (l_pa != 0U && l_sz >= A7R3_AUDIO_BLOCK_ALIGN && l_sz <= (16U * 1024U * 1024U)) {
+                    uint32_t page_pa  = l_pa & ~(A7R3_PAGE_ALIGN_BYTES - 1U);
+                    uint32_t page_off = l_pa - page_pa;
+                    uint32_t map_len  = (page_off + l_sz + (A7R3_PAGE_ALIGN_BYTES - 1U)) &
+                                        ~(A7R3_PAGE_ALIGN_BYTES - 1U);
+#if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD)
+                    extern void *mmap(void *addr, size_t len, int prot, int flags, int fd, long off);
+                    void *l_map = mmap(NULL, (size_t)map_len, 0x1 /* PROT_READ */, 0x1 /* MAP_SHARED */,
+                                       addon->devmem_fd, (long)page_pa);
+                    void *fail_sentinel = (void *)(intptr_t)(-1);
+#else
+                    void *l_map = mmap(NULL, (size_t)map_len, PROT_READ, MAP_SHARED,
+                                       addon->devmem_fd, (off_t)page_pa);
+                    void *fail_sentinel = MAP_FAILED;
+#endif
+                    if (l_map != fail_sentinel && l_map != NULL) {
+                        addon->mapped_lpcm_base  = l_map;
+                        addon->mapped_lpcm_bytes = map_len;
+                        addon->mapped_lpcm_pa    = l_pa;
+                        (void)a7r3_linux_consumer_attach_lpcm(&addon->consumer,
+                                                              (const uint8_t *)l_map + page_off);
+                    }
+                }
+            }
             A7R3ClipCameraMeta meta_snap = addon->clip_meta;
             meta_snap.record_wav_sync    = (TAB7_LOAD_ACQ(&addon->wav_sync_enabled) != 0U);
             A7R3Status oc = a7r3_linux_consumer_open_clip(&addon->consumer, &meta_snap);
@@ -250,18 +279,20 @@ static const A7R3Tab7ItemSpec k_tab7_page2_specs[A7R3_TAB7_PAGE2_ITEM_COUNT] = {
         A7R3_TAB7_RES_ITEM_ENABLE,
         A7R3_TAB7_RES_GUIDE_ENABLE,
         2U,
-        { A7R3_TAB7_RES_OPT_OFF, A7R3_TAB7_RES_OPT_ON, 0U, 0U }
+        { A7R3_TAB7_RES_OPT_OFF, A7R3_TAB7_RES_OPT_ON, 0U, 0U, 0U, 0U }
     },
     {
         A7R3_TAB7_PROC_PRESET,
         A7R3_TAB7_RES_ITEM_PRESET,
         A7R3_TAB7_RES_GUIDE_PRESET,
-        4U,
+        6U,
         {
             A7R3_TAB7_RES_OPT_26K_24P,
             A7R3_TAB7_RES_OPT_26K_25P,
             A7R3_TAB7_RES_OPT_26K_60P,
-            A7R3_TAB7_RES_OPT_37K_24P
+            A7R3_TAB7_RES_OPT_37K_24P,
+            A7R3_TAB7_RES_OPT_32K_24P,
+            A7R3_TAB7_RES_OPT_25K_120P
         }
     },
     {
@@ -269,14 +300,14 @@ static const A7R3Tab7ItemSpec k_tab7_page2_specs[A7R3_TAB7_PAGE2_ITEM_COUNT] = {
         A7R3_TAB7_RES_ITEM_RING,
         A7R3_TAB7_RES_GUIDE_RING,
         3U,
-        { A7R3_TAB7_RES_OPT_RING_64, A7R3_TAB7_RES_OPT_RING_32, A7R3_TAB7_RES_OPT_RING_16, 0U }
+        { A7R3_TAB7_RES_OPT_RING_64, A7R3_TAB7_RES_OPT_RING_32, A7R3_TAB7_RES_OPT_RING_16, 0U, 0U, 0U }
     },
     {
         A7R3_TAB7_PROC_WAV_SYNC,
         A7R3_TAB7_RES_ITEM_WAV,
         A7R3_TAB7_RES_GUIDE_WAV,
         2U,
-        { A7R3_TAB7_RES_OPT_OFF, A7R3_TAB7_RES_OPT_ON, 0U, 0U }
+        { A7R3_TAB7_RES_OPT_OFF, A7R3_TAB7_RES_OPT_ON, 0U, 0U, 0U, 0U }
     }
 };
 
@@ -338,6 +369,8 @@ const char *a7r3_tab7_get_utf8_label(uint32_t synth_res_id) {
         case A7R3_TAB7_RES_OPT_26K_25P:  return "2.6K 16:9 25.00p";
         case A7R3_TAB7_RES_OPT_26K_60P:  return "2.6K 宽银幕 59.94p";
         case A7R3_TAB7_RES_OPT_37K_24P:  return "3.7K 宽银幕 23.98p";
+        case A7R3_TAB7_RES_OPT_32K_24P:  return "3.2K 16:9 23.98p";
+        case A7R3_TAB7_RES_OPT_25K_120P: return "2.5K 升格 119.88p";
         case A7R3_TAB7_RES_OPT_RING_64:  return "64 帧 (249 MiB)";
         case A7R3_TAB7_RES_OPT_RING_32:  return "32 帧 (125 MiB)";
         case A7R3_TAB7_RES_OPT_RING_16:  return "16 帧 (62 MiB)";
@@ -494,6 +527,13 @@ A7R3Status a7r3_tab7_addon_stop_and_join(A7R3Tab7Addon *addon) {
         addon->worker_thread_id = 0UL;
     }
 
+    if (addon->mapped_lpcm_base != NULL && addon->mapped_lpcm_bytes > 0U) {
+        (void)munmap(addon->mapped_lpcm_base, (size_t)addon->mapped_lpcm_bytes);
+        addon->mapped_lpcm_base      = NULL;
+        addon->mapped_lpcm_bytes     = 0U;
+        addon->mapped_lpcm_pa        = 0U;
+        addon->consumer.lpcm_user_va = NULL;
+    }
     if (addon->mapped_page_base != NULL && addon->mapped_page_bytes > 0U) {
         (void)munmap(addon->mapped_page_base, (size_t)addon->mapped_page_bytes);
         addon->mapped_page_base  = NULL;

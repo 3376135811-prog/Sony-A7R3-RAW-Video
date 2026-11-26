@@ -434,6 +434,8 @@ def build_cinemadng_header(
     white_level=DEFAULT_WHITE_LEVEL,
     fps_num: int = 24000,
     fps_den: int = 1001,
+    iso: int = 800,
+    shutter_den: int = 48,
 ) -> bytes:
     """Construct a DNG 1.4 / CinemaDNG header (pixel payload aligned at offset 4096)."""
     PIXEL_OFFSET = 4096
@@ -496,6 +498,10 @@ def build_cinemadng_header(
     add_str(0x0131, "A7R3-PlanA-2.6K-cRAW")
     add_u16_arr(0x828D, [2, 2])
     add_bytes(0x828E, 1, [0, 1, 1, 2])
+    if shutter_den and shutter_den > 0:
+        add_urationals(0x829A, [(1, int(shutter_den))])
+    if iso and iso > 0:
+        add_u16(0x8827, min(65535, int(iso)))
     add_bytes(0xC612, 1, [1, 4, 0, 0])
     add_bytes(0xC613, 1, [1, 1, 0, 0])
     add_str(0xC614, "Sony ILCE-7RM3")
@@ -593,6 +599,39 @@ def cmd_simulate(args):
     print(f"                 23.976p BW : {rate_24p:.2f} MB/s (+0.19 MB/s WAV) | Elapsed: {dt*1000:.1f} ms")
 
 
+def bundle_or_salvage_sync_wav(wav_src: Path, dst_wav: Path) -> tuple[bool, bool]:
+    """Copy companion 48kHz .WAV and automatically repair unpatched 0-length RIFF/data headers
+    from abrupt power-loss / battery-pull clips! Returns (bundled_ok, salvaged_header)."""
+    raw_sz = wav_src.stat().st_size
+    if raw_sz < 44:
+        return False, False
+    with open(wav_src, "rb") as wf_chk:
+        hdr44 = bytearray(wf_chk.read(44))
+    if hdr44[:4] != b"RIFF" or hdr44[8:12] != b"WAVE" or hdr44[36:40] != b"data":
+        return False, False
+
+    decl_data = struct.unpack_from("<I", hdr44, 40)[0]
+    actual_pcm = (raw_sz - 44) & ~3  # Exact 4-byte stereo S16LE sample frame multiple
+    if (decl_data == 0 and actual_pcm > 0) or decl_data > actual_pcm:
+        riff_sz = min(0xFFFFFFFF, 36 + actual_pcm)
+        struct.pack_into("<I", hdr44, 4, riff_sz)
+        struct.pack_into("<I", hdr44, 40, actual_pcm)
+        with open(wav_src, "rb") as rf, open(dst_wav, "wb") as wf:
+            wf.write(hdr44)
+            rf.seek(44)
+            rem = actual_pcm
+            while rem > 0:
+                chunk = rf.read(min(1024 * 1024, rem))
+                if not chunk:
+                    break
+                wf.write(chunk)
+                rem -= len(chunk)
+        return True, True
+
+    shutil.copy2(wav_src, dst_wav)
+    return True, False
+
+
 def cmd_unpack(args):
     craw_path = Path(args.input)
     with open(craw_path, "rb") as f:
@@ -640,6 +679,8 @@ def cmd_unpack(args):
     if args.max_frames:
         total_frames = min(total_frames, args.max_frames)
 
+    iso = int(meta.get("iso", 800))
+    shutter_den = int(meta.get("shutter_den", 48))
     y_knots = meta.get("y_knots_7010", DEFAULT_Y_KNOTS)
     black_level = meta.get("black_level", DEFAULT_BLACK_LEVEL)
     white_level = meta.get("white_level", DEFAULT_WHITE_LEVEL)
@@ -652,7 +693,9 @@ def cmd_unpack(args):
     stem_prefix = out_dir.stem
 
     lut = build_11_to_14bit_lut(y_knots)
-    dng_hdr = build_cinemadng_header(width, height, wb_rggb, black_level, white_level, fps_num, fps_den)
+    dng_hdr = build_cinemadng_header(
+        width, height, wb_rggb, black_level, white_level, fps_num, fps_den, iso=iso, shutter_den=shutter_den
+    )
     c_lib = get_c_decoder()
     lut_arr = (ctypes.c_uint16 * 2048)(*lut) if c_lib else None
     out_buf = (ctypes.c_uint16 * (width * height))() if c_lib else None
@@ -683,20 +726,22 @@ def cmd_unpack(args):
     total_frames = unpacked_count
 
     bundled_wav = None
+    salvaged_wav = False
     if not args.no_audio:
         wav_src = find_companion_wav(craw_path, args.audio)
         if wav_src is not None:
-            with open(wav_src, "rb") as wf_chk:
-                rh = wf_chk.read(12)
-            if len(rh) == 12 and rh[:4] == b"RIFF" and rh[8:12] == b"WAVE":
-                bundled_wav = out_dir / f"{stem_prefix}.wav"
-                shutil.copy2(wav_src, bundled_wav)
+            cand_dst = out_dir / f"{stem_prefix}.wav"
+            ok_w, salv = bundle_or_salvage_sync_wav(wav_src, cand_dst)
+            if ok_w:
+                bundled_wav = cand_dst
+                salvaged_wav = salv
 
     dt = time.perf_counter() - t0
     accel = "Apple clang -O3 native C" if c_lib else "pure Python fallback"
     print(f"[unpack:PlanA] {total_frames} frames ({width}x{height}) -> {out_dir}")
     if bundled_wav:
-        print(f"               Audio: Bundled sync {bundled_wav.name} (DaVinci Resolve auto-marries WAV)")
+        salv_note = " [auto-repaired power-loss RIFF/data header!]" if salvaged_wav else ""
+        print(f"               Audio: Bundled sync {bundled_wav.name}{salv_note} (DaVinci Resolve auto-marries WAV)")
     print(f"               Engine: {accel} | Time: {dt*1000:.1f} ms ({total_frames/max(dt,1e-6):.1f} fps)")
 
 
