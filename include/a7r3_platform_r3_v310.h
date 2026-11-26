@@ -5,11 +5,11 @@
  * dual-execution-domain architecture of Sony α7R III Firmware v3.10:
  *
  *   1. Producer Domain (`LIRO` RTOS Kernel / `av-cam.bin`, VMA `0x647EC000`):
- *      - Non-blocking (`TMO_POL = 0`) `DmmAlloc(0x02B4)` & `DmmFree` (`0x63D260C9` / `0x63D26169`)
+ *      - Non-blocking (`TMO_POL = 0`) `DmmAlloc(0x02B4)` (`0x63D260C9`) & `DmmFree(blk_handle, 0)` (`0x63D2601B`)
  *      - `CamRdc0::Setup` (`0x6379B5E5`), 10-arg `BuildTransferRingWindow` (`0x63CD042B`),
  *        `AifSubDma::SetWindow` (`0x63CCF3AD`), `CamAif::Start` (`0x63CD0371`),
  *        `CamAif::StopRequestAndMaskIrq` (`0x63CD031F`), `CamAif::Stop` (`0x63CD02AF`)
- *      - `DFE_INT 0x0F` (`0xFC0A0000`) frame-complete ISR & ARMv7 cache line maintenance
+ *      - `DFE_INT 0x0F` (`0xFC0A0000`..`0xFC0A0024`) ISR & L1+PL310 L2 (`cache_flush_range` @ `0x635E4945`)
  *
  *   2. Consumer Domain (`Linux im.elf` Userland Thread):
  *      - Dynamic `dlsym` resolution of `/lib/libInfraFsys.so` & `/lib/libInfraMediaCommon.so`
@@ -35,13 +35,16 @@ extern "C" {
  * 1. Instruction-Verified ARMv7 Thumb-2 AAPCS Function Pointer Typedefs
  * ============================================================================ */
 
-/* LIRO DmmAlloc (0x63D260C9) & DmmFree (0x63D26169) & Address Translation */
+/* LIRO DmmAlloc (0x63D260C9), DmmFree (0x63D2601B), L1+PL310 Cache & Address Translation
+ * (Verified @ 0x76001A, 0x7600C8, 0x31CEFA..0x31CF06, and `/kmod/liro.ko` .init.data + 0x24): */
 typedef int32_t  (*a7r3_liro_dmm_alloc_fn)(uint32_t pool_id, uint32_t size,
                                            uint32_t mode, int32_t timeout,
                                            A7R3LiroDmmBlock *out_blk);
-typedef int32_t  (*a7r3_liro_dmm_free_fn)(uint32_t pool_id, uint16_t blk_handle);
+typedef int32_t  (*a7r3_liro_dmm_free_fn)(uint32_t blk_handle, uint32_t mode_zero);
+typedef void     (*a7r3_liro_cache_op_fn)(uint32_t phys_addr, uint32_t byte_size);
 typedef void    *(*a7r3_liro_phys_to_virt_fn)(uint32_t phys_addr);
 typedef uint32_t (*a7r3_liro_virt_to_phys_fn)(const void *virt_addr);
+typedef void     (*a7r3_dfecore_irq_ctl_fn)(uint32_t dfe_irq_id);
 
 /* Verified CamRdc0::Setup (0x6379B5E5 @ 0x1D55E4) */
 typedef void     (*a7r3_camrdc_setup_fn)(void *camrdc_this,
@@ -162,6 +165,9 @@ void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl
 /* Releases Dmm 0x02B4 after Linux consumer finishes draining tail frames */
 void a7r3_liro_producer_release_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
 
+/* Invalidates L1 + PL310 L2 on Consumer Cache Line 1 (+0x40..+0x7F) and reads `host_cmd` */
+A7R3HostCmd a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl);
+
 /* Hardware ISR entry point for Port 5 `DFE_INT 0x0F` (clears 0xFC0A0018 & bumps write_seq) */
 void a7r3_r3v310_dfe_irq0f_isr(void);
 
@@ -183,6 +189,10 @@ A7R3Status a7r3_linux_consumer_init(A7R3LinuxConsumer *cons,
                                     A7R3CrawRingCtrl *mapped_ctrl,
                                     const A7R3InfraFsysSymtab *fsys_syms,
                                     const char *media_dir);
+
+/* Optional: attach userland-mapped CODEC A 48kHz stereo circular LPCM buffer for `.WAV` sync */
+A7R3Status a7r3_linux_consumer_attach_lpcm(A7R3LinuxConsumer *cons,
+                                           const void *lpcm_user_va);
 
 A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
                                          const A7R3ClipCameraMeta *meta);

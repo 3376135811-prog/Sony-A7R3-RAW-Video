@@ -78,11 +78,23 @@ extern "C" {
 #define A7R3_CAMRDC_REG_OUT_SIZE       0x020CU       /* Logical shadow: (out_h << 16) | out_w */
 #define A7R3_CAMRDC_REG_STRIDE         0x0210U       /* Logical shadow: out_w bytes */
 
-/* DFE hardware interrupt controller MMIO registers (disassembled @ 0x1D0CB0..0x1D0D30) */
-#define A7R3_MMIO_DFE_INT_MASK         0xFC0A0000UL  /* Write (1U << irq) to mask   */
-#define A7R3_MMIO_DFE_INT_ENABLE       0xFC0A0004UL  /* Write (1U << irq) to enable */
-#define A7R3_MMIO_DFE_INT_CLEAR        0xFC0A0018UL  /* Write (1U << irq) to clear  */
-#define A7R3_MMIO_DFE_INT_STATUS       0xFC0A0020UL  /* Pending DFE_INT bitmask     */
+/* DFE hardware interrupt controller MMIO registers & spinlock-safe helpers
+ * (Instruction-verified @ 0x1D0CB0..0x1D0DB6 & 0x70A9D0..0x70A9E2):
+ *   - CamAif::Start    (0x70A370) -> 0x70A9D0 -> 0x1D0D14 writes (1U << irq) to 0xFC0A0000 (ENABLE)
+ *   - CamAif::StopTrig (0x70A31E) -> 0x70A9DA -> 0x1D0D24 writes (1U << irq) to 0xFC0A0004 (MASK)
+ *   - DFE_INT_ReadClear (0x70A9BC) reads 0xFC0A0020 (STATUS) & writes 0xFC0A0018 (CLEAR) */
+#define A7R3_MMIO_DFE_INT_ENABLE       0xFC0A0000UL  /* Write (1U << irq) to enable event */
+#define A7R3_MMIO_DFE_INT_MASK         0xFC0A0004UL  /* Write (1U << irq) to mask event   */
+#define A7R3_MMIO_DFE_INT_CLEAR        0xFC0A0018UL  /* Write (1U << irq) to clear status */
+#define A7R3_MMIO_DFE_INT_STATUS       0xFC0A0020UL  /* Pending DFE_INT bitmask           */
+#define A7R3_MMIO_DFE_INT_CPU_EN       0xFC0A0024UL  /* CPU IRQ mask (lock 0x2A @ 0x70A938) */
+
+/* Spinlock-safe DFECore IRQ helpers (lock 0x2A / 0x16 verified @ 0x1D0D34..0x1D0FA0) */
+#define A7R3_VMA_DFECORE_ENABLE_IRQ    0x63796D35UL  /* 0x1D0D34: EnableIrq(irq_id)       */
+#define A7R3_VMA_DFECORE_DISABLE_IRQ   0x63796D85UL  /* 0x1D0D84: DisableIrq(irq_id)      */
+#define A7R3_VMA_DFECORE_SET_IRQ_CB    0x63796F3DUL  /* 0x1D0F3C: SetIrqCb(grp, fn_ptr)   */
+#define A7R3_VMA_CAMAIF_TRIG_IRQ_EN    0x63CD09D1UL  /* 0x70A9D0: EventEnable(irq_id)     */
+#define A7R3_VMA_CAMAIF_TRIG_IRQ_MASK  0x63CD09DBUL  /* 0x70A9DA: EventMask(irq_id)       */
 
 /* Instruction-verified DFECore::CamAif (vtable @ 0x64691FD0) & CamRdc0 (vtable @ 0x64692378)
  * (Disassembled @ 0x70A2AE..0x70A47A, 0x1D078C..0x1D084A, and 0x1D55E4): */
@@ -106,11 +118,26 @@ extern "C" {
 #define A7R3_VMA_CAMAIF_MASK_IRQ       A7R3_VMA_CAMAIF_STOP_TRIG_MASK
 #define A7R3_VMA_SET_TRANSFER_RING     A7R3_VMA_BUILD_TRANSFER_RING
 
-/* Verified LIRO kernel-side DMM & address translation symbols (Report 09) */
-#define A7R3_VMA_LIRO_PHYS_TO_VIRT     0x635E497DUL  /* text_off 0x01E97C -> [r3+#0x304] */
-#define A7R3_VMA_LIRO_VIRT_TO_PHYS     0x635E4999UL  /* text_off 0x01E998 -> [r3+#0x308] */
-#define A7R3_VMA_LIRO_DMM_ALLOC        0x63D260C9UL  /* text_off 0x7600C8 (5-arg ABI)    */
-#define A7R3_VMA_LIRO_DMM_FREE         0x63D26169UL  /* text_off 0x760168 (2-arg ABI)    */
+/* Verified LIRO kernel-side `/kmod/liro.ko` jump-table stubs (`[ORIL+0x14] + 0x24 + reloc`)
+ * & DMM allocator symbols (`0x1E944..0x1E9E2`, `0x76001A`, `0x7600C8`, `0x31CDC0..0x31CF06`):
+ *   - 0x635E4945 (`+0x2FC`): `cache_flush_range(pa, size)` -> L1 `cpu_cache` + outer PL310 `outer_cache`!
+ *   - 0x635E4961 (`+0x300`): `cache_inv_range(pa, size)`   -> L1 `cpu_cache` + outer PL310 `outer_cache`!
+ *   - 0x635E497D (`+0x304`): `arch_phys_to_noncache(pa)`   -> `:uc` kernel VA (primary for `0x02B4`)
+ *   - 0x635E4999 (`+0x308`): `arch_phys_to_cache(pa)`      -> cached kernel VA (NULL on `:uc`!)
+ *   - 0x635E49B5 (`+0x30C`): `arch_va_to_phys(va)`         -> universal kernel VA -> 32-bit PA
+ *   - 0x635E49D1 (`+0x324`): `arch_phys_to_va(pa)`         -> universal 32-bit PA -> kernel VA
+ *   - 0x63D2601B (`0x76001A`): True `DmmFree(blk_handle, 0)` (cmd `0x0004`; NOT `0x760168` pool query!) */
+#define A7R3_VMA_LIRO_CACHE_FLUSH      0x635E4945UL  /* text_off 0x01E944 -> [r3+#0x2FC] */
+#define A7R3_VMA_LIRO_CACHE_INV        0x635E4961UL  /* text_off 0x01E960 -> [r3+#0x300] */
+#define A7R3_VMA_LIRO_PHYS_TO_NONCACHE 0x635E497DUL  /* text_off 0x01E97C -> [r3+#0x304] */
+#define A7R3_VMA_LIRO_PHYS_TO_CACHE    0x635E4999UL  /* text_off 0x01E998 -> [r3+#0x308] */
+#define A7R3_VMA_LIRO_VA_TO_PHYS       0x635E49B5UL  /* text_off 0x01E9B4 -> [r3+#0x30C] */
+#define A7R3_VMA_LIRO_PHYS_TO_VA       0x635E49D1UL  /* text_off 0x01E9D0 -> [r3+#0x324] */
+#define A7R3_VMA_LIRO_PHYS_TO_VIRT     A7R3_VMA_LIRO_PHYS_TO_VA
+#define A7R3_VMA_LIRO_VIRT_TO_PHYS     A7R3_VMA_LIRO_VA_TO_PHYS
+#define A7R3_VMA_LIRO_DMM_FREE         0x63D2601BUL  /* text_off 0x76001A: DmmFree(hndl, 0) */
+#define A7R3_VMA_LIRO_DMM_ALLOC        0x63D260C9UL  /* text_off 0x7600C8 (5-arg ABI)       */
+#define A7R3_DMM_INVALID_HANDLE        0xFFFFU       /* Sentinel checked @ 0x39638C         */
 #define A7R3_VMA_SEQ_MOVIE_SETPARAM    0x63936DF9UL  /* Sequence_Movie REC setup (0x370DF8) */
 #define A7R3_VMA_CODECA_START_LOG      0x63679A51UL  /* Reads [r6+4]=lpcm_start, [r6+8]=size */
 
@@ -218,13 +245,26 @@ typedef struct A7R3FsysDirectArea {
     uint32_t size;                 /* +0x04: Byte length (4KB sector multiple) */
 } A7R3FsysDirectArea;
 
-/* Verified `DmmAlloc` (`0x63D260C9`) output block descriptor (`0x7600F8..0x760120`) */
+/* Instruction-verified `DmmAlloc` (`0x63D260C9` -> inner `0x3961D0`) 0x70-byte reply block
+ * (`0x39638A..0x3963D2`, `0x7600F8..0x760122`, and `RawMemManager_MemPool @ 0x31CDC0..0x31CE28`):
+ *   - +0x00: cmd_echo    (0x8001)
+ *   - +0x02: status      (0x0000 on success)
+ *   - +0x04: blk_handle  (DMM handle passed as r0 to DmmFree @ 0x63D2601B; != 0xFFFF)
+ *   - +0x06: magic_55    (0x0055)
+ *   - +0x08: num_extents (number of scatter-gather extents; must be >= 1)
+ *   - +0x10: phys_addr   (Extent 0 32-bit physical base address — read @ 0x31CDEC `[sp+0x1C]`)
+ *   - +0x14: byte_size   (Extent 0 contiguous byte length       — read @ 0x31CDF4 `[sp+0x20]`) */
 typedef struct A7R3LiroDmmBlock {
-    uint32_t addr;                 /* +0x00: Allocated block base address */
-    uint16_t blk_handle;           /* +0x04: DMM unit handle passed to DmmFree */
-    uint16_t flags_pad;            /* +0x06: Internal flags */
-    uint32_t byte_size;            /* +0x08: Allocated byte length */
-    uint8_t  reserved[100];        /* +0x0C..0x6F: Matches 0x70-byte stack frame */
+    uint16_t cmd_echo;             /* +0x00: 0x8001 reply command echo */
+    uint16_t status;               /* +0x02: 0x0000 status */
+    uint16_t blk_handle;           /* +0x04: Unit handle passed to DmmFree(blk_handle, 0) */
+    uint16_t magic_55;             /* +0x06: 0x0055 protocol guard */
+    uint16_t num_extents;          /* +0x08: Scatter-gather extent count */
+    uint16_t attr_flags;           /* +0x0A: Pool attribute flags */
+    uint32_t pool_info;            /* +0x0C: Internal pool descriptor word */
+    uint32_t phys_addr;            /* +0x10: Extent[0] physical base address */
+    uint32_t byte_size;            /* +0x14: Extent[0] contiguous byte length */
+    uint8_t  reserved[88];         /* +0x18..0x6F: Extent[1..11] & pad to exact 0x70 bytes */
 } A7R3LiroDmmBlock;
 
 /* Verified 20-byte `CamRdc0::Setup` parameter block (`0x1D07D8..0x1D07F6` -> `0x1D55E4`) */
@@ -317,6 +357,10 @@ _Static_assert(sizeof(A7R3CrawHeaderV1)     == 4096, "A7R3CrawHeaderV1 must be 4
 _Static_assert(sizeof(A7R3WavHeader44)      == 44,   "A7R3WavHeader44 must be 44 bytes");
 _Static_assert(sizeof(A7R3FsysDirectArea)   == 8,    "A7R3FsysDirectArea must be 8 bytes");
 _Static_assert(sizeof(A7R3LiroDmmBlock)     == 112,  "A7R3LiroDmmBlock must be 0x70 bytes");
+_Static_assert(offsetof(A7R3LiroDmmBlock, blk_handle)  == 0x04, "blk_handle must be at +0x04");
+_Static_assert(offsetof(A7R3LiroDmmBlock, num_extents) == 0x08, "num_extents must be at +0x08");
+_Static_assert(offsetof(A7R3LiroDmmBlock, phys_addr)   == 0x10, "phys_addr must be at +0x10");
+_Static_assert(offsetof(A7R3LiroDmmBlock, byte_size)   == 0x14, "byte_size must be at +0x14");
 _Static_assert(sizeof(A7R3CamRdcSetupParam) == 20,   "A7R3CamRdcSetupParam must be 20 bytes");
 _Static_assert(sizeof(A7R3AifRingWindow)    == 40,   "A7R3AifRingWindow must be 40 bytes");
 _Static_assert(sizeof(A7R3CrawRingCtrl)     == 128,  "A7R3CrawRingCtrl must be 128 bytes (2x64B)");

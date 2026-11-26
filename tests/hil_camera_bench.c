@@ -361,21 +361,30 @@ typedef struct MockInfraFsysState {
     uint8_t *ddr1_backing;
     uint32_t ddr1_base_pa;
     uint32_t ddr1_size;
-    int      fd;
+    int      fds[4];
     bool     direct_active;
     uint32_t direct_pa;
     uint32_t direct_bytes;
     uint32_t adma2_batches;
+    uint32_t fail_after_adma2_batches;
 } MockInfraFsysState;
 
 static MockInfraFsysState g_mock_fsys;
 
 static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) {
     if (!path || !out_hndl || mode != A7R3_FSYS_OPEN_MODE_CREATE_RW) return -1;
+    int slot = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (g_mock_fsys.fds[i] < 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return -1;
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0) return -1;
-    g_mock_fsys.fd = fd;
-    *out_hndl      = &g_mock_fsys.fd;
+    g_mock_fsys.fds[slot] = fd;
+    *out_hndl             = &g_mock_fsys.fds[slot];
     return 0;
 }
 
@@ -404,35 +413,48 @@ static void mock_mcmn_clear_direct(void *direct_buf) {
     }
 }
 
+static int mock_hndl_to_fd(void *hndl) {
+    int *p = (int *)hndl;
+    if (!p || p < &g_mock_fsys.fds[0] || p >= &g_mock_fsys.fds[4] || *p < 0) return -1;
+    return *p;
+}
+
 static int32_t mock_fsys_write(void *hndl, const void *buf, uint32_t bytes) {
-    if (hndl != &g_mock_fsys.fd || g_mock_fsys.fd < 0) return -1;
+    int fd = mock_hndl_to_fd(hndl);
+    if (fd < 0) return -1;
     if (buf == (void *)(uintptr_t)0x20000001UL) {
         if (!g_mock_fsys.direct_active || bytes != g_mock_fsys.direct_bytes) return -1;
+        if (g_mock_fsys.fail_after_adma2_batches > 0U &&
+            g_mock_fsys.adma2_batches >= g_mock_fsys.fail_after_adma2_batches) {
+            return -1;
+        }
         if (g_mock_fsys.direct_pa < g_mock_fsys.ddr1_base_pa) return -1;
         uint32_t off = g_mock_fsys.direct_pa - g_mock_fsys.ddr1_base_pa;
         if (off + bytes > g_mock_fsys.ddr1_size) return -1;
         g_mock_fsys.adma2_batches++;
-        return (int32_t)write(g_mock_fsys.fd, g_mock_fsys.ddr1_backing + off, bytes);
+        return (int32_t)write(fd, g_mock_fsys.ddr1_backing + off, bytes);
     }
-    return (int32_t)write(g_mock_fsys.fd, buf, bytes);
+    return (int32_t)write(fd, buf, bytes);
 }
 
 static int32_t mock_fsys_seek(void *hndl, int64_t offset, int32_t whence, int64_t *out_pos) {
-    if (hndl != &g_mock_fsys.fd || whence != 0) return -1;
-    off_t p = lseek(g_mock_fsys.fd, (off_t)offset, SEEK_SET);
+    int fd = mock_hndl_to_fd(hndl);
+    if (fd < 0 || whence != 0) return -1;
+    off_t p = lseek(fd, (off_t)offset, SEEK_SET);
     if (p < 0) return -1;
     if (out_pos) *out_pos = (int64_t)p;
     return 0;
 }
 
 static int32_t mock_fsys_flush(void *hndl) {
-    return (hndl == &g_mock_fsys.fd) ? 0 : -1;
+    return (mock_hndl_to_fd(hndl) >= 0) ? 0 : -1;
 }
 
 static int32_t mock_fsys_close(void *hndl) {
-    if (hndl != &g_mock_fsys.fd || g_mock_fsys.fd < 0) return -1;
-    close(g_mock_fsys.fd);
-    g_mock_fsys.fd = -1;
+    int *p = (int *)hndl;
+    if (!p || p < &g_mock_fsys.fds[0] || p >= &g_mock_fsys.fds[4] || *p < 0) return -1;
+    close(*p);
+    *p = -1;
     return 0;
 }
 
@@ -591,22 +613,26 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 4: Mid-clip SD fault -> DMA halted, DMM freed, 16 recorded frames salvaged!\n");
 
-    /* --- Test 5: Split-OS Linux Consumer + exact `mcmn_buf_SetDirectFileArea` 6-arg ABI --- */
+    /* --- Test 5: Split-OS Linux Consumer + 6-arg SetDirectFileArea + `.WAV` wrap + salvage --- */
     memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+    for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
     g_mock_fsys.ddr1_base_pa = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
     g_mock_fsys.ddr1_size    = 16U * A7R3_CRAW_FRAME_BYTES;
     g_mock_fsys.ddr1_backing = (uint8_t *)calloc(1U, g_mock_fsys.ddr1_size);
-    g_mock_fsys.fd           = -1;
 
     A7R3CrawRingCtrl shared_ctrl;
     memset(&shared_ctrl, 0, sizeof(shared_ctrl));
-    shared_ctrl.magic          = A7R3_RING_CTRL_MAGIC;
-    shared_ctrl.state          = (uint32_t)A7R3_REC_RUNNING;
-    shared_ctrl.preset_id      = (uint32_t)A7R3_PRESET_26K_16_9_24P;
-    shared_ctrl.ring_phys_base = g_mock_fsys.ddr1_base_pa;
-    shared_ctrl.frame_bytes    = A7R3_CRAW_FRAME_BYTES;
-    shared_ctrl.ring_frames    = 16U;
-    shared_ctrl.clip_index     = 4U;
+    shared_ctrl.magic           = A7R3_RING_CTRL_MAGIC;
+    shared_ctrl.state           = (uint32_t)A7R3_REC_RUNNING;
+    shared_ctrl.preset_id       = (uint32_t)A7R3_PRESET_26K_16_9_24P;
+    shared_ctrl.ring_phys_base  = g_mock_fsys.ddr1_base_pa;
+    shared_ctrl.frame_bytes     = A7R3_CRAW_FRAME_BYTES;
+    shared_ctrl.ring_frames     = 16U;
+    shared_ctrl.lpcm_ring_bytes = 16384U;
+    shared_ctrl.lpcm_write_off  = 12288U;
+    shared_ctrl.clip_index      = 4U;
+
+    uint8_t *split_lpcm = (uint8_t *)calloc(1U, shared_ctrl.lpcm_ring_bytes);
 
     A7R3InfraFsysSymtab syms = {
         .fsys_open         = mock_fsys_open,
@@ -619,12 +645,14 @@ static int run_self_tests(const char *tmp_dir) {
     };
     A7R3LinuxConsumer cons;
     if (a7r3_linux_consumer_init(&cons, &shared_ctrl, &syms, tmp_dir) != A7R3_OK ||
+        a7r3_linux_consumer_attach_lpcm(&cons, split_lpcm) != A7R3_OK ||
         a7r3_linux_consumer_open_clip(&cons, NULL) != A7R3_OK) {
         fprintf(stderr, "FAIL: Test 5 consumer init/open\n");
         return 1;
     }
     for (uint32_t fn = 0; fn < 21U; ++fn) {
-        shared_ctrl.write_seq = fn + 1U;
+        shared_ctrl.write_seq      = fn + 1U;
+        shared_ctrl.lpcm_write_off = (shared_ctrl.lpcm_write_off + 8008U) % shared_ctrl.lpcm_ring_bytes;
         if (a7r3_linux_consumer_step(&cons, NULL) != A7R3_OK) {
             fprintf(stderr, "FAIL: Test 5 consumer step\n");
             return 1;
@@ -633,17 +661,56 @@ static int run_self_tests(const char *tmp_dir) {
     shared_ctrl.state = (uint32_t)A7R3_REC_STOPPING;
     if (a7r3_linux_consumer_close_clip(&cons) != A7R3_OK ||
         shared_ctrl.written_frames != 21U || g_mock_fsys.adma2_batches != 3U ||
-        g_mock_fsys.direct_active) {
-        fprintf(stderr, "FAIL: Test 5 Split-OS ADMA2 mismatch (written=%u batches=%u)\n",
-                shared_ctrl.written_frames, g_mock_fsys.adma2_batches);
+        shared_ctrl.wav_data_bytes != 21U * 8008U || g_mock_fsys.direct_active) {
+        fprintf(stderr, "FAIL: Test 5 Split-OS ADMA2/WAV mismatch (written=%u batches=%u wav=%u)\n",
+                shared_ctrl.written_frames, g_mock_fsys.adma2_batches, shared_ctrl.wav_data_bytes);
         return 1;
     }
+    printf("  [PASS] Test 5: Split-OS Linux consumer + 6-arg SetDirectFileArea + circular .WAV (21f)\n");
+
+    /* --- Test 6: Pass-2 Hardware ABI Verification (DmmBlock offsets, IRQ polarity, Split-OS salvage) --- */
+    if (offsetof(A7R3LiroDmmBlock, blk_handle) != 0x04U ||
+        offsetof(A7R3LiroDmmBlock, num_extents) != 0x08U ||
+        offsetof(A7R3LiroDmmBlock, phys_addr)   != 0x10U ||
+        offsetof(A7R3LiroDmmBlock, byte_size)   != 0x14U ||
+        A7R3_VMA_LIRO_DMM_FREE  != 0x63D2601BUL ||
+        A7R3_MMIO_DFE_INT_ENABLE != 0xFC0A0000UL ||
+        A7R3_MMIO_DFE_INT_MASK   != 0xFC0A0004UL) {
+        fprintf(stderr, "FAIL: Test 6 hardware ABI constant/offset mismatch!\n");
+        return 1;
+    }
+    g_mock_fsys.adma2_batches            = 0U;
+    g_mock_fsys.fail_after_adma2_batches = 1U; /* 1st 8f batch succeeds; 2nd 8f batch fails! */
+    shared_ctrl.state     = (uint32_t)A7R3_REC_RUNNING;
+    shared_ctrl.write_seq = 0U;
+    shared_ctrl.host_cmd  = (uint32_t)A7R3_CMD_NONE;
+    if (a7r3_linux_consumer_open_clip(&cons, NULL) != A7R3_OK) {
+        fprintf(stderr, "FAIL: Test 6 open_clip\n");
+        return 1;
+    }
+    shared_ctrl.write_seq = 16U;
+    if (a7r3_linux_consumer_step(&cons, NULL) != A7R3_ERR_IO_WRITE ||
+        shared_ctrl.host_cmd != (uint32_t)A7R3_CMD_STOP_REC ||
+        cons.craw_hndl != NULL || cons.wav_hndl != NULL) {
+        fprintf(stderr, "FAIL: Test 6 Split-OS mid-clip fault handling!\n");
+        return 1;
+    }
+    FILE *s6 = fopen(cons.craw_path, "rb");
+    A7R3CrawHeaderV1 h6;
+    memset(&h6, 0, sizeof(h6));
+    if (!s6 || fread(&h6, 1U, sizeof(h6), s6) != sizeof(h6) || h6.total_frames != 8U) {
+        if (s6) fclose(s6);
+        fprintf(stderr, "FAIL: Test 6 Split-OS salvage expected 8f, got %u\n", h6.total_frames);
+        return 1;
+    }
+    fclose(s6);
+    free(split_lpcm);
     free(g_mock_fsys.ddr1_backing);
-    printf("  [PASS] Test 5: Split-OS Linux consumer + 6-arg SetDirectFileArea (0x20000001 token, 21f)\n");
+    printf("  [PASS] Test 6: Pass-2 DmmBlock (+0x10/+0x14), DmmFree (0x63D2601B), IRQ polarity & Split-OS salvage\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];
-    for (int ci = 1; ci <= 5; ++ci) {
+    for (int ci = 1; ci <= 6; ++ci) {
         snprintf(pbuf, sizeof(pbuf), "%s/MOV0000%d.CRAW", tmp_dir, ci); unlink(pbuf);
         snprintf(pbuf, sizeof(pbuf), "%s/MOV0000%d.WAV",  tmp_dir, ci); unlink(pbuf);
     }
