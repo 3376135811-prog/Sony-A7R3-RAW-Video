@@ -394,12 +394,13 @@ typedef struct MockInfraFsysState {
     uint32_t direct_bytes;
     uint32_t adma2_batches;
     uint32_t fail_after_adma2_batches;
+    bool     fail_open;
 } MockInfraFsysState;
 
 static MockInfraFsysState g_mock_fsys;
 
 static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) {
-    if (!path || !out_hndl || mode != A7R3_FSYS_OPEN_MODE_CREATE_RW) return -1;
+    if (g_mock_fsys.fail_open || !path || !out_hndl || mode != A7R3_FSYS_OPEN_MODE_CREATE_RW) return -1;
     int slot = -1;
     for (int i = 0; i < 4; ++i) {
         if (g_mock_fsys.fds[i] < 0) {
@@ -725,7 +726,8 @@ static void *liro_producer_thread_fn(void *arg) {
     uint32_t emitted = 0U;
 
     /* 2. Step autonomous 3D DMA & `CurAddr` polling concurrently with Linux ADMA2 consumer */
-    while (emitted < ta->target_frames) {
+    while (emitted < ta->target_frames &&
+           a7r3_liro_producer_poll_cmd(ctrl) != A7R3_CMD_STOP_REC) {
         uint32_t w = __atomic_load_n(&ctrl->write_seq, __ATOMIC_ACQUIRE);
         uint32_t r = __atomic_load_n(&ctrl->read_seq,  __ATOMIC_ACQUIRE);
         if ((w - r) >= (ring_n - 2U)) {
@@ -1345,9 +1347,44 @@ static int run_self_tests(const char *tmp_dir) {
         fprintf(stderr, "FAIL: Test 9 fragmented DMM extent leak guard did not fire!\n");
         return 1;
     }
+    printf("  [PASS] Test 9: Concurrent pthread Split-OS (2.6K 37f + 3.7K 32->16f, 3D DMA stepper, 0 DMM leaks)\n");
+
+    /* --- Test 10: Locked/Missing SD at `open_clip` -> Automatic Cross-OS DMA Stop & DMM Free! --- */
+    g_mock_fsys.fail_open = true;
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_NONE, __ATOMIC_RELEASE);
+    SplitThreadArgs ta10 = {
+        .liro_ctx      = &liro_ctx,
+        .ctrl          = &g_a7r3_shared_ring_ctrl,
+        .lpcm_buf      = t9_lpcm,
+        .target_frames = 24U,
+        .prod_err      = 0
+    };
+    pthread_t prod10;
+    if (pthread_create(&prod10, NULL, liro_producer_thread_fn, &ta10) != 0) {
+        fprintf(stderr, "FAIL: Test 10 pthread_create\n");
+        return 1;
+    }
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.req_preset_id,   0U,  __ATOMIC_RELEASE);
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.req_ring_frames, 32U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd,        (uint32_t)A7R3_CMD_START_REC, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_RUNNING) {
+        struct timespec ts = { 0, 100000L };
+        nanosleep(&ts, NULL);
+    }
+    if (a7r3_linux_consumer_open_clip(&cons9, NULL) != A7R3_ERR_IO_OPEN) {
+        fprintf(stderr, "FAIL: Test 10 open_clip did not return ERR_IO_OPEN\n");
+        return 1;
+    }
+    pthread_join(prod10, NULL);
+    g_mock_fsys.fail_open = false;
+    if (g_mock_liro.camaif_started || g_mock_liro.handle_in_use[0] ||
+        __atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_ARMED) {
+        fprintf(stderr, "FAIL: Test 10 locked-SD auto-abort leaked DMM or left CamAif running!\n");
+        return 1;
+    }
     free(t9_lpcm);
     free(g_mock_liro.pool_backing);
-    printf("  [PASS] Test 9: Concurrent pthread Split-OS (2.6K 37f + 3.7K 32->16f, 3D DMA stepper, 0 DMM leaks)\n");
+    printf("  [PASS] Test 10: Locked/missing SD at open_clip -> auto cross-OS CamAif stop & DMM free\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

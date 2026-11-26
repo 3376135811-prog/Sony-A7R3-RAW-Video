@@ -1109,6 +1109,10 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     cons->wav_hndl  = NULL;
     if (cons->fsys.fsys_open(cons->craw_path, &cons->craw_hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW) != 0 ||
         !cons->craw_hndl) {
+        /* Signal LIRO producer to halt CamAif & release DMM ring if SD card is missing/locked! */
+        V310_STORE_REL(&ctrl->io_error_count,  V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
+        V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
+        V310_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
         return A7R3_ERR_IO_OPEN;
     }
 
@@ -1117,6 +1121,9 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         (int32_t)A7R3_CRAW_HEADER_BYTES) {
         (void)cons->fsys.fsys_close(cons->craw_hndl);
         cons->craw_hndl = NULL;
+        V310_STORE_REL(&ctrl->io_error_count,  V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
+        V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
+        V310_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
         return A7R3_ERR_IO_WRITE;
     }
 
@@ -1125,6 +1132,9 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
             !cons->wav_hndl) {
             (void)cons->fsys.fsys_close(cons->craw_hndl);
             cons->craw_hndl = NULL;
+            V310_STORE_REL(&ctrl->io_error_count,  V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
+            V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
+            V310_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
             return A7R3_ERR_IO_OPEN;
         }
         A7R3WavHeader44 wh;
@@ -1134,6 +1144,9 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
             (void)cons->fsys.fsys_close(cons->craw_hndl);
             cons->wav_hndl  = NULL;
             cons->craw_hndl = NULL;
+            V310_STORE_REL(&ctrl->io_error_count,  V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
+            V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
+            V310_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
             return A7R3_ERR_IO_WRITE;
         }
         /* Lock `.WAV` start to exact Frame-0 `lpcm_start_off` captured by `LIRO` at `CamAif::Start`

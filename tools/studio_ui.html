@@ -587,6 +587,12 @@ async function onSdSlider(val) {
   });
 }
 
+function escHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => (
+    {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]
+  ));
+}
+
 async function unpackCinemaDng() {
   const btn = document.getElementById("btnExportDng");
   const box = document.getElementById("dngResultBox");
@@ -599,9 +605,9 @@ async function unpackCinemaDng() {
   box.style.display = "block";
   if (res.ok) {
     playBeep(1200, 90, 0.07);
-    box.innerHTML = `✅ <strong>${res.summary}</strong><br/>可直接拖入达芬奇媒体池文件夹：<br/><code>${res.cinemadng_path}</code>`;
+    box.innerHTML = `✅ <strong>${escHtml(res.summary)}</strong><br/>可直接拖入达芬奇媒体池文件夹：<br/><code>${escHtml(res.cinemadng_path)}</code>`;
   } else {
-    box.innerHTML = `⚠️ ${res.error}`;
+    box.innerHTML = `⚠️ ${escHtml(res.error)}`;
   }
 }
 
@@ -663,8 +669,8 @@ function applyTelemetry(t) {
       ? `🔴 正在写入第 #${t.clip_index} 条素材 (${t.written_frames} 帧)...`
       : `✅ 已完成第 #${t.clip_index} 条素材 (${t.written_frames} 帧 + ${t.wav_samples} 采样点)`;
     document.getElementById("crawPathBox").innerHTML =
-      `<strong>RAW 视频流</strong>: ${t.last_craw_path}<br/>` +
-      (t.last_wav_path ? `<strong>同步立体声</strong>: ${t.last_wav_path}` : "");
+      `<strong>RAW 视频流</strong>: ${escHtml(t.last_craw_path)}<br/>` +
+      (t.last_wav_path ? `<strong>同步立体声</strong>: ${escHtml(t.last_wav_path)}` : "");
     document.getElementById("btnExportDng").disabled = isRec || (t.written_frames === 0);
   }
 }

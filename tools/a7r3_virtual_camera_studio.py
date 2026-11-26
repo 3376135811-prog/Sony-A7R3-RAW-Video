@@ -19,11 +19,13 @@ import ctypes
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -223,7 +225,9 @@ class CameraStudioEngine:
         return 1.0 / fps
 
     def load_uploaded_arw(self, filename: str, raw_bytes: bytes) -> bool:
-        safe_name = Path(filename).name or "donor_scene.ARW"
+        decoded_name = urllib.parse.unquote(filename or "donor_scene.ARW")
+        safe_name = Path(decoded_name).name or "donor_scene.ARW"
+        safe_name = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff ]", "_", safe_name)
         if not safe_name.lower().endswith(".arw"):
             safe_name += ".ARW"
         dst = self.out_dir / safe_name

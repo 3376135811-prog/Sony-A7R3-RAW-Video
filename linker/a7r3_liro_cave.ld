@@ -63,7 +63,7 @@ SECTIONS
 
     /DISCARD/ :
     {
-        *(.ARM.exidx* .ARM.extab* .comment .note*)
+        *(.ARM.exidx* .ARM.extab* .ARM.attributes* .llvm_addrsig* .comment .note*)
     }
 }
 
