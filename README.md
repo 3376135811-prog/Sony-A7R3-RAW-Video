@@ -5,7 +5,7 @@
 > **三句话看懂本项目（二期完整版）**：
 > 1. **做什么？** 绕过索尼 A7R3 原厂锁死的 8-bit 视频处理器，直接将传感器原始 **2.6K 12-bit 压缩 RAW 视频（`2656×1536` 全画幅宽、`97.81 MB/s`）+ `48kHz` 立体声同步录音** 写入普通 UHS-II V60/V90 SD 卡，同时保留屏幕取景与眼控自动对焦。
 > 2. **安全吗？（和刷机破解有什么区别？）** **100% 零刷机、零变砖风险**。利用我们新发现的单内核共享内存机制，所有功能仅在相机运行内存中临时加载，不改写任何机身闪存——**关机拔一下电池，100% 恢复原厂出厂状态**。
-> 3. **现在能体验什么？** 仓库内已附带 **1:1 可交互《A7R3 2.6K RAW 虚拟相机桌面工作台》**、**机内 C11 核心录制器源码（ARMv7 裸机编译仅 `7.3 KiB`）**、**全套 8 份芯片级逆向图纸** 与 **`100+ fps` 极速达芬奇转换工具**——一行命令即可在电脑浏览器里按相机 `MENU` 菜单、看实时取景、观察 64 槽环形 DMA 动画并一键录出达芬奇 `.cinemadng` 有声视频！
+> 3. **现在能体验什么？** 仓库内已附带 **1:1 可交互《A7R3 2.6K RAW 虚拟相机桌面工作台》**、**零外部依赖机内 C11 核心录制引擎 + `v3.10` 真机硬件绑定层与链接脚本**、**全套 9 份芯片级逆向报告** 与 **`100+ fps` 极速达芬奇转换工具**——一行命令即可在电脑浏览器里操控相机菜单、观察 64 槽环形 DMA 动画并一键录出达芬奇 `.cinemadng` 有声视频！
 
 ---
 
@@ -17,7 +17,7 @@
 | **跨核架构认知** | 误以为 Linux 与 RTOS 物理隔离需刷固件 | 尚未拆解 Linux 内核模块 | **实锤 `/kmod/liro.ko` (`Linux ITRON`) 同内核 SMP 共享缓存**，锁定 `875.7 KiB` 空闲 RAM |
 | **写卡性能路径** | 若走 Linux 用户态（无 NEON 的 Cortex-A5 + 慢速 IPC）必卡死丢帧 | 仅定位 `FileWriteDirect` 入口 | **锁定 `LIRO` 内核态 `64 帧环 + 8 帧批写` 无锁 SPSC**，`64 % 8 == 0` 物理零折断 |
 | **机内同步录音** | 无音频或音画分离 | 待逆向状态 | **闭环 `CODEC A` `48kHz 16-bit 2ch .WAV` 伴生直录**，达芬奇导入自动音画合一 |
-| **开发者交付物** | 分散笔记 | 7 份早期逆向报告 + 单画面解包脚本 | **Clean-Room C11 协议头文件 (`include/a7r3_craw_protocol.h`) + `100+ fps` 音画合包工具 + 大满贯 8 份报告** |
+| **开发者交付物** | 分散笔记 | 7 份早期逆向报告 + 单画面解包脚本 | **1:1 虚拟相机工作台 + C11 机内引擎 + `v3.10` 真机绑定层/链接脚本 + 大满贯 9 份报告** |
 
 ---
 
@@ -138,24 +138,26 @@ python3 tools/a7r3_26k_craw_unpacker.py unpack \
 
 ---
 
-## 五、SDK 目录结构与大满贯 8 份逆向报告索引
+## 五、SDK 目录结构与大满贯 9 份逆向报告索引
 
 ### 核心代码与协议层（Gen-2 SDK）
 | 路径 | 说明 |
 | :--- | :--- |
 | [`tools/a7r3_virtual_camera_studio.py`](tools/a7r3_virtual_camera_studio.py) & [`src/a7r3_studio_bridge.c`](src/a7r3_studio_bridge.c) | **1:1 索尼 α7R III 可视化虚拟相机工作台**：支持机背 `MENU`/`Tab 7` 操控、`.ARW` 实时彩色冲印取景、`DDR1` 64 槽环形 DMA 透视、SD 慢卡掉速压测滑块与一键达芬奇合包 |
-| [`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) | **机内 C11 录制器核心引擎源码**：零标准库依赖（`-ffreestanding`），实现 `CamRdc` 四档 4KB 对齐裁切、`64/32` 帧无锁零折断 SPSC 消费、掉帧保护与 `48kHz .WAV` 循环池落盘；编译为 ARMv7 Thumb-2 机器码仅 **`~7.3 KiB`**（不到 `LIRO` `875.7 KiB` 空闲区的 `1%`） |
-| [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h) | **平台抽象层 (`A7R3PlatformOps`) 与原生第 7 菜单页 (`Tab 7`) 控制 API**：提供待命开关、档位切换与实时 OSD 状态栏格式化 |
-| [`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h) | **跨端共享 C11 硬件协议头文件**：含 `v3.10` 全部核实物理/虚拟地址、`A7R3CrawHeaderV1` (4096B)、`A7R3WavHeader44` (44B) 与无锁 `A7R3CrawRingCtrl` |
-| [`tests/hil_camera_bench.c`](tests/hil_camera_bench.c) & [`Makefile`](Makefile) | **硬件中断级仿真测试台（HIL Simulator）**：在 Mac/Linux 内存模拟 `CamAif` 3D DMA、`0x0f` 帧中断、`ProISP` 音频环回绕、`ADMA2` 4KB 对齐强校验与极端卡顿恢复自检 |
+| [`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) | **机内 C11 录制器核心引擎源码**：零标准库与零 `libgcc` 依赖（`-ffreestanding`），实现 `CamRdc` 四档 4KB 对齐裁切、`64/32` 帧无锁零折断 SPSC 消费、掉帧保护与 `48kHz .WAV` 循环池落盘 |
+| [`src/a7r3_platform_r3_v310.c`](src/a7r3_platform_r3_v310.c) & [`linker/a7r3_liro_cave.ld`](linker/a7r3_liro_cave.ld) | **`ILCE-7RM3 v3.10` 真机硬件绑定层与驻留链接脚本**：对接 `DmmAlloc` (`0x63D260C9`)、`DFE_INT` (`0xFC0A0000`) 与 `/lib/libInfraFsys.so` (`/dev/mmca` 物理零拷贝直写)，精确定位至 `PA 0x047EB200` |
+| [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h) & [`include/a7r3_platform_r3_v310.h`](include/a7r3_platform_r3_v310.h) | **平台抽象层 (`A7R3PlatformOps`)、真机 AAPCS 函数指针表与原生第 7 菜单页 (`Tab 7`) 控制 API** |
+| [`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h) | **跨端共享 C11 硬件协议头文件**：含 `v3.10` 全部核实物理/虚拟地址、`A7R3CrawHeaderV1` (4096B)、`A7R3WavHeader44` (44B) 与固定 `PA 0x047EB220` 无锁控制块 |
+| [`tests/hil_camera_bench.c`](tests/hil_camera_bench.c) & [`Makefile`](Makefile) | **硬件中断级仿真测试台（HIL Simulator）**：在 Mac/Linux 内存模拟 `CamAif` 3D DMA、`0x0f` 帧中断、`ProISP` 音频环回绕、`ADMA2` 4KB 对齐强校验与零 `__aeabi_` 裸机编译检查 |
 | [`tools/a7r3_26k_craw_unpacker.py`](tools/a7r3_26k_craw_unpacker.py) | **`100+ fps` 原生 C 加速转换套件**：支持 `A7R3CRAW` 流模拟、`48kHz WAV` 生成校验与达芬奇 `.cinemadng` 自动音画合包 |
 
-### 二期核心工程蓝图（Pure-RAM cRAW、跨核桥与音画闭环）
+### 二期核心工程蓝图（Pure-RAM cRAW、跨核桥、音画同步与真机 ABI 闭环）
 | 报告路径 | 核心内容 |
 | :--- | :--- |
-| [`docs/06-R3-3.10-2.6K-cRAW-Pipeline-Blueprint.md`](docs/06-R3-3.10-2.6K-cRAW-Pipeline-Blueprint.md) | `IMX251` 全部 `SgcParam` 档位、`CamRdc` (`0xfc098000`)、`CamAif` `0xffff` 轮 3D 环形 DMA 与 `FileWriteDirect` 完整蓝图 |
+| [`docs/06-R3-3.10-2.6K-cRAW-Pipeline-Blueprint.md`](docs/06-R3-3.10-2.6K-cRAW-Pipeline-Blueprint.md) | `IMX251` 全部 `SgcParam` 档位、`CamRdc` (`0xfc098000`)、`CamAif` `0xffff` 轮 3D 环形 DMA 与 4KB 容器对齐蓝图 |
 | [`docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md`](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md) | `/kmod/liro.ko` (`Linux ITRON`) 单内核 SMP 真身、全机物理内存表 (`PA = VMA - 0x60000000`) 与 `875.7 KiB` 预留空洞闭环 |
 | [`docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md`](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md) | `Sequence_Movie` 可写 `.got`、`DFECore::CamAif` 8 槽虚表、无锁零折断 SPSC 队列与 `48kHz .WAV` 同步录音闭环 |
+| [`docs/09-R3-3.10-Target-HAL-ABI-and-Linker-Closure.md`](docs/09-R3-3.10-Target-HAL-ABI-and-Linker-Closure.md) | **真机 AAPCS 函数签名复核、`/lib/libInfraFsys.so` (`/dev/mmca`) 零拷贝直写真身、`DFE_INT` (`0xFC0A0000`) 与 `PA 0x047EB200` 驻留链接闭环** |
 
 ### 一期底稿备查档案（BIONZ X 传统 10-bit 硬件终审全记录）
 | 报告路径 | 核心内容 |

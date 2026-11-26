@@ -36,6 +36,27 @@ static size_t craw_strlen(const char *s) {
     return n;
 }
 
+/* Zero-libgcc 32-bit unsigned divmod so ARMv7 Cortex-A9 needs zero __aeabi_uidiv! */
+static uint32_t craw_udivmod32(uint32_t num, uint32_t den, uint32_t *out_rem) {
+    if (den == 0U) {
+        if (out_rem) *out_rem = 0U;
+        return 0U;
+    }
+    uint32_t quot = 0U;
+    uint32_t rem  = 0U;
+    for (int bit = 31; bit >= 0; --bit) {
+        rem = (rem << 1) | ((num >> bit) & 1U);
+        if (rem >= den) {
+            rem  -= den;
+            quot |= (1UL << bit);
+        }
+    }
+    if (out_rem) {
+        *out_rem = rem;
+    }
+    return quot;
+}
+
 static size_t craw_append_str(char *dst, size_t cap, size_t pos, const char *s) {
     if (!s || cap == 0 || pos >= cap - 1) {
         return pos;
@@ -295,7 +316,9 @@ A7R3Status a7r3_craw_attach_lpcm_ring(A7R3CrawRecorder *rec,
         st == (uint32_t)A7R3_REC_STOPPING) {
         return A7R3_ERR_BAD_STATE;
     }
-    uint32_t aligned_off = (initial_write_off % lpcm_ring_bytes) & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
+    uint32_t wrapped_off = 0U;
+    (void)craw_udivmod32(initial_write_off, lpcm_ring_bytes, &wrapped_off);
+    uint32_t aligned_off = wrapped_off & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
     rec->lpcm_cpu_base        = (const uint8_t *)lpcm_cpu_base;
     rec->ctrl.lpcm_phys_base  = lpcm_phys_base;
     rec->ctrl.lpcm_ring_bytes = lpcm_ring_bytes;
@@ -366,11 +389,13 @@ size_t a7r3_menu_format_osd_status(const A7R3CrawRecorder *rec, char *out_buf, s
     if (st == (uint32_t)A7R3_REC_STOPPING) st_str = "SAVE";
     if (st == (uint32_t)A7R3_REC_ERROR)    st_str = "ERR";
 
-    uint32_t fps_approx = (p && p->fps_den > 0U) ? ((p->fps_num + (p->fps_den / 2U)) / p->fps_den) : 24U;
+    uint32_t fps_approx = (p && p->fps_den > 0U)
+                              ? craw_udivmod32(p->fps_num + (p->fps_den >> 1), p->fps_den, NULL)
+                              : 24U;
     if (fps_approx == 0U) {
         fps_approx = 24U;
     }
-    uint32_t secs = written / fps_approx;
+    uint32_t secs = craw_udivmod32(written, fps_approx, NULL);
     uint32_t mins = secs / 60U;
     secs %= 60U;
 
@@ -416,8 +441,9 @@ static A7R3Status drain_lpcm_ring(A7R3CrawRecorder *rec) {
     }
 
     const uint32_t ring_sz = rec->ctrl.lpcm_ring_bytes;
-    uint32_t wp = CRAW_LOAD_ACQ(&rec->ctrl.lpcm_write_off) % ring_sz;
-    uint32_t rp = CRAW_LOAD_ACQ(&rec->ctrl.lpcm_read_off)  % ring_sz;
+    uint32_t wp = 0U, rp = 0U;
+    (void)craw_udivmod32(CRAW_LOAD_ACQ(&rec->ctrl.lpcm_write_off), ring_sz, &wp);
+    (void)craw_udivmod32(CRAW_LOAD_ACQ(&rec->ctrl.lpcm_read_off),  ring_sz, &rp);
     wp &= ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
     rp &= ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
 
@@ -613,8 +639,9 @@ void a7r3_craw_isr_audio_wp(A7R3CrawRecorder *rec, uint32_t new_lpcm_write_off) 
     if (!rec || rec->ctrl.lpcm_ring_bytes == 0U) {
         return;
     }
-    uint32_t aligned = (new_lpcm_write_off % rec->ctrl.lpcm_ring_bytes) &
-                       ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
+    uint32_t wrapped = 0U;
+    (void)craw_udivmod32(new_lpcm_write_off, rec->ctrl.lpcm_ring_bytes, &wrapped);
+    uint32_t aligned = wrapped & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
     CRAW_STORE_REL(&rec->ctrl.lpcm_write_off, aligned);
 }
 
