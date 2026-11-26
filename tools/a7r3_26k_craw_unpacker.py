@@ -214,7 +214,10 @@ def build_11_to_14bit_lut(y_knots=DEFAULT_Y_KNOTS):
     matching dcraw / LibRaw `sony_curve` reconstruction from SubIFD tag 0x7010.
     At dark black (val11 = 256 -> idx = 512), LUT outputs exact BlackLevel = 512.
     """
-    sony_curve = [0] + [(int(k) >> 2) & 0xFFF for k in y_knots] + [4095]
+    ks = tuple(int(k) for k in y_knots) if len(y_knots) == 4 else DEFAULT_Y_KNOTS
+    if not (0 < ks[0] <= ks[1] <= ks[2] <= ks[3] < 16380):
+        ks = DEFAULT_Y_KNOTS
+    sony_curve = [0] + [(k >> 2) & 0xFFF for k in ks] + [4095]
     curve4096 = [0] * 4096
     for i in range(5):
         step = 1 << i
@@ -248,7 +251,7 @@ def get_c_decoder():
     try:
         lib = ctypes.CDLL(str(so_path))
         lib.decode_sony_arw2_frame.argtypes = [
-            ctypes.c_char_p,
+            ctypes.c_void_p,
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
@@ -820,11 +823,15 @@ def cmd_unpack(args):
 
     fps_num = int(meta.get("fps_num", 24000))
     fps_den = int(meta.get("fps_den", 1001))
+    if fps_num <= 0 or fps_den <= 0:
+        fps_num, fps_den = 24000, 1001
     src_stride = int(meta.get("pitch_bytes", 0)) or width
     crop_x = int(meta.get("crop_x_px", 0))
     crop_y = int(meta.get("crop_y_lines", 0))
     if (crop_x % 32) != 0 or (crop_y % 2) != 0:
         raise ValueError(f"Invalid ARW2 crop offset ({crop_x}, {crop_y}): require crop_x%32==0, crop_y%2==0.")
+    if src_stride < crop_x + width:
+        raise ValueError(f"Invalid row pitch_bytes ({src_stride}) < crop_x ({crop_x}) + width ({width}).")
 
     slot_bytes = int(meta.get("frame_bytes", 0)) or (src_stride * max(height + crop_y, int(meta.get("raw_lines", 0))))
     min_needed = (crop_y + height - 1) * src_stride + crop_x + width
@@ -836,8 +843,12 @@ def cmd_unpack(args):
     start_tc_frame = int(meta.get("first_frame_idx", 0))
     y_knots = meta.get("y_knots_7010", DEFAULT_Y_KNOTS)
     black_level = meta.get("black_level", DEFAULT_BLACK_LEVEL)
-    white_level = meta.get("white_level", DEFAULT_WHITE_LEVEL)
-    wb_rggb = meta.get("wb_rggb", DEFAULT_WB_RGGB)
+    white_level = int(meta.get("white_level", DEFAULT_WHITE_LEVEL))
+    if white_level <= max(black_level):
+        white_level = DEFAULT_WHITE_LEVEL
+    wb_rggb = tuple(int(x) for x in meta.get("wb_rggb", DEFAULT_WB_RGGB))
+    if len(wb_rggb) != 4 or any(x <= 0 for x in wb_rggb):
+        wb_rggb = DEFAULT_WB_RGGB
     fix_hot = 0 if getattr(args, "no_hotpixel_fix", False) else 1
 
     out_dir = Path(args.output_dir)
@@ -876,7 +887,9 @@ def cmd_unpack(args):
         with open(seg_path, "rb") as f:
             if data_offset > 0:
                 seg_probe = f.read(CRAW_HEADER_SIZE)
-                seg_hdr = unpack_craw_header(seg_probe) or {}
+                seg_hdr = unpack_craw_header(seg_probe)
+                if seg_hdr is None:
+                    break
                 seg_decl = int(seg_hdr.get("total_frames", 0))
             else:
                 seg_decl = 0

@@ -361,6 +361,7 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
         "Fsys_GetFreeSpace",
         "mcmn_buf_SetDirectFileArea",
         "mcmn_buf_ClearDirectFileArea",
+        "syscall",
     ]
     for sym in required_dlsyms:
         assert sym in obj_syms, f"Symbol '{sym}' NOT found in v3.10 libObj.so .dynsym!"

@@ -1529,7 +1529,8 @@ static void v310_fill_wav_hdr44(A7R3WavHeader44 *wh, uint32_t data_bytes) {
 
 static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
     A7R3CrawRingCtrl *ctrl = cons->shared_ctrl;
-    const uint32_t ring_sz = ctrl ? V310_LOAD_ACQ(&ctrl->lpcm_ring_bytes) : 0U;
+    const uint32_t ring_sz = (ctrl ? V310_LOAD_ACQ(&ctrl->lpcm_ring_bytes) : 0U) &
+                             ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
     if (!cons->wav_hndl || !cons->lpcm_user_va || ring_sz < A7R3_AUDIO_BLOCK_ALIGN) {
         return A7R3_OK;
     }
@@ -1541,43 +1542,72 @@ static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
     if (wp == rp) {
         return A7R3_OK;
     }
+    uint32_t cur_wav = V310_LOAD_ACQ(&ctrl->wav_data_bytes);
+    /* Prevent 32-bit RIFF WAVE `data_bytes` wrap-around past 4 GiB (~6.2 hours @ 48kHz stereo) */
+    const uint32_t kMaxWavBytes = 0xFFFF0000UL;
+    if (cur_wav >= kMaxWavBytes) {
+        V310_STORE_REL(&ctrl->lpcm_read_off, wp);
+        return A7R3_OK;
+    }
+    uint32_t max_add = (kMaxWavBytes - cur_wav) & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
+
     if (wp > rp) {
         uint32_t chunk = wp - rp;
-        if (cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va + rp, chunk) != (int32_t)chunk) {
+        if (chunk > max_add) chunk = max_add;
+        if (chunk > 0U &&
+            cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va + rp, chunk) != (int32_t)chunk) {
             return A7R3_ERR_IO_WRITE;
         }
-        V310_STORE_REL(&ctrl->wav_data_bytes, V310_LOAD_ACQ(&ctrl->wav_data_bytes) + chunk);
+        V310_STORE_REL(&ctrl->wav_data_bytes, cur_wav + chunk);
     } else {
         uint32_t tail_b = ring_sz - rp;
-        if (cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va + rp, tail_b) != (int32_t)tail_b) {
+        uint32_t w1     = (tail_b > max_add) ? max_add : tail_b;
+        if (w1 > 0U &&
+            cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va + rp, w1) != (int32_t)w1) {
             return A7R3_ERR_IO_WRITE;
         }
-        if (wp > 0U &&
-            cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va, wp) != (int32_t)wp) {
+        uint32_t rem_add = max_add - w1;
+        uint32_t w2      = (wp > rem_add) ? rem_add : wp;
+        if (w2 > 0U &&
+            cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va, w2) != (int32_t)w2) {
             return A7R3_ERR_IO_WRITE;
         }
-        V310_STORE_REL(&ctrl->wav_data_bytes, V310_LOAD_ACQ(&ctrl->wav_data_bytes) + tail_b + wp);
+        V310_STORE_REL(&ctrl->wav_data_bytes, cur_wav + w1 + w2);
     }
     V310_STORE_REL(&ctrl->lpcm_read_off, wp);
     return A7R3_OK;
+}
+
+static uint32_t v310_clamp_8dot3_clip_idx(uint32_t clip_idx) {
+    if (clip_idx == 0U) {
+        return 1U;
+    }
+    if (clip_idx > 99999U) {
+        uint32_t rem = 0U;
+        (void)v310_udivmod32(clip_idx - 1U, 99999U, &rem);
+        return 1U + rem;
+    }
+    return clip_idx;
 }
 
 static void v310_build_seg_craw_path(char *out, size_t cap,
                                      const char *media_dir,
                                      uint32_t clip_idx,
                                      uint32_t seg_idx) {
+    const uint32_t c_idx = v310_clamp_8dot3_clip_idx(clip_idx);
     size_t p = v310_append_str(out, cap, 0U, media_dir);
     if (p > 0U && out[p - 1U] != '/') {
         p = v310_append_str(out, cap, p, "/");
     }
     p = v310_append_str(out, cap, p, "MOV");
-    p = v310_append_u32_pad(out, cap, p, clip_idx, 5U);
+    p = v310_append_u32_pad(out, cap, p, c_idx, 5U);
     if (seg_idx == 0U) {
         (void)v310_append_str(out, cap, p, A7R3_CRAW_FILE_EXT);
     } else {
         /* Strict `8.3` spanned extension: `.C01` .. `.C99` (`fsys_CreatePathInfo` compliant!) */
+        uint32_t s_idx = (seg_idx <= 99U) ? seg_idx : 99U;
         p = v310_append_str(out, cap, p, ".C");
-        (void)v310_append_u32_pad(out, cap, p, seg_idx, 2U);
+        (void)v310_append_u32_pad(out, cap, p, s_idx, 2U);
     }
 }
 
@@ -1874,7 +1904,8 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         (void)a7r3_linux_consumer_resolve_sd_drive(cons, NULL);
     }
 
-    uint32_t next_clip = V310_LOAD_ACQ(&ctrl->clip_index) + 1U;
+    uint32_t prev_clip = V310_LOAD_ACQ(&ctrl->clip_index);
+    uint32_t next_clip = (prev_clip >= 99999U) ? 1U : (prev_clip + 1U);
     cons->seg_index          = 0U;
     cons->seg_first_frame    = 0U;
     cons->seg_written_frames = 0U;
@@ -1997,7 +2028,7 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
 
     if ((w - r) > ring_n) {
         uint32_t excess  = (w - r) - (ring_n - batch_n);
-        uint32_t skipped = ((excess + (batch_n - 1U)) >> 3U) << 3U;
+        uint32_t skipped = ((excess >> 3U) + (((excess & 7U) != 0U) ? 1U : 0U)) << 3U;
         r += skipped;
         V310_STORE_REL(&ctrl->read_seq, r);
         V310_STORE_REL(&ctrl->dropped_frames, V310_LOAD_ACQ(&ctrl->dropped_frames) + skipped);
@@ -2050,20 +2081,6 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
         V310_STORE_REL(&ctrl->read_seq, r);
         V310_STORE_REL(&ctrl->written_frames, cur_wf + chunk_n);
 
-        /* If active segment just hit exact `max_f` and spanning is enabled, roll immediately! */
-        if (max_f > 0U && cons->seg_written_frames >= max_f && cons->enable_spanning &&
-            (cons->seg_index + 1U) < A7R3_MAX_SPANNED_SEGMENTS &&
-            v310_has_sd_free_reserve(cons)) {
-            A7R3Status rrc = v310_consumer_rollover_segment(cons, preset, fbytes);
-            if (rrc != A7R3_OK) {
-                V310_STORE_REL(&ctrl->io_error_count, V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
-                V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
-                v310_consumer_patch_and_close_files(cons);
-                V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
-                return rrc;
-            }
-        }
-
         w = V310_LOAD_ACQ(&ctrl->write_seq);
         if ((w - r) > ring_n) {
             break;
@@ -2096,7 +2113,7 @@ A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons) {
         return A7R3_ERR_BAD_STATE;
     }
     A7R3Status step_rc = a7r3_linux_consumer_step(cons, NULL);
-    if (step_rc == A7R3_ERR_IO_WRITE) {
+    if (step_rc == A7R3_ERR_IO_WRITE || step_rc == A7R3_ERR_IO_OPEN) {
         return step_rc;
     }
     if (step_rc != A7R3_OK && step_rc != A7R3_ERR_CLIP_LIMIT) {

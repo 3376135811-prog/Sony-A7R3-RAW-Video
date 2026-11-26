@@ -283,6 +283,14 @@ static void build_wav_header_44(A7R3WavHeader44 *wh, uint32_t data_bytes) {
 }
 
 static void build_clip_paths(A7R3CrawRecorder *rec, uint32_t clip_idx) {
+    uint32_t c_idx = clip_idx;
+    if (c_idx == 0U) {
+        c_idx = 1U;
+    } else if (c_idx > 99999U) {
+        uint32_t rem = 0U;
+        (void)craw_udivmod32(c_idx - 1U, 99999U, &rem);
+        c_idx = 1U + rem;
+    }
     size_t p = 0;
     rec->craw_path[0] = '\0';
     rec->wav_path[0]  = '\0';
@@ -292,7 +300,7 @@ static void build_clip_paths(A7R3CrawRecorder *rec, uint32_t clip_idx) {
         p = craw_append_str(rec->craw_path, sizeof(rec->craw_path), p, "/");
     }
     p = craw_append_str(rec->craw_path, sizeof(rec->craw_path), p, "MOV");
-    p = craw_append_u32_pad(rec->craw_path, sizeof(rec->craw_path), p, clip_idx, 5U);
+    p = craw_append_u32_pad(rec->craw_path, sizeof(rec->craw_path), p, c_idx, 5U);
     (void)craw_append_str(rec->craw_path, sizeof(rec->craw_path), p, A7R3_CRAW_FILE_EXT);
 
     p = craw_append_str(rec->wav_path, sizeof(rec->wav_path), 0, rec->media_dir);
@@ -300,7 +308,7 @@ static void build_clip_paths(A7R3CrawRecorder *rec, uint32_t clip_idx) {
         p = craw_append_str(rec->wav_path, sizeof(rec->wav_path), p, "/");
     }
     p = craw_append_str(rec->wav_path, sizeof(rec->wav_path), p, "MOV");
-    p = craw_append_u32_pad(rec->wav_path, sizeof(rec->wav_path), p, clip_idx, 5U);
+    p = craw_append_u32_pad(rec->wav_path, sizeof(rec->wav_path), p, c_idx, 5U);
     (void)craw_append_str(rec->wav_path, sizeof(rec->wav_path), p, A7R3_WAV_FILE_EXT);
 }
 
@@ -552,7 +560,10 @@ static A7R3Status drain_lpcm_ring(A7R3CrawRecorder *rec) {
         return A7R3_OK;
     }
 
-    const uint32_t ring_sz = rec->ctrl.lpcm_ring_bytes;
+    const uint32_t ring_sz = rec->ctrl.lpcm_ring_bytes & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
+    if (ring_sz < A7R3_AUDIO_BLOCK_ALIGN) {
+        return A7R3_OK;
+    }
     uint32_t wp = 0U, rp = 0U;
     (void)craw_udivmod32(CRAW_LOAD_ACQ(&rec->ctrl.lpcm_write_off), ring_sz, &wp);
     (void)craw_udivmod32(CRAW_LOAD_ACQ(&rec->ctrl.lpcm_read_off),  ring_sz, &rp);
@@ -562,33 +573,46 @@ static A7R3Status drain_lpcm_ring(A7R3CrawRecorder *rec) {
     if (wp == rp) {
         return A7R3_OK;
     }
+    uint32_t cur_wav = CRAW_LOAD_ACQ(&rec->ctrl.wav_data_bytes);
+    const uint32_t kMaxWavBytes = 0xFFFF0000UL;
+    if (cur_wav >= kMaxWavBytes) {
+        CRAW_STORE_REL(&rec->ctrl.lpcm_read_off, wp);
+        return A7R3_OK;
+    }
+    uint32_t max_add = (kMaxWavBytes - cur_wav) & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
 
     if (wp > rp) {
         uint32_t chunk = wp - rp;
-        int32_t nw = rec->ops.file_write_stream(rec->ops.user_ctx, rec->wav_fd,
-                                                rec->lpcm_cpu_base + rp, chunk);
-        if (nw != (int32_t)chunk) {
-            return A7R3_ERR_IO_WRITE;
-        }
-        uint32_t total = CRAW_LOAD_ACQ(&rec->ctrl.wav_data_bytes) + chunk;
-        CRAW_STORE_REL(&rec->ctrl.wav_data_bytes, total);
-    } else {
-        /* Circular LPCM buffer wrapped around end -> 2 contiguous sub-writes */
-        uint32_t tail_bytes = ring_sz - rp;
-        int32_t nw1 = rec->ops.file_write_stream(rec->ops.user_ctx, rec->wav_fd,
-                                                 rec->lpcm_cpu_base + rp, tail_bytes);
-        if (nw1 != (int32_t)tail_bytes) {
-            return A7R3_ERR_IO_WRITE;
-        }
-        if (wp > 0U) {
-            int32_t nw2 = rec->ops.file_write_stream(rec->ops.user_ctx, rec->wav_fd,
-                                                     rec->lpcm_cpu_base, wp);
-            if (nw2 != (int32_t)wp) {
+        if (chunk > max_add) chunk = max_add;
+        if (chunk > 0U) {
+            int32_t nw = rec->ops.file_write_stream(rec->ops.user_ctx, rec->wav_fd,
+                                                    rec->lpcm_cpu_base + rp, chunk);
+            if (nw != (int32_t)chunk) {
                 return A7R3_ERR_IO_WRITE;
             }
         }
-        uint32_t total = CRAW_LOAD_ACQ(&rec->ctrl.wav_data_bytes) + tail_bytes + wp;
-        CRAW_STORE_REL(&rec->ctrl.wav_data_bytes, total);
+        CRAW_STORE_REL(&rec->ctrl.wav_data_bytes, cur_wav + chunk);
+    } else {
+        /* Circular LPCM buffer wrapped around end -> 2 contiguous sub-writes */
+        uint32_t tail_bytes = ring_sz - rp;
+        uint32_t w1         = (tail_bytes > max_add) ? max_add : tail_bytes;
+        if (w1 > 0U) {
+            int32_t nw1 = rec->ops.file_write_stream(rec->ops.user_ctx, rec->wav_fd,
+                                                     rec->lpcm_cpu_base + rp, w1);
+            if (nw1 != (int32_t)w1) {
+                return A7R3_ERR_IO_WRITE;
+            }
+        }
+        uint32_t rem_add = max_add - w1;
+        uint32_t w2      = (wp > rem_add) ? rem_add : wp;
+        if (w2 > 0U) {
+            int32_t nw2 = rec->ops.file_write_stream(rec->ops.user_ctx, rec->wav_fd,
+                                                     rec->lpcm_cpu_base, w2);
+            if (nw2 != (int32_t)w2) {
+                return A7R3_ERR_IO_WRITE;
+            }
+        }
+        CRAW_STORE_REL(&rec->ctrl.wav_data_bytes, cur_wav + w1 + w2);
     }
 
     CRAW_STORE_REL(&rec->ctrl.lpcm_read_off, wp);
@@ -661,7 +685,7 @@ A7R3Status a7r3_craw_on_rec_start(A7R3CrawRecorder *rec, const A7R3ClipCameraMet
     rec->ring_alloc_bytes     = ring_bytes;
 
     /* 2. Open MOVxxxxx.CRAW and write 4096-byte sector-aligned A7R3CRAW header */
-    const uint32_t next_clip = rec->ctrl.clip_index + 1U;
+    const uint32_t next_clip = (rec->ctrl.clip_index >= 99999U) ? 1U : (rec->ctrl.clip_index + 1U);
     build_clip_paths(rec, next_clip);
 
     rec->craw_fd = rec->ops.file_open_write(rec->ops.user_ctx, rec->craw_path);
@@ -800,7 +824,7 @@ A7R3Status a7r3_craw_writer_step(A7R3CrawRecorder *rec, uint32_t *out_flushed_fr
      */
     if ((w - r) > ring_n) {
         uint32_t excess  = (w - r) - (ring_n - batch_n);
-        uint32_t skip_b  = (excess + (batch_n - 1U)) >> 3U; /* batch_n == 8 */
+        uint32_t skip_b  = (excess >> 3U) + (((excess & 7U) != 0U) ? 1U : 0U);
         uint32_t skipped = skip_b << 3U;
         r += skipped;
         CRAW_STORE_REL(&rec->ctrl.read_seq, r);

@@ -55,6 +55,16 @@ static uint32_t tab7_ring_frames_to_idx(uint32_t rf) {
     return 2U;
 }
 
+static void *tab7_mmap_phys(int fd, uint32_t page_aligned_pa, uint32_t len, int prot);
+#if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD)
+extern int munmap(void *addr, size_t length);
+#define A7R3_PROT_READ_EARLY    0x1
+#define A7R3_MAP_FAILED_EARLY   ((void *)(intptr_t)(-1))
+#else
+#define A7R3_PROT_READ_EARLY    PROT_READ
+#define A7R3_MAP_FAILED_EARLY   MAP_FAILED
+#endif
+
 /* ============================================================================
  * 1. Core Initialization & Single-Step Consumer State Machine
  * ============================================================================ */
@@ -129,9 +139,9 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
 
     if (prod_st == (uint32_t)A7R3_REC_RUNNING) {
         if (!addon->clip_open && TAB7_LOAD_ACQ(&addon->rec_requested) != 0U) {
-            /* Dynamically `mmap` physical `WriteLpcm0` ring (`ctrl->lpcm_phys_base`) via `/dev/mem`
-             * on real camera hardware if `LIRO` discovered an active `48kHz` LPCM buffer! */
-            if (addon->consumer.lpcm_user_va == NULL && addon->devmem_fd >= 0) {
+            /* Dynamically `mmap2` physical `WriteLpcm0` ring (`ctrl->lpcm_phys_base`) via `/dev/mem`
+             * on real camera hardware (and re-map cleanly if `WriteLpcm0` moved between clips!). */
+            if (addon->devmem_fd >= 0) {
                 uint32_t l_pa = TAB7_LOAD_ACQ(&ctrl->lpcm_phys_base);
                 uint32_t l_sz = TAB7_LOAD_ACQ(&ctrl->lpcm_ring_bytes);
                 if (l_pa != 0U && l_sz >= A7R3_AUDIO_BLOCK_ALIGN && l_sz <= (16U * 1024U * 1024U)) {
@@ -139,22 +149,25 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
                     uint32_t page_off = l_pa - page_pa;
                     uint32_t map_len  = (page_off + l_sz + (A7R3_PAGE_ALIGN_BYTES - 1U)) &
                                         ~(A7R3_PAGE_ALIGN_BYTES - 1U);
-#if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD)
-                    extern void *mmap(void *addr, size_t len, int prot, int flags, int fd, long off);
-                    void *l_map = mmap(NULL, (size_t)map_len, 0x1 /* PROT_READ */, 0x1 /* MAP_SHARED */,
-                                       addon->devmem_fd, (long)page_pa);
-                    void *fail_sentinel = (void *)(intptr_t)(-1);
-#else
-                    void *l_map = mmap(NULL, (size_t)map_len, PROT_READ, MAP_SHARED,
-                                       addon->devmem_fd, (off_t)page_pa);
-                    void *fail_sentinel = MAP_FAILED;
-#endif
-                    if (l_map != fail_sentinel && l_map != NULL) {
-                        addon->mapped_lpcm_base  = l_map;
-                        addon->mapped_lpcm_bytes = map_len;
-                        addon->mapped_lpcm_pa    = l_pa;
-                        (void)a7r3_linux_consumer_attach_lpcm(&addon->consumer,
-                                                              (const uint8_t *)l_map + page_off);
+                    if (addon->mapped_lpcm_base == NULL ||
+                        addon->mapped_lpcm_pa != l_pa ||
+                        addon->mapped_lpcm_bytes != map_len) {
+                        if (addon->mapped_lpcm_base != NULL && addon->mapped_lpcm_bytes > 0U) {
+                            (void)munmap(addon->mapped_lpcm_base, (size_t)addon->mapped_lpcm_bytes);
+                            addon->mapped_lpcm_base  = NULL;
+                            addon->mapped_lpcm_bytes = 0U;
+                            addon->mapped_lpcm_pa    = 0U;
+                            (void)a7r3_linux_consumer_attach_lpcm(&addon->consumer, NULL);
+                        }
+                        void *l_map = tab7_mmap_phys(addon->devmem_fd, page_pa,
+                                                     map_len, A7R3_PROT_READ_EARLY);
+                        if (l_map != A7R3_MAP_FAILED_EARLY && l_map != NULL) {
+                            addon->mapped_lpcm_base  = l_map;
+                            addon->mapped_lpcm_bytes = map_len;
+                            addon->mapped_lpcm_pa    = l_pa;
+                            (void)a7r3_linux_consumer_attach_lpcm(&addon->consumer,
+                                                                  (const uint8_t *)l_map + page_off);
+                        }
                     }
                 }
             }
@@ -171,8 +184,8 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
         }
         if (addon->clip_open) {
             A7R3Status sc = a7r3_linux_consumer_step(&addon->consumer, out_flushed_frames);
-            if (sc == A7R3_ERR_IO_WRITE) {
-                /* Mid-clip SD fault already salvaged headers, closed files & signaled STOP_REC */
+            if (sc == A7R3_ERR_IO_WRITE || sc == A7R3_ERR_IO_OPEN) {
+                /* Mid-clip SD fault or `.C01` rollover open fault already salvaged & closed files */
                 addon->clip_open = false;
                 TAB7_STORE_REL(&addon->rec_requested, 0U);
                 return sc;
@@ -432,12 +445,14 @@ void a7r3_tab7_on_power_inact(A7R3Tab7Addon *addon) {
 
 #if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD)
 /* Exact ARMv7 EABI `glibc 2.11.2` / `libdl` / `libpthread` prototypes so macOS/Windows
- * cross-builds need ZERO external ARM Linux header sysroot! */
+ * cross-builds need ZERO external ARM Linux header sysroot!
+ * CRITICAL: Use `syscall(192, ..., page_pa >> 12)` (`__NR_mmap2`) instead of 32-bit `mmap(..., long)`
+ * so physical addresses `>= 0x80000000` (`DDR1`) NEVER sign-extend `off_t` to negative! */
 extern void *dlsym(void *handle, const char *symbol);
 extern int   open(const char *pathname, int flags, ...);
 extern int   read(int fd, void *buf, size_t count);
 extern int   close(int fd);
-extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
+extern long  syscall(long number, ...);
 extern int   munmap(void *addr, size_t length);
 extern int   usleep(unsigned int usec);
 extern int   pthread_create(unsigned long *thread, const void *attr,
@@ -446,9 +461,17 @@ extern int   pthread_join(unsigned long thread, void **retval);
 
 #define A7R3_RTLD_DEFAULT       ((void *)0)
 #define A7R3_O_RDWR_SYNC        0x00101002  /* Verified ARM Linux O_RDWR (2) | O_SYNC (0x101000) */
+#define A7R3_PROT_READ          0x1
 #define A7R3_PROT_RW            0x3
 #define A7R3_MAP_SHARED         0x1
 #define A7R3_MAP_FAILED         ((void *)(intptr_t)(-1))
+#define A7R3_ARM_NR_MMAP2       192L
+
+static void *tab7_mmap_phys(int fd, uint32_t page_aligned_pa, uint32_t len, int prot) {
+    long rv = syscall(A7R3_ARM_NR_MMAP2, (void *)0, (size_t)len, prot,
+                      A7R3_MAP_SHARED, fd, (unsigned long)(page_aligned_pa >> 12U));
+    return (void *)(intptr_t)rv;
+}
 #else
 #define A7R3_RTLD_DEFAULT       RTLD_DEFAULT
 #if defined(O_SYNC)
@@ -456,9 +479,14 @@ extern int   pthread_join(unsigned long thread, void **retval);
 #else
 #define A7R3_O_RDWR_SYNC        O_RDWR
 #endif
+#define A7R3_PROT_READ          PROT_READ
 #define A7R3_PROT_RW            (PROT_READ | PROT_WRITE)
 #define A7R3_MAP_SHARED         MAP_SHARED
 #define A7R3_MAP_FAILED         MAP_FAILED
+
+static void *tab7_mmap_phys(int fd, uint32_t page_aligned_pa, uint32_t len, int prot) {
+    return mmap(NULL, (size_t)len, prot, A7R3_MAP_SHARED, fd, (off_t)page_aligned_pa);
+}
 #endif
 
 static void tab7_sleep_1ms(void) {
@@ -597,9 +625,8 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
         return A7R3_ERR_IO_OPEN;
     }
 
-    void *page = mmap(NULL, (size_t)A7R3_PAGE_ALIGN_BYTES,
-                      A7R3_PROT_RW, A7R3_MAP_SHARED,
-                      fd, (long)A7R3_AVCAM_PA_CAVE_START);
+    void *page = tab7_mmap_phys(fd, (uint32_t)A7R3_AVCAM_PA_CAVE_START,
+                                A7R3_PAGE_ALIGN_BYTES, A7R3_PROT_RW);
     if (page == A7R3_MAP_FAILED || page == NULL) {
         (void)close(fd);
         return A7R3_ERR_IO_OPEN;
@@ -793,6 +820,7 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
         tab7_sleep_1ms();
         ++waited;
     }
+    const uint32_t prev_clip_idx = TAB7_LOAD_ACQ(&addon->ctrl->clip_index);
     A7R3Status st = a7r3_tab7_on_movie_rec_button(addon, NULL);
     if (st != A7R3_OK) {
         return st;
@@ -801,14 +829,25 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
     const bool has_bg_worker = (TAB7_LOAD_ACQ(&addon->worker_running) != 0U);
     while (waited < timeout_ms) {
         if (!has_bg_worker) {
-            (void)a7r3_tab7_addon_worker_step(addon, NULL);
+            A7R3Status wst = a7r3_tab7_addon_worker_step(addon, NULL);
+            if (wst != A7R3_OK) {
+                TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+                return wst;
+            }
         }
         uint32_t prod_st = TAB7_LOAD_ACQ(&addon->ctrl->state);
         if (prod_st == (uint32_t)A7R3_REC_QUARANTINED || prod_st == (uint32_t)A7R3_REC_ERROR) {
             return A7R3_ERR_HW_START;
         }
-        if (TAB7_LOAD_ACQ(&addon->ctrl->write_seq) >= target_frames) {
-            break;
+        /* CRITICAL: Check `prod_st == RUNNING` so a 2nd consecutive Stage-3 run NEVER
+         * trips early on the previous clip's stale `write_seq` while still `ARMED`! */
+        if (prod_st == (uint32_t)A7R3_REC_RUNNING) {
+            if (has_bg_worker && !addon->clip_open && TAB7_LOAD_ACQ(&addon->rec_requested) == 0U) {
+                return A7R3_ERR_IO_OPEN;
+            }
+            if (TAB7_LOAD_ACQ(&addon->ctrl->write_seq) >= target_frames) {
+                break;
+            }
         }
         tab7_sleep_1ms();
         ++waited;
@@ -824,7 +863,8 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
         if (prod_st == (uint32_t)A7R3_REC_QUARANTINED) {
             return A7R3_ERR_HW_START;
         }
-        if (prod_st == (uint32_t)A7R3_REC_ARMED && !addon->clip_open) {
+        if (prod_st == (uint32_t)A7R3_REC_ARMED && !addon->clip_open &&
+            TAB7_LOAD_ACQ(&addon->ctrl->clip_index) != prev_clip_idx) {
             break;
         }
         tab7_sleep_1ms();
@@ -840,7 +880,10 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
         tab7_copy_str(out_report->sd_drive_root, sizeof(out_report->sd_drive_root), addon->consumer.media_dir);
         tab7_copy_str(out_report->test_file_path, sizeof(out_report->test_file_path), addon->consumer.craw_path);
     }
-    return (TAB7_LOAD_ACQ(&addon->ctrl->written_frames) >= target_frames) ? A7R3_OK : A7R3_ERR_IO_WRITE;
+    return (TAB7_LOAD_ACQ(&addon->ctrl->clip_index) != prev_clip_idx &&
+            TAB7_LOAD_ACQ(&addon->ctrl->written_frames) >= target_frames)
+               ? A7R3_OK
+               : A7R3_ERR_IO_WRITE;
 }
 
 /* ============================================================================

@@ -521,13 +521,14 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
             else:
                 raise ValueError(f"Unsupported static relocation type {rel.r_type} in {o.path.name}")
 
-    # Assemble contiguous flat `.bin` image covering PROGBITS (`0x647EC000` .. end of `.data`)
+    # Assemble contiguous flat `.bin` image covering PROGBITS + zero-filled `.bss` (if any)
     bss_vma, bss_size = out_sec_meta[-1][3], out_sec_meta[-1][4]
     prog_end = max(
         (m[3] + m[4] for m in out_sec_meta if m[1] == SHT_PROGBITS and m[4] > 0),
         default=origin,
     )
-    flat_bin = bytearray(prog_end - origin)
+    bin_end = max(prog_end, bss_vma + bss_size) if bss_size > 0 else prog_end
+    flat_bin = bytearray(bin_end - origin)
     for bname, _t, _f, _v, _s in out_sec_meta:
         if _t != SHT_PROGBITS:
             continue
@@ -537,7 +538,7 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
 
     out_bin.write_bytes(flat_bin)
 
-    # Emit clean `ET_EXEC` ELF32 with `.symtab` (including `$t` Thumb markers for `llvm-objdump -d`)
+    # Emit clean `ET_EXEC` ELF32 with `.symtab` (preserving exact `$t`/`$d` mapping symbols!)
     entry_vma = global_syms["a7r3_r3v310_cave_boot_init"][0]
     file_off_load = 0x1000
     memsz_total = max(len(flat_bin), (bss_vma + bss_size) - origin)
@@ -545,12 +546,22 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
     shstr = StrTabBuilder()
     strtab = StrTabBuilder()
 
-    # Build `.symtab` (LOCAL `$t` markers first, then GLOBAL symbols)
+    # Build `.symtab` (exact `.o` `$t`/`$d` mapping symbols first, then GLOBAL symbols)
     sym_entries = [b"\x00" * 16]
-    # Emit `$t` Thumb mapping symbol at `.text` start (shndx = 4)
-    text_vma = out_sec_meta[3][3]
-    t_name_off = strtab.add("$t")
-    sym_entries.append(struct.pack("<IIIBBH", t_name_off, text_vma, 0, (STB_LOCAL << 4) | STT_NOTYPE, 0, 4))
+    has_text_map = False
+    for o in objs:
+        for sym in o.symbols:
+            if sym.st_bind == STB_LOCAL and sym.name.startswith(("$t", "$d", "$a")) and sym.st_shndx < len(o.sections):
+                sec = o.sections[sym.st_shndx]
+                if sec.kept and (sec.sh_flags & SHF_EXECINSTR):
+                    m_lbl = sym.name[:2]
+                    sym_entries.append(
+                        struct.pack("<IIIBBH", strtab.add(m_lbl), sec.out_vma + sym.st_value, 0, 0, 0, 4)
+                    )
+                    has_text_map = True
+    if not has_text_map:
+        text_vma = out_sec_meta[3][3]
+        sym_entries.append(struct.pack("<IIIBBH", strtab.add("$t"), text_vma, 0, 0, 0, 4))
     first_global_sym = len(sym_entries)
 
     sec_name_to_shndx = {m[0]: i + 1 for i, m in enumerate(out_sec_meta)}
@@ -1056,16 +1067,29 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
     got_foff = vma_to_foff1(got_vma)
     so_buf[got_foff : got_foff + len(got_buf)] = got_buf
 
-    # Add local `.symtab` with `$a` / `$t` mapping symbols so `llvm-objdump -d` disassembles `.plt` as ARM and `.text` as Thumb!
+    # Add local `.symtab` with exact `$a` / `$t` / `$d` mapping symbols so `llvm-objdump -d`
+    # disassembles `.plt` as ARM, `.text` as Thumb-2, and inline literal pools as `.word`!
     symstr = StrTabBuilder()
     lsyms = [b"\x00" * 16]
     if plt_size > 0:
         lsyms.append(struct.pack("<IIIBBH", symstr.add("$a"), plt_vma + 0, 0, 0, 0, 6))
+        lsyms.append(struct.pack("<IIIBBH", symstr.add("$d"), plt_vma + 16, 0, 0, 0, 6))
         for k_i in range(num_rel_plt):
             s_vma = plt_vma + 20 + k_i * 16
             lsyms.append(struct.pack("<IIIBBH", symstr.add("$t"), s_vma, 0, 0, 0, 6))
             lsyms.append(struct.pack("<IIIBBH", symstr.add("$a"), s_vma + 4, 0, 0, 0, 6))
-    lsyms.append(struct.pack("<IIIBBH", symstr.add("$t"), text_vma, 0, 0, 0, 7))
+    has_so_map = False
+    for o in objs:
+        for sym in o.symbols:
+            if sym.st_bind == STB_LOCAL and sym.name.startswith(("$t", "$d", "$a")) and sym.st_shndx < len(o.sections):
+                sec = o.sections[sym.st_shndx]
+                if sec.kept and (sec.sh_flags & SHF_EXECINSTR):
+                    lsyms.append(
+                        struct.pack("<IIIBBH", symstr.add(sym.name[:2]), sec.out_vma + sym.st_value, 0, 0, 0, 7)
+                    )
+                    has_so_map = True
+    if not has_so_map:
+        lsyms.append(struct.pack("<IIIBBH", symstr.add("$t"), text_vma, 0, 0, 0, 7))
     first_glob_lsym = len(lsyms)
     for ex in exported_names:
         svma, ssz, stype = def_globals[ex]
@@ -1153,9 +1177,14 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
 # ============================================================================
 
 def check_zero_forbidden_insns(objdump: str, binary_paths: list[Path]) -> None:
-    dis = subprocess.check_output([objdump, "-d"] + [str(p) for p in binary_paths], text=True)
+    dis = subprocess.check_output(
+        [objdump, "-d", "--section=.text", "--mcpu=cortex-a9"] + [str(p) for p in binary_paths],
+        text=True,
+    )
     forbidden = ("vmov", "vldr", "vstr", "vpush", "vpop", "vadd", "vmul", "udiv", "sdiv", "ldrex", "strex")
     for line in dis.splitlines():
+        if "<unknown>" in line:
+            raise AssertionError(f"Undecoded <unknown> instruction in .text of {binary_paths}: {line}")
         parts = line.split("\t")
         if len(parts) >= 3:
             mnem = parts[2].split()[0].lower()

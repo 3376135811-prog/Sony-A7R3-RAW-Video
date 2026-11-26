@@ -2311,6 +2311,167 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 18: 8-area scatter-gather ADMA2 (-32.6%% 3.7K BW) + .CRW/.C01/.C02 spanning + 40B Sony Menu\n");
 
+    /* --- Test 19: 2-Pass Red-Team Chaos Suite (2.6K u32 Wrap + Lazy .C02 + Rollover Open Fault + 2x Stage 3 & 8.3 Wrap) --- */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const uint32_t kPool160M_19  = 160U * 1024U * 1024U;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_19;
+        g_mock_liro.pool_backing     = (uint8_t *)calloc(1U, kPool160M_19);
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_19;
+        g_mock_fsys.ddr1_backing     = g_mock_liro.pool_backing;
+        uint8_t *lpcm19              = (uint8_t *)calloc(1U, 32768U);
+
+        A7R3R3V310TargetCtx ctx19;
+        memset(&ctx19, 0, sizeof(ctx19));
+        (void)a7r3_liro_producer_bind_symtab(&ctx19, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx19, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index      = 18U;
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+
+        /* 19.1 + 19.2: `2.6K 16:9 23.98p` across `uint32_t` sequence wrap (`0xFFFFFFF8 -> 0x0000000C`)
+         * AND exact segment-boundary stop (`20` frames @ `safe_max_frames = 10` -> NO empty `.C02`!) */
+        if (a7r3_liro_producer_start(&ctx19, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 19.1 2.6K producer_start failed!\n");
+            return 1;
+        }
+        g_a7r3_shared_ring_ctrl.safe_max_frames = 10U;
+
+        A7R3LinuxConsumer cons19;
+        (void)a7r3_linux_consumer_init(&cons19, &g_a7r3_shared_ring_ctrl, &fsys_t13, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_linux_consumer_attach_lpcm(&cons19, lpcm19);
+        a7r3_linux_consumer_set_spanning(&cons19, true);
+        if (a7r3_linux_consumer_open_clip(&cons19, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 19.1 open_clip failed!\n");
+            return 1;
+        }
+        /* Force `write_seq` & `read_seq` right below `0xFFFFFFFF` (8-frame aligned at `0xFFFFFFF8`)! */
+        g_a7r3_shared_ring_ctrl.write_seq = 0xFFFFFFF8U;
+        g_a7r3_shared_ring_ctrl.read_seq  = 0xFFFFFFF8U;
+        ctx19.last_hw_slot                = (0xFFFFFFF8U & 31U);
+        g_mock_liro.live_cur_pa           = g_mock_liro.active_win.start_pa +
+                                            ctx19.last_hw_slot * A7R3_CRAW_HW_SLOT_26K_BYTES;
+
+        for (uint32_t fn = 0U; fn < 20U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(ctx19.last_hw_slot, kPool160M_19);
+            (void)a7r3_liro_producer_sync_dma(&ctx19, &g_a7r3_shared_ring_ctrl);
+            if (a7r3_linux_consumer_step(&cons19, NULL) != A7R3_OK) {
+                fprintf(stderr, "FAIL: Test 19.1 2.6K u32-wrap step failed at fn=%u!\n", fn);
+                return 1;
+            }
+        }
+        a7r3_liro_producer_stop_dma(&ctx19, &g_a7r3_shared_ring_ctrl);
+        if (a7r3_linux_consumer_close_clip(&cons19) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 19.2 close_clip failed!\n");
+            return 1;
+        }
+        a7r3_liro_producer_release_ring(&ctx19, &g_a7r3_shared_ring_ctrl);
+
+        char c19_0[256], c19_1[256], c19_2[256];
+        snprintf(c19_0, sizeof(c19_0), "%s/MOV00019.CRW", tmp_dir);
+        snprintf(c19_1, sizeof(c19_1), "%s/MOV00019.C01", tmp_dir);
+        snprintf(c19_2, sizeof(c19_2), "%s/MOV00019.C02", tmp_dir);
+        FILE *f19_0 = fopen(c19_0, "rb");
+        FILE *f19_1 = fopen(c19_1, "rb");
+        FILE *f19_2 = fopen(c19_2, "rb");
+        if (f19_0) fclose(f19_0);
+        if (f19_1) fclose(f19_1);
+        if (f19_2) fclose(f19_2);
+        unlink(c19_0); unlink(c19_1); unlink(c19_2);
+        if (!f19_0 || !f19_1 || f19_2 != NULL ||
+            g_a7r3_shared_ring_ctrl.written_frames != 20U ||
+            g_a7r3_shared_ring_ctrl.write_seq != 0x0000000CU ||
+            g_a7r3_shared_ring_ctrl.read_seq != 0x0000000CU) {
+            fprintf(stderr, "FAIL: Test 19.2 u32-wrap or lazy .C02 stub check failed (f2=%p wf=%u w=0x%x)!\n",
+                    (void *)f19_2, g_a7r3_shared_ring_ctrl.written_frames, g_a7r3_shared_ring_ctrl.write_seq);
+            return 1;
+        }
+
+        /* 19.3: Mid-rollover `.C01` `Fsys_Open` failure (`A7R3_ERR_IO_OPEN`) via `a7r3_tab7_addon_worker_step`! */
+        A7R3Tab7Addon addon19;
+        (void)a7r3_tab7_addon_init(&addon19, &g_a7r3_shared_ring_ctrl, &fsys_t13, lpcm19, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_tab7_set_value(&addon19, A7R3_TAB7_PROC_ENABLE, 1);
+        (void)a7r3_tab7_on_movie_rec_button(&addon19, NULL);
+        a7r3_liro_producer_tick(&ctx19, &g_a7r3_shared_ring_ctrl);
+        g_a7r3_shared_ring_ctrl.safe_max_frames = 10U;
+        if (a7r3_tab7_addon_worker_step(&addon19, NULL) != A7R3_OK || !addon19.clip_open) {
+            fprintf(stderr, "FAIL: Test 19.3 addon open failed!\n");
+            return 1;
+        }
+        /* Push 18 `2.6K` frames (`10` to fill `.CRW` + `8` full batch to trigger `.C01` rollover!),
+         * arm `fail_open = true` BEFORE `.C01` rollover, and step! */
+        for (uint32_t fn = 0U; fn < 18U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, kPool160M_19);
+            (void)a7r3_liro_producer_sync_dma(&ctx19, &g_a7r3_shared_ring_ctrl);
+        }
+        g_mock_fsys.fail_open = true;
+        A7R3Status r19_3 = a7r3_tab7_addon_worker_step(&addon19, NULL);
+        g_mock_fsys.fail_open = false;
+        /* `LIRO` processes `CMD_STOP_REC` posted by rollover fault and frees DMM cleanly! */
+        a7r3_liro_producer_tick(&ctx19, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_tick(&ctx19, &g_a7r3_shared_ring_ctrl);
+
+        char c20_0[256];
+        snprintf(c20_0, sizeof(c20_0), "%s/MOV00020.CRW", tmp_dir);
+        FILE *f20 = fopen(c20_0, "rb");
+        A7R3CrawHeaderV1 h20;
+        memset(&h20, 0, sizeof(h20));
+        if (f20) {
+            (void)fread(&h20, 1U, sizeof(h20), f20);
+            fclose(f20);
+        }
+        unlink(c20_0);
+        if (r19_3 != A7R3_ERR_IO_OPEN || addon19.clip_open ||
+            h20.total_frames != 10U || g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 19.3 mid-rollover ERR_IO_OPEN recovery failed (rc=%d open=%d tf=%u)!\n",
+                    (int)r19_3, (int)addon19.clip_open, h20.total_frames);
+            return 1;
+        }
+
+        /* 19.4: `clip_index = 99998 -> MOV99999.CRW -> MOV00001.CRW` `8.3` wrap-around +
+         *       2x Back-to-Back `a7r3_bringup_stage3_short_clip` (`Stage 3` Run #1 & Run #2)! */
+        g_a7r3_shared_ring_ctrl.clip_index = 99998U;
+        A7R3Tab7Addon *s19 = a7r3_craw_addon_instance();
+        (void)a7r3_tab7_addon_init(s19, &g_a7r3_shared_ring_ctrl, &fsys_t13, lpcm19, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_craw_addon_tab7_set(A7R3_TAB7_PROC_RING_FRAMES, 1 /* 32f */);
+
+        const char *const k_exp_s3_paths[2] = { "C:/MOV99999.CRW", "C:/MOV00001.CRW" };
+        for (int s3_run = 0; s3_run < 2; ++s3_run) {
+            SplitThreadArgs ta19 = {
+                .liro_ctx = &ctx19, .ctrl = &g_a7r3_shared_ring_ctrl,
+                .lpcm_buf = lpcm19, .target_frames = 24U, .prod_err = 0
+            };
+            pthread_t prod19;
+            if (pthread_create(&prod19, NULL, liro_producer_thread_fn, &ta19) != 0) {
+                fprintf(stderr, "FAIL: Test 19.4 pthread_create run %d\n", s3_run);
+                return 1;
+            }
+            A7R3BringupStageReport rep19;
+            A7R3Status st19 = a7r3_craw_addon_run_stage3(16U, 2000U, &rep19);
+            pthread_join(prod19, NULL);
+            if (st19 != A7R3_OK || rep19.written_frames < 16U ||
+                strcmp(rep19.test_file_path, k_exp_s3_paths[s3_run]) != 0 ||
+                g_mock_liro.handle_in_use[0]) {
+                fprintf(stderr, "FAIL: Test 19.4 back-to-back Stage 3 run %d failed (st=%d wf=%u path=%s)!\n",
+                        s3_run, (int)st19, rep19.written_frames, rep19.test_file_path);
+                return 1;
+            }
+        }
+        snprintf(c20_0, sizeof(c20_0), "%s/MOV99999.CRW", tmp_dir); unlink(c20_0);
+        snprintf(c20_0, sizeof(c20_0), "%s/MOV99999.WAV", tmp_dir); unlink(c20_0);
+        snprintf(c20_0, sizeof(c20_0), "%s/MOV00020.WAV", tmp_dir); unlink(c20_0);
+        snprintf(c20_0, sizeof(c20_0), "%s/MOV00019.WAV", tmp_dir); unlink(c20_0);
+        free(lpcm19);
+        free(g_mock_liro.pool_backing);
+    }
+    printf("  [PASS] Test 19: 2-pass red-team chaos (2.6K u32 wrap + lazy .C02 + rollover fault + 2x Stage 3 & 8.3 wrap)\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 18; ++ci) {
