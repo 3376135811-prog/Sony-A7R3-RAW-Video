@@ -395,12 +395,20 @@ typedef struct MockInfraFsysState {
     uint32_t adma2_batches;
     uint32_t fail_after_adma2_batches;
     bool     fail_open;
+    bool     inject_stop_mid_open;
 } MockInfraFsysState;
 
 static MockInfraFsysState g_mock_fsys;
 
 static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) {
     if (g_mock_fsys.fail_open || !path || !out_hndl || mode != A7R3_FSYS_OPEN_MODE_CREATE_RW) return -1;
+    if (g_mock_fsys.inject_stop_mid_open) {
+        /* Simulate user double-tapping STOP while `im.elf` is blocked inside exFAT `Fsys_Open`! */
+        g_mock_fsys.inject_stop_mid_open = false;
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_STOP_REC, __ATOMIC_RELEASE);
+        struct timespec ts = { 0, 2000000L }; /* 2 ms slow exFAT open window */
+        nanosleep(&ts, NULL);
+    }
     int slot = -1;
     for (int i = 0; i < 4; ++i) {
         if (g_mock_fsys.fds[i] < 0) {
@@ -755,9 +763,9 @@ static void *liro_producer_thread_fn(void *arg) {
     }
     a7r3_liro_producer_stop_dma(ta->liro_ctx, ctrl);
 
-    /* 4. Wait until Linux consumer finishes tail ADMA2 drain (`consumer_ack_st != RUNNING`)
+    /* 4. Wait until Linux consumer finishes opening/draining (`!is_consumer_busy`)
      *    BEFORE releasing the physical `:uc` DMM ring (`DmmFree`)! */
-    while (a7r3_liro_producer_poll_consumer_ack(ctrl) == A7R3_REC_RUNNING) {
+    while (a7r3_liro_producer_is_consumer_busy(ctrl)) {
         struct timespec ts = { 0, 100000L };
         nanosleep(&ts, NULL);
     }
@@ -1382,8 +1390,6 @@ static int run_self_tests(const char *tmp_dir) {
         fprintf(stderr, "FAIL: Test 10 locked-SD auto-abort leaked DMM or left CamAif running!\n");
         return 1;
     }
-    free(t9_lpcm);
-    free(g_mock_liro.pool_backing);
     printf("  [PASS] Test 10: Locked/missing SD at open_clip -> auto cross-OS CamAif stop & DMM free\n");
 
     /* --- Test 11: ARMv7 Struct Alignment (`>=4B/8B`), Re-Entrancy & PA Wrap-Around Guards --- */
@@ -1411,9 +1417,88 @@ static int run_self_tests(const char *tmp_dir) {
     __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_ARMED, __ATOMIC_RELEASE);
     printf("  [PASS] Test 11: ARMv7 >=4B/8B alignment, 32-bit PA wrap & double-start guards\n");
 
+    /* --- Test 12: 10,000-Step Randomized `CurAddr` Conservation + Mid-`Fsys_Open` STOP Race --- */
+    {
+        uint32_t prng = 0xC0DEC7AFU;
+        const uint32_t rings_cfg[3] = { 16U, 32U, 64U };
+        const uint32_t slots_cfg[2] = { 4096000UL, 9183232UL };
+        const uint32_t raws_cfg[2]  = { 4095552UL, 9180864UL };
+        for (int g = 0; g < 2; ++g) {
+            for (int ri = 0; ri < 3; ++ri) {
+                const uint32_t rn   = rings_cfg[ri];
+                const uint32_t sl_b = slots_cfg[g];
+                const uint32_t rw_b = raws_cfg[g];
+                uint64_t abs_bytes  = 0ULL;
+                uint32_t last_sl    = 0U;
+                uint64_t accum_f    = 0ULL;
+                for (int step = 0; step < 2000; ++step) {
+                    prng ^= prng << 13; prng ^= prng >> 17; prng ^= prng << 5;
+                    /* Advance by random sub-frame, exact tail-pad, or multi-frame jump (< (rn-2)*sl_b) */
+                    uint64_t adv = (step % 7 == 0)
+                                       ? (uint64_t)(sl_b - (abs_bytes % sl_b) - (sl_b - rw_b))
+                                       : (uint64_t)(prng % (sl_b * 3U));
+                    if ((int64_t)adv < 0) adv = 512ULL;
+                    abs_bytes += adv;
+                    uint64_t slot_idx = (abs_bytes / sl_b) % rn;
+                    uint64_t rem_b    = abs_bytes % sl_b;
+                    uint32_t cur_pa   = 0x80E00000UL + (uint32_t)(slot_idx * sl_b + rem_b);
+                    accum_f += a7r3_calc_hw_ring_delta(cur_pa, 0x80E00000UL, sl_b, rw_b, rn, &last_sl);
+                    uint64_t exp_f = (abs_bytes / sl_b) + ((rem_b >= rw_b) ? 1ULL : 0ULL);
+                    if (accum_f != exp_f) {
+                        fprintf(stderr, "FAIL: Test 12 CurAddr conservation mismatch (%llu != %llu)\n",
+                                (unsigned long long)accum_f, (unsigned long long)exp_f);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Concurrent rapid Start -> Stop race while `im.elf` is blocked inside slow `Fsys_Open`! */
+    g_mock_fsys.inject_stop_mid_open = true;
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd,        (uint32_t)A7R3_CMD_NONE,  __ATOMIC_RELEASE);
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.consumer_ack_st, (uint32_t)A7R3_REC_ARMED, __ATOMIC_RELEASE);
+    SplitThreadArgs ta12 = {
+        .liro_ctx = &liro_ctx, .ctrl = &g_a7r3_shared_ring_ctrl,
+        .lpcm_buf = t9_lpcm,   .target_frames = 24U, .prod_err = 0
+    };
+    pthread_t prod12;
+    if (pthread_create(&prod12, NULL, liro_producer_thread_fn, &ta12) != 0) {
+        fprintf(stderr, "FAIL: Test 12 pthread_create\n");
+        return 1;
+    }
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.req_preset_id,   0U,  __ATOMIC_RELEASE);
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.req_ring_frames, 16U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd,        (uint32_t)A7R3_CMD_START_REC, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_RUNNING) {
+        struct timespec ts = { 0, 50000L };
+        nanosleep(&ts, NULL);
+    }
+    A7R3Status oc12 = a7r3_linux_consumer_open_clip(&cons9, NULL);
+    if (oc12 == A7R3_OK) {
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_STOPPING) {
+            struct timespec ts = { 0, 50000L };
+            nanosleep(&ts, NULL);
+        }
+        if (a7r3_linux_consumer_close_clip(&cons9) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 12 close_clip after mid-open STOP failed!\n");
+            return 1;
+        }
+    }
+    pthread_join(prod12, NULL);
+    if (g_mock_liro.camaif_started || g_mock_liro.handle_in_use[0] ||
+        cons9.craw_hndl != NULL || cons9.wav_hndl != NULL ||
+        __atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_ARMED) {
+        fprintf(stderr, "FAIL: Test 12 mid-open STOP race leaked DMM or file handle!\n");
+        return 1;
+    }
+    free(t9_lpcm);
+    free(g_mock_liro.pool_backing);
+    printf("  [PASS] Test 12: 12,000-step random CurAddr conservation & mid-Fsys_Open STOP race\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
-    for (int ci = 1; ci <= 12; ++ci) {
+    for (int ci = 1; ci <= 14; ++ci) {
         snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.CRAW", tmp_dir, ci); unlink(pbuf);
         snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.WAV",  tmp_dir, ci); unlink(pbuf);
     }

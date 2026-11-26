@@ -48,7 +48,7 @@ Zero external Python packages required (`clang`/`gcc -O3` compiles the native C 
 python3 tools/a7r3_virtual_camera_studio.py
 
 # 1A. Build & run the freestanding C11 in-camera recorder engine + HIL hardware simulator
-#     (Also cross-checks bare-metal ARMv7 Thumb-2 codegen: ~7.3 KiB total footprint!)
+#     (Also cross-checks bare-metal ARMv7 Thumb-2 codegen: ~28.5 KiB total cave footprint!)
 make all test
 ./build/hil_camera_bench \
   --donor-arw /path/to/DSC00001.ARW \

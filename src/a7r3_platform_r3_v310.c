@@ -564,6 +564,39 @@ A7R3Status a7r3_check_v310_preflight_words(uint32_t camaif_vptr,
     return A7R3_OK;
 }
 
+static A7R3Status r3v310_verify_boot_v310_rom(const void *camaif_port5_this) {
+    if (!camaif_port5_this) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+#if defined(__arm__) && !defined(__linux__)
+    const uint32_t *vtbl = (const uint32_t *)(uintptr_t)A7R3_VMA_CAMAIF_VTABLE;
+    const uint16_t *desc = (const uint16_t *)(uintptr_t)A7R3_VMA_PORT5_DESC_26K;
+    uint32_t got_inst    = 0U;
+    v310_memcpy(&got_inst, (const void *)(uintptr_t)A7R3_VMA_CAMAIF_PORT5_GOT, sizeof(uint32_t));
+    if (got_inst != (uint32_t)A7R3_VMA_CAMAIF_PORT5_INST) {
+        return A7R3_ERR_FW_MISMATCH;
+    }
+    const uint8_t *obj = (const uint8_t *)camaif_port5_this;
+    uint32_t vptr      = 0U;
+    v310_memcpy(&vptr, obj + 0x00U, sizeof(uint32_t));
+    if (vptr == 0U &&
+        (uintptr_t)camaif_port5_this == (uintptr_t)A7R3_VMA_CAMAIF_PORT5_INST) {
+        /* Early `ORIL` boot before `DFECore::GetInstance` (`0x63791C6D`) constructed `0x641FDC3C`:
+         * still validate all 5 `.rodata` vtable slots & Port 5 sensor geometry words! */
+        int dummy_subdma = 1;
+        return a7r3_check_v310_preflight_words((uint32_t)A7R3_VMA_CAMAIF_VTABLE,
+                                               A7R3_CAMAIF_PORT5_ID,
+                                               &dummy_subdma, vtbl, desc);
+    }
+    void *sub_dma = NULL;
+    v310_memcpy(&sub_dma, obj + 0x0CU, sizeof(void *));
+    return a7r3_check_v310_preflight_words(vptr, obj[0x08U], sub_dma, vtbl, desc);
+#else
+    (void)camaif_port5_this;
+    return A7R3_OK;
+#endif
+}
+
 static A7R3Status r3v310_verify_live_v310_hw(const void *camaif_port5_this) {
     if (!camaif_port5_this) {
         return A7R3_ERR_INVALID_ARG;
@@ -628,11 +661,19 @@ uint32_t a7r3_calc_hw_ring_delta(uint32_t cur_pa,
 }
 
 A7R3Status a7r3_liro_producer_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_port5_this) {
-    if (!liro_ctx || !camaif_port5_this) {
+    if (!liro_ctx) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+#if defined(__arm__) && !defined(__linux__)
+    if (!camaif_port5_this) {
+        camaif_port5_this = (void *)(uintptr_t)A7R3_VMA_CAMAIF_PORT5_INST;
+    }
+#endif
+    if (!camaif_port5_this) {
         return A7R3_ERR_INVALID_ARG;
     }
     /* Hard pre-flight model/firmware verification BEFORE touching any state! */
-    A7R3Status pf = r3v310_verify_live_v310_hw(camaif_port5_this);
+    A7R3Status pf = r3v310_verify_boot_v310_rom(camaif_port5_this);
     if (pf != A7R3_OK) {
         return pf;
     }
@@ -842,6 +883,11 @@ A7R3RecState a7r3_liro_producer_poll_consumer_ack(A7R3CrawRingCtrl *ctrl) {
     }
     v310_invalidate_consumer_cacheline(ctrl);
     return (A7R3RecState)V310_LOAD_ACQ(&ctrl->consumer_ack_st);
+}
+
+bool a7r3_liro_producer_is_consumer_busy(A7R3CrawRingCtrl *ctrl) {
+    A7R3RecState ack = a7r3_liro_producer_poll_consumer_ack(ctrl);
+    return (ack == A7R3_REC_STARTING || ack == A7R3_REC_RUNNING);
 }
 
 /* Hardware ISR handler for Port 5 `DFE_INT 0x0F` */
@@ -1086,6 +1132,15 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         cons->cam_meta = *meta;
     }
 
+    /* Claim `A7R3_REC_STARTING` on Consumer Line 1 BEFORE blocking inside exFAT `Fsys_Open`,
+     * then Dekker-recheck `ctrl->state == RUNNING` so a rapid double-tap STOP during `Fsys_Open`
+     * can NEVER race `a7r3_liro_producer_release_ring` (`DmmFree`) against file creation! */
+    V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_STARTING);
+    if (V310_LOAD_ACQ(&ctrl->state) != (uint32_t)A7R3_REC_RUNNING) {
+        V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ARMED);
+        return A7R3_ERR_BAD_STATE;
+    }
+
     uint32_t next_clip = V310_LOAD_ACQ(&ctrl->clip_index) + 1U;
     size_t p = v310_append_str(cons->craw_path, sizeof(cons->craw_path), 0U, cons->media_dir);
     if (p > 0U && cons->craw_path[p - 1U] != '/') {
@@ -1162,8 +1217,12 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         V310_STORE_REL(&ctrl->lpcm_read_off, init_wp & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U));
     }
 
-    /* Reset ONLY Consumer Cache Line 1 (+0x40..+0x7F)! Clear stale `host_cmd` for multi-clip runs! */
-    V310_STORE_REL(&ctrl->host_cmd,         (uint32_t)A7R3_CMD_NONE);
+    /* Reset ONLY Consumer Cache Line 1 (+0x40..+0x7F)!
+     * Preserve `CMD_STOP_REC` if user already pressed STOP during slow exFAT `Fsys_Open`! */
+    if (V310_LOAD_ACQ(&ctrl->host_cmd) != (uint32_t)A7R3_CMD_STOP_REC &&
+        V310_LOAD_ACQ(&ctrl->state) == (uint32_t)A7R3_REC_RUNNING) {
+        V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_NONE);
+    }
     V310_STORE_REL(&ctrl->read_seq,         0U);
     V310_STORE_REL(&ctrl->written_frames,   0U);
     V310_STORE_REL(&ctrl->dropped_frames,   0U);
@@ -1271,6 +1330,11 @@ A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons) {
     }
     A7R3Status step_rc = a7r3_linux_consumer_step(cons, NULL);
     if (step_rc == A7R3_ERR_IO_WRITE) {
+        return step_rc;
+    }
+    if (step_rc != A7R3_OK && step_rc != A7R3_ERR_CLIP_LIMIT) {
+        v310_consumer_patch_and_close_files(cons);
+        V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
         return step_rc;
     }
 

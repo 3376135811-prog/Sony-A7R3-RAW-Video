@@ -147,7 +147,7 @@ typedef struct A7R3HostSimCamAif {
 #define A7R3_MAX_FSYS_HANDLES 4U
 
 typedef struct A7R3R3V310TargetCtx {
-    /* Live runtime object pointer for `DFECore::CamAif` Port 5 (`[dfe_core + 0x7430]`) */
+    /* Live runtime object pointer for `DFECore::CamAif` Port 5 (`0x641FDC3C` via GOT `0x6472E928`) */
     void                 *camaif_port5_this;
 
     /* Optional LIRO kernel dispatch table (`has_custom_liro_syms == false` -> hardware VMAs) */
@@ -229,19 +229,20 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
                                     A7R3CrawPresetId preset_id,
                                     uint32_t preferred_ring_frames);
 
-/* IRQ-free hardware `AifSubDma::GetCurAddr` (`0x63CCF1A9`) poller: updates `ctrl->write_seq`
+/* IRQ-free hardware `AifSubDma::GetCurAddr` (`0x63CCF4AB`) poller: updates `ctrl->write_seq`
  * with ZERO CPU IRQ vector patching and ZERO spinlock contention! */
 uint32_t a7r3_liro_producer_sync_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
 
 /* Stops CamAif/CamRdc cleanly, snapshots final `CurAddr` frame count, and sets STOPPING */
 void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
 
-/* Releases Dmm 0x02B4 after Linux consumer finishes draining tail frames */
+/* Releases Dmm `:uc` pool after Linux consumer finishes opening/draining (`!consumer_busy`) */
 void a7r3_liro_producer_release_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
 
 /* Invalidates L1 + PL310 L2 on Consumer Cache Line 1 (+0x40..+0x7F) and reads `host_cmd` / `consumer_ack_st` */
 A7R3HostCmd  a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl);
 A7R3RecState a7r3_liro_producer_poll_consumer_ack(A7R3CrawRingCtrl *ctrl);
+bool         a7r3_liro_producer_is_consumer_busy(A7R3CrawRingCtrl *ctrl);
 
 /* Hardware ISR entry point for Port 5 `DFE_INT 0x0F` (clears 0xFC0A0018 & bumps write_seq) */
 void a7r3_r3v310_dfe_irq0f_isr(void);

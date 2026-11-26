@@ -75,12 +75,14 @@ extern "C" {
 #define A7R3_VMA_PORT5_DESC_26K_HFR    0x63E07C78UL  /* 0x26 HFR : 2656x1022, encType=2 */
 #define A7R3_VMA_PORT5_DESC_4K_FULL    0x63E0C518UL  /* 0x00 4K  : 4032x2277, encType=2 */
 
-/* Hardware MMIO bases verified by disassembly (`0x1D5A54..0x1D5B64` & `0x7090B6..0x709268`):
+/* Hardware MMIO bases verified by disassembly (`0x1CEC34..0x1CEC90` & `0x1CFE68..0x1CFF90`):
  *   - 0xFC080000: CamRdc hardware block (programmed via CamRdc0::Setup @ 0x6379B5E5)
- *   - 0xFC098000: CamAif Sub-DMA hardware block (+0x200 + ch*0x80; programmed via 0x63CCF3AD)
+ *   - 0xFC098000: CamAif Sub-DMA block 1 (Ports 9..12)
+ *   - 0xFC0A9000: CamAif Sub-DMA block 3 (Port 5 `RdcW0` ch 0; programmed via 0x63CCF3AD)
  *   - 0xFC0A0000: DFE_INT hardware interrupt controller */
 #define A7R3_MMIO_CAMRDC_HW_BASE       0xFC080000UL
 #define A7R3_MMIO_CAMAIF_SUBDMA_BASE   0xFC098000UL
+#define A7R3_MMIO_CAMAIF_PORT5_SUBDMA  0xFC0A9000UL
 
 /* Logical window shadow register IDs used by Host HIL & Virtual Camera Studio */
 #define A7R3_MMIO_CAMRDC_DFE0          0xFC098000UL
@@ -110,9 +112,19 @@ extern "C" {
 #define A7R3_VMA_CAMAIF_TRIG_IRQ_MASK  0x63CD09DBUL  /* 0x70A9DA: EventMask(irq_id)       */
 
 /* Instruction-verified DFECore::CamAif (vtable @ 0x64691FD0) & CamRdc0 (vtable @ 0x64692378)
- * (Disassembled @ 0x70A2AE..0x70A47A, 0x1D078C..0x1D084A, and 0x1D55E4): */
-#define A7R3_DFECORE_OFF_CAMAIF_PORT5  0x7430U       /* [dfe_core + 0x7430] -> Port 5 CamAif* */
-#define A7R3_DFECORE_OFF_CAMRDC0       0x7C24U       /* [dfe_core + 0x7C24] -> CamRdc0*       */
+ * (Disassembled @ 0x1CBC6C, 0x1CD78E, 0x1CFE68..0x1D0016, 0x70A2AE..0x70A47A, and 0x1D55E4):
+ *   - `0x7430` / `0x7C24` are GOT offsets from `0x647274F8` (`0x1CD64A` / `0x1D0004`):
+ *     *(0x647274F8 + 0x7430) = *(0x6472E928) = 0x641FDC3C (Port 5 `DfeCamAif` static singleton!)
+ *     *(0x647274F8 + 0x5D04) = *(0x6472D1FC) = 0x641FDD20 (Port 5 `AifSubDma` static singleton!)
+ *     *(0x647274F8 + 0x7C24) = *(0x6472F11C) = 0x641FDC90 (`CamRdc0` static singleton!)
+ *   - Constructed lazily on first LiveView/Movie entry by `DFECore::GetInstance` (`0x63791C6D`) */
+#define A7R3_DFECORE_OFF_CAMAIF_PORT5  0x7430U       /* GOT offset: *(0x647274F8 + 0x7430)    */
+#define A7R3_DFECORE_OFF_CAMRDC0       0x7C24U       /* GOT offset: *(0x647274F8 + 0x7C24)    */
+#define A7R3_VMA_DFECORE_GET_INSTANCE  0x63791C6DUL  /* 0x1CBC6C: DFECore::GetInstance()      */
+#define A7R3_VMA_CAMAIF_PORT5_GOT      0x6472E928UL  /* GOT slot holding 0x641FDC3C           */
+#define A7R3_VMA_CAMAIF_PORT5_INST     0x641FDC3CUL  /* PA 0x041FDC3C: Port 5 DfeCamAif*      */
+#define A7R3_VMA_SUBDMA_PORT5_INST     0x641FDD20UL  /* PA 0x041FDD20: [camaif+0x0C] SubDma*  */
+#define A7R3_VMA_CAMRDC0_INST          0x641FDC90UL  /* PA 0x041FDC90: [camaif+0x10] CamRdc0* */
 #define A7R3_VMA_CAMAIF_VTABLE         0x64691FD0UL  /* PA: 0x04691FD0 */
 #define A7R3_VMA_CAMAIF_START          0x63CD0371UL  /* slot 0 (+0x00, 0x70A370): Enable IRQ & Start SubDMA+CamRdc */
 #define A7R3_VMA_CAMAIF_STOP_TRIG_MASK 0x63CD031FUL  /* slot 1 (+0x04, 0x70A31E): Stop trigger & Mask IRQ 0x0F     */

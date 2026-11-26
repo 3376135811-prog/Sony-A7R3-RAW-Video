@@ -748,6 +748,10 @@ A7R3Status a7r3_craw_writer_step(A7R3CrawRecorder *rec, uint32_t *out_flushed_fr
     const uint32_t ring_n    = rec->ctrl.ring_frames;
     const uint32_t ring_mask = ring_n - 1U;
     const uint32_t fbytes    = rec->ctrl.frame_bytes;
+    if (ring_n < A7R3_CRAW_RING_FRAMES_MIN || ring_n > A7R3_CRAW_RING_FRAMES_MAX ||
+        (ring_n & ring_mask) != 0U || fbytes == 0U || !rec->ring_cpu_base) {
+        return A7R3_ERR_BAD_STATE;
+    }
     const uint32_t batch_n   = A7R3_CRAW_BATCH_FRAMES;
     const uint32_t batch_sz  = fbytes * batch_n;
     const uint32_t max_f     = rec->ctrl.safe_max_frames;

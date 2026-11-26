@@ -40,8 +40,8 @@
 - **天然预留空洞与巨量 DMA 内存**：`av-cam.bin` 实际末尾停在 `PA 0x047eb100`，距离内核预留上限 `PA 0x048c5ffc` 天然留有 **`875.7 KiB`（`896,760 B`）干净未使用的连续 RAM**；同时全机在 `0x18800000` (`632 MiB`) 与 `0x80000000` (最高 `1 GiB`) 拥有由 `/kmod/dmm.ko` 统一托管的非缓存 (`:uc`) 高速物理内存池，划拨 `249 MiB`（64 帧环）绰绰有余。
 - **为什么写卡必须留在 `LIRO` 内核态？**：Astra 平台的 Linux 用户态受限于无 NEON 的低频 Cortex-A5 调度与跨层 IPC 存储瓶颈，无法承受近 `100 MB/s` 数据流；而直接在 `LIRO` 侧调用 `FileWriteDirect` (`VMA 0x639149c8`) 可走 SDMMC `ADMA2` 物理页零拷贝直写 Slot 1 UHS-II 卡槽。
 
-### 2. 零 `.text` 代码篡改的启停挂载机制（[`docs/08`](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md)）
-- **可写 `.got` 与 `CamAif` 虚表接管**：在 `AV-CAM.BIN` 可写数据段定位到 `Sequence_Movie` 状态机族 **47 个 `.got` 函数指针槽位**（`VMA 0x64727e00–0x6472da00`）及 `DFECore::CamAif` 完整 8 槽虚表（`VMA 0x64691fd0`：槽 `+0x04` 使能 `Port 5` 帧中断 `0x0f`，槽 `+0x08` 安全停机，槽 `+0x10` 点火启动 `0xffff` 轮 3D 环形 DMA）。全程无需改动一行只读 `.text` 机器码。
+### 2. 零 `.text` 代码篡改的启停挂载机制（[`docs/08`](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md) & [`docs/09`](docs/09-R3-3.10-Target-HAL-ABI-and-Linker-Closure.md)）
+- **可写 `.got` 与 `CamAif` 虚表协同**：在 `AV-CAM.BIN` 可写数据段定位到 `Sequence_Movie` 状态机族 **47 个 `.got` 函数指针槽位**（`VMA 0x64727e00–0x6472da00`）、Port 5 `DfeCamAif` 静态单例（`0x641FDC3C`, `GOT 0x6472E928`）及 `DFECore::CamAif` 虚表（`VMA 0x64691fd0`：槽 `+0x00` `0x63cd0371` 开启硬件事件并启动 `0xffff` 轮 3D 环形 DMA，槽 `+0x04` `0x63cd031f` 屏蔽触发，槽 `+0x08` `0x63cd02af` 同步等待子 DMA 排空停稳）。全程无需改动一行只读 `.text` 机器码，且零 CPU 中断向量挂载。
 
 ### 3. 绝不跨环尾折断的无锁队列数学设计 + 掉电安全容器
 - **零折断环形批写**：分配 `64` 帧环形池（单帧 `2656 × 1536 = 4,079,616 B = 996 × 4096 B`），每攒满 `8` 帧（`31.125 MiB`）执行一次 `FileWriteDirect`。由于 `64 % 8 == 0`，每次落盘起始槽位恒为 `{0, 8, 16, 24, 32, 40, 48, 56}`，**物理地址 100% 连续，永不发生环尾截断拆分**！
