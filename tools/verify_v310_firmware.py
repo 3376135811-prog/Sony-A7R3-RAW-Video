@@ -35,6 +35,7 @@ SHT_DYNSYM = 11
 
 DT_NULL = 0
 DT_NEEDED = 1
+DT_HASH = 4
 DT_STRTAB = 5
 DT_SYMTAB = 6
 DT_STRSZ = 10
@@ -215,6 +216,48 @@ def verify_built_artifacts(build_dir: Path) -> None:
     defs = info["defined_syms"]
     for exp in required_exports:
         assert exp in defs and (defs[exp] & 1) == 1, f"Missing or non-Thumb export '{exp}' in .so!"
+
+    # Verify SysV DT_HASH chain resolves EVERY exported symbol (exact glibc 2.11.2 dl-lookup.c check!)
+    def sysv_hash(nm_b: bytes) -> int:
+        h = 0
+        for b in nm_b:
+            h = ((h << 4) + b) & 0xFFFFFFFF
+            g = h & 0xF0000000
+            if g:
+                h ^= g >> 24
+            h &= ~g & 0xFFFFFFFF
+        return h
+
+    v2f = info["vma_to_foff"]
+    h_off = v2f(tmap[DT_HASH])
+    nbucket, nchain = struct.unpack_from("<II", so_raw, h_off)
+    buckets = struct.unpack_from(f"<{nbucket}I", so_raw, h_off + 8)
+    chains = struct.unpack_from(f"<{nchain}I", so_raw, h_off + 8 + 4 * nbucket)
+    dynsym_foff = v2f(tmap[DT_SYMTAB])
+    dynstr_foff = v2f(tmap[DT_STRTAB])
+    dynstr_b = so_raw[dynstr_foff : dynstr_foff + tmap[DT_STRSZ]]
+    for exp_nm, exp_vma in defs.items():
+        idx = buckets[sysv_hash(exp_nm.encode("utf-8")) % nbucket]
+        found = False
+        steps = 0
+        while idx != 0 and steps <= nchain:
+            steps += 1
+            st_nm, st_val = struct.unpack_from("<II", so_raw, dynsym_foff + idx * 16)
+            if _read_cstr(dynstr_b, st_nm) == exp_nm:
+                assert st_val == exp_vma
+                found = True
+                break
+            idx = chains[idx]
+        assert found, f"SysV DT_HASH failed to resolve '{exp_nm}'!"
+
+    # Verify every `.rel.dyn` relocation target lies strictly inside writable PT_LOAD[1]!
+    load1_vaddr, load1_filesz = loads[1][1], loads[1][2]
+    reldyn_foff = v2f(tmap[DT_REL])
+    for pos in range(reldyn_foff, reldyn_foff + tmap[DT_RELSZ], 8):
+        r_off, _r_info = struct.unpack_from("<II", so_raw, pos)
+        assert load1_vaddr <= r_off <= load1_vaddr + load1_filesz - 4, (
+            f".rel.dyn target {hex(r_off)} outside writable PT_LOAD[1]!"
+        )
 
     print(
         f"  [PASS] Artifact Audit: {cave_bin_path.name} ({len(cave_raw):,} B) & "

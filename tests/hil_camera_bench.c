@@ -2554,6 +2554,103 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 20: Mid-Fsys_Open STANDBY_INACT preservation + DDR1 odd-size WriteLpcm0 modulus sync\n");
 
+    /* --- Test 21: Zero-Deadlock `pthread_join` on `QUARANTINED` / Unresponsive `LIRO` + `prctl`-Proof `im.elf` Check --- */
+    {
+        /* 21.1: Verify `a7r3_is_im_elf_proc_identity` resists `libInfra*` `prctl(PR_SET_NAME)` thread renaming
+         *       AND rejects forked shell/helper commands mentioning `"im.elf"` in later arguments! */
+        const char k_cmd_im[]   = "/usr/bin/im.elf\0-daemon\0";
+        const char k_cmd_sh[]   = "/bin/sh\0-c\0ps | grep im.elf\0";
+        const char k_cmd_fake[] = "/tmp_bt/im.elf_helper\0";
+        if (!a7r3_is_im_elf_proc_identity(k_cmd_im, sizeof(k_cmd_im) - 1U, "CmnViewTask\n") ||
+            !a7r3_is_im_elf_proc_identity("im.elf\0", 7U, "Worker0\n") ||
+            !a7r3_is_im_elf_proc_identity("", 0U, "im.elf\n") ||
+            a7r3_is_im_elf_proc_identity(k_cmd_sh, sizeof(k_cmd_sh) - 1U, "im.elf\n") ||
+            a7r3_is_im_elf_proc_identity(k_cmd_fake, sizeof(k_cmd_fake) - 1U, "im.elf\n") ||
+            a7r3_is_im_elf_proc_identity("", 0U, "iperf\n")) {
+            fprintf(stderr, "FAIL: Test 21.1 a7r3_is_im_elf_proc_identity check failed!\n");
+            return 1;
+        }
+
+        /* 21.2: Live background `pthread` worker + mid-clip `QUARANTINED` fault on `2.6K` clip!
+         *       Prove `a7r3_tab7_addon_stop_and_join` NEVER deadlocks on `addon->clip_open`
+         *       and salvages all `8` flushed `2.6K` frames in `MOV00022.CRW`! */
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const uint32_t kPool160M_21  = 160U * 1024U * 1024U;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_21;
+        g_mock_liro.pool_backing     = (uint8_t *)calloc(1U, kPool160M_21);
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_21;
+        g_mock_fsys.ddr1_backing     = g_mock_liro.pool_backing;
+        uint8_t *lpcm21              = (uint8_t *)calloc(1U, 32768U);
+
+        A7R3R3V310TargetCtx ctx21;
+        memset(&ctx21, 0, sizeof(ctx21));
+        (void)a7r3_liro_producer_bind_symtab(&ctx21, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx21, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index      = 21U;
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+
+        A7R3Tab7Addon addon21;
+        (void)a7r3_tab7_addon_init(&addon21, &g_a7r3_shared_ring_ctrl, &fsys_t13, lpcm21, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_tab7_set_value(&addon21, A7R3_TAB7_PROC_ENABLE, 1);
+        if (a7r3_tab7_addon_start_worker(&addon21) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 21.2 start_worker failed!\n");
+            return 1;
+        }
+        (void)a7r3_tab7_on_movie_rec_button(&addon21, NULL);
+        a7r3_liro_producer_tick(&ctx21, &g_a7r3_shared_ring_ctrl);
+
+        /* Wait until background `pthread` opens `MOV00022.CRW`, then push `8` `2.6K` frames! */
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.consumer_ack_st, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_RUNNING) {
+            struct timespec ts = { 0, 500000L };
+            nanosleep(&ts, NULL);
+        }
+        for (uint32_t fn = 0U; fn < 8U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, kPool160M_21);
+            (void)a7r3_liro_producer_sync_dma(&ctx21, &g_a7r3_shared_ring_ctrl);
+        }
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.written_frames, __ATOMIC_ACQUIRE) < 8U) {
+            struct timespec ts = { 0, 500000L };
+            nanosleep(&ts, NULL);
+        }
+
+        /* Inject runaway-DMA `QUARANTINED` state on `LIRO` while `addon21.clip_open == true`! */
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_QUARANTINED, __ATOMIC_RELEASE);
+        if (a7r3_tab7_addon_stop_and_join(&addon21) != A7R3_OK || addon21.clip_open) {
+            fprintf(stderr, "FAIL: Test 21.2 stop_and_join after QUARANTINED failed!\n");
+            return 1;
+        }
+
+        char c22[256];
+        snprintf(c22, sizeof(c22), "%s/MOV00022.CRW", tmp_dir);
+        FILE *f22 = fopen(c22, "rb");
+        A7R3CrawHeaderV1 h22;
+        memset(&h22, 0, sizeof(h22));
+        if (f22) {
+            (void)fread(&h22, 1U, sizeof(h22), f22);
+            fclose(f22);
+        }
+        unlink(c22);
+        snprintf(c22, sizeof(c22), "%s/MOV00022.WAV", tmp_dir); unlink(c22);
+        if (h22.total_frames != 8U) {
+            fprintf(stderr, "FAIL: Test 21.2 QUARANTINED emergency salvage lost frames (tf=%u)!\n", h22.total_frames);
+            return 1;
+        }
+        /* Clean up simulated DMM buffer manually since `QUARANTINED` intentionally retains lease */
+        ctx21.dma_quarantined = false;
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_STOPPING, __ATOMIC_RELEASE);
+        a7r3_liro_producer_release_ring(&ctx21, &g_a7r3_shared_ring_ctrl);
+        free(lpcm21);
+        free(g_mock_liro.pool_backing);
+    }
+    printf("  [PASS] Test 21: Zero-deadlock QUARANTINED pthread salvage + prctl-proof /proc/self/cmdline check\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 18; ++ci) {

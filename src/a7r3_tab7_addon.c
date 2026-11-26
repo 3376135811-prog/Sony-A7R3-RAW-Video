@@ -130,8 +130,13 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
     A7R3CrawRingCtrl *ctrl = addon->ctrl;
     uint32_t prod_st       = TAB7_LOAD_ACQ(&ctrl->state);
 
-    /* Fail-Closed Quarantine: never attempt further SD or ring operations if DMA is quarantined */
+    /* Fail-Closed Quarantine: salvage & close any open SD clip immediately so `pthread_join`
+     * NEVER deadlocks on `addon->clip_open`, then refuse further SD or ring operations! */
     if (prod_st == (uint32_t)A7R3_REC_QUARANTINED) {
+        if (addon->clip_open) {
+            a7r3_linux_consumer_abort_salvage(&addon->consumer);
+            addon->clip_open = false;
+        }
         TAB7_STORE_REL(&addon->rec_requested, 0U);
         TAB7_STORE_REL(&addon->enabled_ui,    0U);
         return A7R3_ERR_BAD_STATE;
@@ -206,6 +211,12 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
             TAB7_STORE_REL(&addon->rec_requested, 0U);
             return cc;
         }
+    } else if (addon->clip_open &&
+               (prod_st == (uint32_t)A7R3_REC_IDLE || prod_st == (uint32_t)A7R3_REC_ARMED)) {
+        /* Defensive salvage if `LIRO` unexpectedly reset to `IDLE`/`ARMED` while clip open */
+        a7r3_linux_consumer_abort_salvage(&addon->consumer);
+        addon->clip_open = false;
+        TAB7_STORE_REL(&addon->rec_requested, 0U);
     }
 
     return A7R3_OK;
@@ -500,9 +511,20 @@ static void tab7_sleep_1ms(void) {
 
 static void *tab7_worker_thread_entry(void *arg) {
     A7R3Tab7Addon *addon = (A7R3Tab7Addon *)arg;
+    uint32_t stop_drain_ticks = 0U;
     while (TAB7_LOAD_ACQ(&addon->worker_stop_flag) == 0U || addon->clip_open) {
         uint32_t flushed = 0U;
         (void)a7r3_tab7_addon_worker_step(addon, &flushed);
+        if (TAB7_LOAD_ACQ(&addon->worker_stop_flag) != 0U && addon->clip_open) {
+            if (++stop_drain_ticks >= 500U) {
+                /* Bounded 500ms shutdown guard: salvage & close SD handles so `pthread_join`
+                 * can NEVER deadlock even if `LIRO` periodic tick was unhooked or halted! */
+                a7r3_linux_consumer_abort_salvage(&addon->consumer);
+                addon->clip_open = false;
+                TAB7_STORE_REL(&addon->rec_requested, 0U);
+                break;
+            }
+        }
         if (flushed == 0U) {
             tab7_sleep_1ms();
         }
@@ -1028,22 +1050,57 @@ A7R3Status a7r3_craw_addon_run_stage3(uint32_t target_frames,
                                           timeout_ms, out_report);
 }
 
+bool a7r3_is_im_elf_proc_identity(const char *cmdline_buf,
+                                  size_t cmdline_len,
+                                  const char *comm_buf) {
+    /* 1. Authoritative check: `/proc/self/cmdline` `argv[0]` basename (immune to `prctl(PR_SET_NAME)`!) */
+    if (cmdline_buf != NULL && cmdline_len > 0U && cmdline_buf[0] != '\0') {
+        size_t end0 = 0U;
+        while (end0 < cmdline_len && cmdline_buf[end0] != '\0') {
+            ++end0;
+        }
+        size_t base = 0U;
+        for (size_t i = 0U; i < end0; ++i) {
+            if (cmdline_buf[i] == '/') {
+                base = i + 1U;
+            }
+        }
+        if ((end0 - base) == 6U &&
+            cmdline_buf[base + 0U] == 'i' && cmdline_buf[base + 1U] == 'm' &&
+            cmdline_buf[base + 2U] == '.' && cmdline_buf[base + 3U] == 'e' &&
+            cmdline_buf[base + 4U] == 'l' && cmdline_buf[base + 5U] == 'f') {
+            return true;
+        }
+        return false;
+    }
+    /* 2. Fallback when `cmdline` is unavailable: `/proc/self/comm` exact `"im.elf"` */
+    if (comm_buf != NULL) {
+        return (comm_buf[0] == 'i' && comm_buf[1] == 'm' && comm_buf[2] == '.' &&
+                comm_buf[3] == 'e' && comm_buf[4] == 'l' && comm_buf[5] == 'f' &&
+                (comm_buf[6] == '\n' || comm_buf[6] == '\0'));
+    }
+    return false;
+}
+
 #if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD)
 static bool tab7_is_running_inside_im_elf(void) {
+    char cmdline[64];
     char comm[16];
+    tab7_memzero(cmdline, sizeof(cmdline));
     tab7_memzero(comm, sizeof(comm));
-    int fd = open("/proc/self/comm", 0 /* O_RDONLY */);
-    if (fd < 0) {
-        return false;
+    int n_cmd = 0;
+    int fd_cmd = open("/proc/self/cmdline", 0 /* O_RDONLY */);
+    if (fd_cmd >= 0) {
+        n_cmd = read(fd_cmd, cmdline, sizeof(cmdline) - 1U);
+        (void)close(fd_cmd);
+        if (n_cmd < 0) n_cmd = 0;
     }
-    int nr = read(fd, comm, 15U);
-    (void)close(fd);
-    if (nr < 6) {
-        return false;
+    int fd_comm = open("/proc/self/comm", 0 /* O_RDONLY */);
+    if (fd_comm >= 0) {
+        (void)read(fd_comm, comm, sizeof(comm) - 1U);
+        (void)close(fd_comm);
     }
-    return (comm[0] == 'i' && comm[1] == 'm' && comm[2] == '.' &&
-            comm[3] == 'e' && comm[4] == 'l' && comm[5] == 'f' &&
-            (comm[6] == '\n' || comm[6] == '\0'));
+    return a7r3_is_im_elf_proc_identity(cmdline, (size_t)n_cmd, comm);
 }
 
 __attribute__((constructor, used))

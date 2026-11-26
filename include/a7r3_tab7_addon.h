@@ -181,6 +181,12 @@ A7R3Status  a7r3_tab7_on_movie_rec_button(A7R3Tab7Addon *addon, const A7R3ClipCa
 /* Handle physical `ON/OFF` standby (`INACT`): safely stops clip & notifies `LIRO` to release DMM */
 void        a7r3_tab7_on_power_inact(A7R3Tab7Addon *addon);
 
+/* Pure `prctl(PR_SET_NAME)`-resilient process identity verifier: matches exact `argv[0]`
+ * basename `"im.elf"` in `/proc/self/cmdline` (with `/proc/self/comm` fallback when cmdline empty) */
+bool        a7r3_is_im_elf_proc_identity(const char *cmdline_buf,
+                                         size_t cmdline_len,
+                                         const char *comm_buf);
+
 /* ============================================================================
  * 5. Staged Hardware Bring-Up Self-Test Suite (`docs/09` Section 4: Stage 0..3)
  * ============================================================================ */

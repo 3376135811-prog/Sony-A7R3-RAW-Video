@@ -381,6 +381,10 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
 /* Drains remaining 1..7 tail frames, patches headers, and flushes/closes SD files */
 A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons);
 
+/* Emergency non-DMA file salvage: patches already-written frame/WAV counts and closes SD files
+ * safely when `LIRO` entered `QUARANTINED` or became unresponsive during shutdown! */
+void a7r3_linux_consumer_abort_salvage(A7R3LinuxConsumer *cons);
+
 /* Unified HAL binder (retained for single-address-space test harnesses) */
 A7R3Status a7r3_r3v310_bind_platform(A7R3PlatformOps *out_ops,
                                      A7R3R3V310TargetCtx *target_ctx,

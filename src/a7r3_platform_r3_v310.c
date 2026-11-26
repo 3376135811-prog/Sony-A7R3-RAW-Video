@@ -2230,6 +2230,16 @@ A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons) {
     return A7R3_OK;
 }
 
+void a7r3_linux_consumer_abort_salvage(A7R3LinuxConsumer *cons) {
+    if (!cons) {
+        return;
+    }
+    v310_consumer_patch_and_close_files(cons);
+    if (cons->shared_ctrl) {
+        V310_STORE_REL(&cons->shared_ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ARMED);
+    }
+}
+
 /* ============================================================================
  * 4. Unified `A7R3PlatformOps` Callbacks (Strict Upper-Bound Checked)
  * ============================================================================ */

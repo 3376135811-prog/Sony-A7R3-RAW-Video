@@ -452,7 +452,8 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
         cursor = align_up(cursor, balign)
         sec_start = cursor
         for _o, sec in buckets[bname]:
-            cursor = align_up(cursor, sec.sh_addralign)
+            min_al = max(4, sec.sh_addralign) if bname == ".text" else sec.sh_addralign
+            cursor = align_up(cursor, min_al)
             sec.out_vma = cursor
             sec.kept = True
             if sec.sh_type == SHT_NOBITS and shtype == SHT_PROGBITS:
@@ -546,19 +547,25 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
     shstr = StrTabBuilder()
     strtab = StrTabBuilder()
 
-    # Build `.symtab` (exact `.o` `$t`/`$d` mapping symbols first, then GLOBAL symbols)
+    # Build `.symtab` (exact `.o` `$t`/`$d` mapping + local `STT_FUNC` symbols first, then GLOBAL symbols)
     sym_entries = [b"\x00" * 16]
     has_text_map = False
     for o in objs:
         for sym in o.symbols:
-            if sym.st_bind == STB_LOCAL and sym.name.startswith(("$t", "$d", "$a")) and sym.st_shndx < len(o.sections):
+            if sym.st_bind == STB_LOCAL and sym.st_shndx < len(o.sections):
                 sec = o.sections[sym.st_shndx]
-                if sec.kept and (sec.sh_flags & SHF_EXECINSTR):
+                if not (sec.kept and (sec.sh_flags & SHF_EXECINSTR)):
+                    continue
+                if sym.name.startswith(("$t", "$d", "$a")):
                     m_lbl = sym.name[:2]
                     sym_entries.append(
                         struct.pack("<IIIBBH", strtab.add(m_lbl), sec.out_vma + sym.st_value, 0, 0, 0, 4)
                     )
                     has_text_map = True
+                elif sym.st_type == STT_FUNC and sym.name:
+                    sym_entries.append(
+                        struct.pack("<IIIBBH", strtab.add(sym.name), sec.out_vma + sym.st_value, sym.st_size, STT_FUNC, 0, 4)
+                    )
     if not has_text_map:
         text_vma = out_sec_meta[3][3]
         sym_entries.append(struct.pack("<IIIBBH", strtab.add("$t"), text_vma, 0, 0, 0, 4))
@@ -789,7 +796,7 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
     plt_vma = align_up(cur, 4); cur = plt_vma + plt_size
     text_vma = align_up(cur, 16); cur = text_vma
     for _o, sec in rx_text:
-        cur = align_up(cur, sec.sh_addralign)
+        cur = align_up(cur, max(4, sec.sh_addralign))
         sec.out_vma = cur
         sec.kept = True
         cur += sec.size
@@ -1082,13 +1089,19 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
     has_so_map = False
     for o in objs:
         for sym in o.symbols:
-            if sym.st_bind == STB_LOCAL and sym.name.startswith(("$t", "$d", "$a")) and sym.st_shndx < len(o.sections):
+            if sym.st_bind == STB_LOCAL and sym.st_shndx < len(o.sections):
                 sec = o.sections[sym.st_shndx]
-                if sec.kept and (sec.sh_flags & SHF_EXECINSTR):
+                if not (sec.kept and (sec.sh_flags & SHF_EXECINSTR)):
+                    continue
+                if sym.name.startswith(("$t", "$d", "$a")):
                     lsyms.append(
                         struct.pack("<IIIBBH", symstr.add(sym.name[:2]), sec.out_vma + sym.st_value, 0, 0, 0, 7)
                     )
                     has_so_map = True
+                elif sym.st_type == STT_FUNC and sym.name:
+                    lsyms.append(
+                        struct.pack("<IIIBBH", symstr.add(sym.name), sec.out_vma + sym.st_value, sym.st_size, STT_FUNC, 0, 7)
+                    )
     if not has_so_map:
         lsyms.append(struct.pack("<IIIBBH", symstr.add("$t"), text_vma, 0, 0, 0, 7))
     first_glob_lsym = len(lsyms)
