@@ -72,7 +72,7 @@ sequenceDiagram
     Note over DFE: SYNC0 (2688x1529) 照常驱动屏幕监看与眼控对焦!
 
     loop 硬件全自动双环运行 (A7R3_REC_RUNNING)
-        DFE-->>LIRO: 零中断轮询 AifSubDma CurAddr (0x63CCF1A9) -> write_seq++
+        DFE-->>LIRO: 零中断轮询 AifSubDma::GetCurAddr (0x63CCF4AB) -> write_seq++
         AISP-->>LIRO: AUDIO_ENC_SET_LPCM_WP -> 更新 lpcm_write_off
         alt (write_seq - read_seq) >= 8 (凑满 8 帧 4KB 对齐整块)
             LIRO->>SD: SetDirectFileArea + Fsys_Write 物理 ADMA2 零折断刷入 8 帧

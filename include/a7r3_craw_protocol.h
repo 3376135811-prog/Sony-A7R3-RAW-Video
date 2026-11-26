@@ -121,7 +121,8 @@ extern "C" {
 #define A7R3_VMA_CAMAIF_PREPARE_CTX    0x637966E5UL  /* slot 4 (+0x10, 0x1D06E4): 2-arg Prepare(this, mode_ctx)    */
 #define A7R3_VMA_DFECAMAIF_SETUP       0x6379678DUL  /* 0x1D078C: Full 3-arg DfeCamAif::Setup(this, ctx, ring_cfg) */
 #define A7R3_VMA_BUILD_TRANSFER_RING   0x63CD042BUL  /* 0x70A42A: 10-arg 40B A7R3AifRingWindow calculator          */
-#define A7R3_VMA_AIF_SUBDMA_GET_CUR_PA 0x63CCF1A9UL  /* 0x7091A8: Reads live DMA PA [0xFC098210+ch*0x80] */
+#define A7R3_VMA_AIF_SUBDMA_GET_CUR_PA 0x63CCF1A9UL  /* 0x7091A8: Inner GetCurPa(mmio_base, ch)                    */
+#define A7R3_VMA_AIF_SUBDMA_GET_CUR    0x63CCF4ABUL  /* 0x7094AA: 1-arg AifSubDma::GetCurAddr(subdma_this)!        */
 #define A7R3_VMA_AIF_SUBDMA_SET_WINDOW 0x63CCF3ADUL  /* 0x7093AC: Programs [camaif+0x0C] 3D ring registers */
 #define A7R3_VMA_AIF_SUBDMA_SET_TRIG   0x63CCF2B1UL  /* 0x7092B0: Programs [camaif+0x0C] trigger mode (0, 1) */
 #define A7R3_VMA_AIF_SUBDMA_SET_THRESH 0x63CCF47FUL  /* 0x70947E: Programs [camaif+0x0C] FIFO thresholds (0, 0) */

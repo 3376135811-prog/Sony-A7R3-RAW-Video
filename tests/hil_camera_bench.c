@@ -638,8 +638,8 @@ static void mock_liro_set_thresh(void *subdma_this, uint32_t a, uint32_t b) {
     (void)subdma_this; (void)a; (void)b;
 }
 
-static uint32_t mock_liro_get_cur_pa(void *mmio_base, uint32_t ch_idx) {
-    if (mmio_base != (void *)(uintptr_t)A7R3_MMIO_CAMAIF_SUBDMA_BASE || ch_idx != 0U) {
+static uint32_t mock_liro_get_cur(void *subdma_this) {
+    if (!subdma_this) {
         return 0U;
     }
     return __atomic_load_n(&g_mock_liro.live_cur_pa, __ATOMIC_ACQUIRE);
@@ -1196,7 +1196,7 @@ static int run_self_tests(const char *tmp_dir) {
         .subdma_set_window   = mock_liro_set_window,
         .subdma_set_trig     = mock_liro_set_trig,
         .subdma_set_thresh   = mock_liro_set_thresh,
-        .subdma_get_cur_pa   = mock_liro_get_cur_pa,
+        .subdma_get_cur      = mock_liro_get_cur,
         .camaif_start        = mock_liro_camaif_start,
         .camaif_stop_trig    = mock_liro_camaif_stop_trig,
         .camaif_stop         = mock_liro_camaif_stop,

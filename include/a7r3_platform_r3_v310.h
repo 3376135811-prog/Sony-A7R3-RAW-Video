@@ -66,7 +66,8 @@ typedef int32_t  (*a7r3_build_transfer_ring_fn)(void *camaif_this,
                                                 uint32_t ring_frames,
                                                 uint32_t y_off_lines);
 
-/* Verified AifSubDma::GetCurPa (0x63CCF1A9), SetWindow (0x63CCF3AD), SetTrigger & SetThresh */
+/* Verified AifSubDma::GetCurAddr (0x63CCF4AB @ 0x7094AA), SetWindow (0x63CCF3AD), SetTrig & SetThresh */
+typedef uint32_t (*a7r3_aif_subdma_get_cur_fn)(void *subdma_this);
 typedef uint32_t (*a7r3_aif_subdma_get_cur_pa_fn)(void *mmio_base, uint32_t ch_idx);
 typedef void     (*a7r3_aif_subdma_set_window_fn)(void *subdma_this,
                                                   const A7R3AifRingWindow *win);
@@ -121,7 +122,7 @@ typedef struct A7R3LiroKernelSymtab {
     a7r3_aif_subdma_set_window_fn   subdma_set_window;
     a7r3_aif_subdma_set_trig_fn     subdma_set_trig;
     a7r3_aif_subdma_set_thresh_fn   subdma_set_thresh;
-    a7r3_aif_subdma_get_cur_pa_fn   subdma_get_cur_pa;
+    a7r3_aif_subdma_get_cur_fn      subdma_get_cur;
     a7r3_camaif_method_void_fn      camaif_start;
     a7r3_camaif_method_void_fn      camaif_stop_trig;
     a7r3_camaif_method_void_fn      camaif_stop;

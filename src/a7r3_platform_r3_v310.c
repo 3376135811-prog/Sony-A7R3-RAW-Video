@@ -216,7 +216,7 @@ static void r3v310_get_liro_syms(const A7R3R3V310TargetCtx *tc, A7R3LiroKernelSy
     out->subdma_set_window   = (a7r3_aif_subdma_set_window_fn)(uintptr_t)A7R3_VMA_AIF_SUBDMA_SET_WINDOW;
     out->subdma_set_trig     = (a7r3_aif_subdma_set_trig_fn)(uintptr_t)A7R3_VMA_AIF_SUBDMA_SET_TRIG;
     out->subdma_set_thresh   = (a7r3_aif_subdma_set_thresh_fn)(uintptr_t)A7R3_VMA_AIF_SUBDMA_SET_THRESH;
-    out->subdma_get_cur_pa   = (a7r3_aif_subdma_get_cur_pa_fn)(uintptr_t)A7R3_VMA_AIF_SUBDMA_GET_CUR_PA;
+    out->subdma_get_cur      = (a7r3_aif_subdma_get_cur_fn)(uintptr_t)A7R3_VMA_AIF_SUBDMA_GET_CUR;
     out->camaif_start        = (a7r3_camaif_method_void_fn)(uintptr_t)A7R3_VMA_CAMAIF_START;
     out->camaif_stop_trig    = (a7r3_camaif_method_void_fn)(uintptr_t)A7R3_VMA_CAMAIF_STOP_TRIG_MASK;
     out->camaif_stop         = (a7r3_camaif_method_void_fn)(uintptr_t)A7R3_VMA_CAMAIF_STOP;
@@ -666,7 +666,7 @@ A7R3Status a7r3_liro_producer_bind_symtab(A7R3R3V310TargetCtx *liro_ctx,
     if (!syms->dmm_alloc || !syms->dmm_free || !syms->camrdc_setup ||
         !syms->build_transfer_ring || !syms->subdma_set_window ||
         !syms->subdma_set_trig || !syms->subdma_set_thresh ||
-        !syms->subdma_get_cur_pa || !syms->camaif_start ||
+        !syms->subdma_get_cur || !syms->camaif_start ||
         !syms->camaif_stop_trig || !syms->camaif_stop) {
         return A7R3_ERR_INVALID_ARG;
     }
@@ -776,42 +776,17 @@ uint32_t a7r3_liro_producer_sync_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRing
     A7R3LiroKernelSymtab syms;
     r3v310_get_liro_syms(liro_ctx, &syms);
 
-    void *sub_dma_raw = NULL;
-    void *unused_rdc  = NULL;
-    r3v310_extract_camaif_children(liro_ctx, liro_ctx->camaif_port5_this, &sub_dma_raw, &unused_rdc);
-    if (!sub_dma_raw) {
+    void *sub_dma    = NULL;
+    void *unused_rdc = NULL;
+    r3v310_extract_camaif_children(liro_ctx, liro_ctx->camaif_port5_this, &sub_dma, &unused_rdc);
+    if (!sub_dma || !syms.subdma_get_cur) {
         return 0U;
     }
 
-    void   *mmio_base = NULL;
-    uint8_t ch_idx    = 0U;
-#if UINTPTR_MAX > 0xFFFFFFFFUL
-    if (liro_ctx->has_custom_liro_syms) {
-        const A7R3HostSimSubDma *sim_sd = (const A7R3HostSimSubDma *)sub_dma_raw;
-        if (!sim_sd->mmio_holder) {
-            return 0U;
-        }
-        mmio_base = (void *)(uintptr_t)(*sim_sd->mmio_holder);
-        ch_idx    = sim_sd->ch_idx;
-    } else
-#endif
-    {
-        /* Verified @ `0x1CED14..0x1CED1A`: `mmio_base = **(sub_dma + 0x04)`, `ch = sub_dma[0x08]` */
-        const uint8_t *sub_dma = (const uint8_t *)sub_dma_raw;
-        const void *const *mmio_holder = NULL;
-        v310_memcpy(&mmio_holder, sub_dma + 0x04U, sizeof(void *));
-        if (!mmio_holder) {
-            return 0U;
-        }
-        mmio_base = (void *)(uintptr_t)(*mmio_holder);
-        ch_idx    = sub_dma[0x08U];
-    }
-
-    if ((((uintptr_t)mmio_base) & 0xFFF00000UL) != 0xFC000000UL || ch_idx >= 16U) {
-        return 0U;
-    }
-
-    uint32_t cur_pa = syms.subdma_get_cur_pa(mmio_base, (uint32_t)ch_idx);
+    /* Call Sony's verified 1-arg `AifSubDma::GetCurAddr(subdma_this)` (`0x63CCF4AB` @ `0x7094AA`),
+     * which internally loads `*(sub_dma + 0x04)` (`0xFC098000`) via `0x70902C` & `sub_dma[0x08]`
+     * and reads `[0xFC098200 + ch*0x80 + 0x10]` cleanly with zero manual struct offset guesswork! */
+    uint32_t cur_pa = syms.subdma_get_cur(sub_dma);
 
     uint32_t hb = V310_LOAD_ACQ(&ctrl->isr_heartbeat);
     V310_STORE_REL(&ctrl->isr_heartbeat, hb + 1U);
