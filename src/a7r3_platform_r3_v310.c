@@ -311,11 +311,17 @@ static uint32_t r3v310_try_alloc_single_pool(A7R3R3V310TargetCtx *tc,
     return 0U;
 }
 
+static void r3v310_free_ring_uc(void *ctx, uint32_t phys_addr, void *cpu_ptr, uint32_t bytes);
+
 static uint32_t r3v310_alloc_ring_uc(void *ctx, uint16_t pool_id, uint32_t bytes,
                                      uint32_t align, void **out_cpu_ptr) {
     A7R3R3V310TargetCtx *tc = (A7R3R3V310TargetCtx *)ctx;
     if (!tc || !out_cpu_ptr || bytes == 0U || align == 0U || (align & (align - 1U)) != 0U) {
         return 0U;
+    }
+    if (tc->dmm_allocated) {
+        /* Defensive leak guard: never orphan an existing DMM block on unexpected re-alloc */
+        r3v310_free_ring_uc(tc, tc->active_ring_pa, tc->active_ring_va, tc->active_ring_bytes);
     }
     *out_cpu_ptr          = NULL;
     tc->dmm_allocated     = false;
@@ -593,7 +599,13 @@ uint32_t a7r3_calc_hw_ring_delta(uint32_t cur_pa,
         return 0U;
     }
     const uint32_t ring_mask = ring_frames - 1U;
+    if (slot_bytes > (0xFFFFFFFFUL / ring_frames)) {
+        return 0U;
+    }
     const uint32_t ring_span = slot_bytes * ring_frames;
+    if (ring_pa > (0xFFFFFFFFUL - ring_span)) {
+        return 0U;
+    }
     const uint32_t rel       = cur_pa - ring_pa;
     if (rel > ring_span) {
         return 0U;
@@ -670,6 +682,14 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     const A7R3CrawPresetDesc *preset = a7r3_craw_get_preset(preset_id);
     if (!liro_ctx || !ctrl || !preset || !liro_ctx->camaif_port5_this) {
         return A7R3_ERR_INVALID_ARG;
+    }
+    /* Re-entrancy guard: never double-allocate DMM or re-program active CamAif DMA! */
+    uint32_t cur_st = V310_LOAD_ACQ(&ctrl->state);
+    if (liro_ctx->dmm_allocated ||
+        (cur_st != (uint32_t)A7R3_REC_ARMED &&
+         cur_st != (uint32_t)A7R3_REC_IDLE &&
+         cur_st != (uint32_t)A7R3_REC_ERROR)) {
+        return A7R3_ERR_BAD_STATE;
     }
     A7R3Status pf = r3v310_verify_live_v310_hw(liro_ctx->camaif_port5_this);
     if (pf != A7R3_OK) {
@@ -1064,9 +1084,13 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     if (!cons || !cons->shared_ctrl) {
         return A7R3_ERR_INVALID_ARG;
     }
+    if (cons->craw_hndl != NULL || cons->wav_hndl != NULL) {
+        return A7R3_ERR_BAD_STATE;
+    }
     A7R3CrawRingCtrl *ctrl = cons->shared_ctrl;
-    /* Acquire-synchronize with `LIRO` producer's `V310_STORE_REL(&ctrl->state, A7R3_REC_RUNNING)`! */
-    if (V310_LOAD_ACQ(&ctrl->state) != (uint32_t)A7R3_REC_RUNNING) {
+    /* Verify magic & acquire-synchronize with `LIRO` producer's `A7R3_REC_RUNNING`! */
+    if (V310_LOAD_ACQ(&ctrl->magic) != A7R3_RING_CTRL_MAGIC ||
+        V310_LOAD_ACQ(&ctrl->state) != (uint32_t)A7R3_REC_RUNNING) {
         return A7R3_ERR_BAD_STATE;
     }
     uint32_t ring_pa    = V310_LOAD_ACQ(&ctrl->ring_phys_base);
@@ -1075,9 +1099,12 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     uint32_t lpcm_bytes = V310_LOAD_ACQ(&ctrl->lpcm_ring_bytes);
     const A7R3CrawPresetDesc *preset =
         a7r3_craw_get_preset((A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->preset_id));
-    if (!preset || ring_pa == 0U || ring_n < A7R3_CRAW_RING_FRAMES_MIN ||
-        fbytes < preset->frame_bytes ||
-        (fbytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
+    if (!preset || ring_pa == 0U ||
+        ring_n < A7R3_CRAW_RING_FRAMES_MIN || ring_n > A7R3_CRAW_RING_FRAMES_MAX ||
+        (ring_n & (ring_n - 1U)) != 0U || (ring_n % A7R3_CRAW_BATCH_FRAMES) != 0U ||
+        fbytes < preset->frame_bytes || fbytes > 0x01000000UL ||
+        (fbytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
+        ring_pa > (0xFFFFFFFFUL - (ring_n * fbytes))) {
         return A7R3_ERR_BAD_STATE;
     }
     if (meta) {
@@ -1185,12 +1212,15 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
     const uint32_t fbytes    = V310_LOAD_ACQ(&ctrl->frame_bytes);
     const uint32_t ring_pa   = V310_LOAD_ACQ(&ctrl->ring_phys_base);
     const uint32_t batch_n   = A7R3_CRAW_BATCH_FRAMES;
-    const uint32_t batch_sz  = fbytes * batch_n;
-    const uint32_t max_f     = V310_LOAD_ACQ(&ctrl->safe_max_frames);
-
-    if (ring_pa == 0U || ring_n < A7R3_CRAW_RING_FRAMES_MIN || (ring_n & ring_mask) != 0U) {
+    if (ring_pa == 0U || ring_n < A7R3_CRAW_RING_FRAMES_MIN ||
+        ring_n > A7R3_CRAW_RING_FRAMES_MAX || (ring_n & ring_mask) != 0U ||
+        fbytes == 0U || fbytes > 0x01000000UL ||
+        (fbytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
+        ring_pa > (0xFFFFFFFFUL - (ring_n * fbytes))) {
         return A7R3_ERR_BAD_STATE;
     }
+    const uint32_t batch_sz  = fbytes * batch_n;
+    const uint32_t max_f     = V310_LOAD_ACQ(&ctrl->safe_max_frames);
 
     uint32_t w = V310_LOAD_ACQ(&ctrl->write_seq);
     uint32_t r = V310_LOAD_ACQ(&ctrl->read_seq);

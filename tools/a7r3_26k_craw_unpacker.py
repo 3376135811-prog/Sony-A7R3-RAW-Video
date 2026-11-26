@@ -617,8 +617,8 @@ def cmd_unpack(args):
 
     width = int(args.width or meta.get("width", 2656))
     height = int(args.height or meta.get("height", 1536))
-    if width <= 0 or (width % 32) != 0 or height <= 0 or (height % 2) != 0:
-        raise ValueError(f"Invalid ARW2 output dimensions {width}x{height} (require width%32==0, height%2==0).")
+    if width <= 0 or width > 8192 or (width % 32) != 0 or height <= 0 or height > 6000 or (height % 2) != 0:
+        raise ValueError(f"Invalid ARW2 output dimensions {width}x{height} (require <=8192x6000, width%32==0, height%2==0).")
 
     fps_num = int(meta.get("fps_num", 24000))
     fps_den = int(meta.get("fps_den", 1001))

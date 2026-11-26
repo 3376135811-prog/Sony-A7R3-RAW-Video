@@ -214,9 +214,13 @@ typedef struct A7R3CrawPresetDesc {
 
 /* ============================================================================
  * 3. `A7R3CRAW` Header, WAV Header, CamRdc/Aif Descriptors & InfraFsys Structs
+ *    IMPORTANT ARMv7 HARDWARE SAFETY INVARIANT:
+ *    NEVER wrap these structs in `#pragma pack(1)`! Every field below sits on its
+ *    exact natural 2B/4B boundary (verified by `_Static_assert` below), while
+ *    preserving `_Alignof(...) >= 4` so stack/context instances passed to Sony
+ *    `LIRO` kernel (`DmmAlloc`, `AifSubDma::SetWindow` `ldmia`) NEVER land on an
+ *    odd byte address and trigger an ARMv7 `LDM`/`STM` Alignment Data Abort!
  * ============================================================================ */
-
-#pragma pack(push, 1)
 
 typedef struct A7R3CrawHeaderV1 {
     char     magic[8];             /* +0x00: "A7R3CRAW" */
@@ -317,8 +321,6 @@ typedef struct A7R3AifRingWindow {
     uint32_t reserved1;            /* +0x24: 0 */
 } A7R3AifRingWindow;
 
-#pragma pack(pop)
-
 /* ============================================================================
  * 4. Cache-Line-Isolated SPSC Ring Control Block (128B = 2 x 64B Cache Lines)
  *    Placed at deterministic PA 0x047EC040 / VMA 0x647EC040 inside LIRO cave.
@@ -349,23 +351,26 @@ typedef enum A7R3HostCmd {
 } A7R3HostCmd;
 
 typedef struct A7R3CrawRingCtrl {
-    /* --- Cache Line 0 (+0x00..+0x3F, 64 Bytes): Producer (`LIRO`) Owned --- */
+    /* --- Cache Line 0 (+0x00..+0x3F, 64 Bytes): Producer (`LIRO`) Owned ---
+     * All fields marked `volatile` so `/dev/mem` (`O_SYNC` Device/Strongly-Ordered)
+     * mappings in `im.elf` ALWAYS emit single aligned 32-bit `LDR`/`STR` instructions
+     * and NEVER coalesce adjacent words into `LDRD`/`STRD`/`LDM`/`STM`! */
     volatile uint32_t magic;            /* +0x00: 0x43524157 ("CRAW") */
     volatile uint32_t state;            /* +0x04: A7R3RecState */
-    uint32_t          preset_id;        /* +0x08: A7R3CrawPresetId */
-    uint32_t          ring_phys_base;   /* +0x0C: Uncached PA from Dmm 0x2B4 (4KB aligned) */
-    uint32_t          frame_bytes;      /* +0x10: e.g. 4,079,616 (0x003E4000) */
-    uint32_t          ring_frames;      /* +0x14: 64, 32, or 16 (after auto step-down) */
-    volatile uint32_t write_seq;        /* +0x18: Incremented in Port 5 DFE_INT (0x0F) ISR */
-    uint32_t          lpcm_phys_base;   /* +0x1C: CODEC A audio_lpcm_start (+0x04) */
-    uint32_t          lpcm_ring_bytes;  /* +0x20: CODEC A audio_lpcm_size  (+0x08) */
+    volatile uint32_t preset_id;        /* +0x08: A7R3CrawPresetId */
+    volatile uint32_t ring_phys_base;   /* +0x0C: Uncached PA from Dmm 0x0321 (4KB aligned) */
+    volatile uint32_t frame_bytes;      /* +0x10: e.g. 4,096,000 (1000*4KB VSYNC slot) */
+    volatile uint32_t ring_frames;      /* +0x14: 64, 32, or 16 (after auto step-down) */
+    volatile uint32_t write_seq;        /* +0x18: Updated by CurAddr poller / ISR */
+    volatile uint32_t lpcm_phys_base;   /* +0x1C: CODEC A audio_lpcm_start (+0x04) */
+    volatile uint32_t lpcm_ring_bytes;  /* +0x20: CODEC A audio_lpcm_size  (+0x08) */
     volatile uint32_t lpcm_write_off;   /* +0x24: Updated via AUDIO_ENC_SET_LPCM_WP */
-    uint32_t          safe_max_frames;  /* +0x28: 3.75 GiB safe auto-stop frame ceiling */
+    volatile uint32_t safe_max_frames;  /* +0x28: 3.75 GiB safe auto-stop frame ceiling */
     volatile int32_t  last_hw_err;      /* +0x2C: Last LIRO DMM/CamAif status code */
-    volatile uint32_t isr_heartbeat;    /* +0x30: Monotonic ISR alive counter */
-    uint32_t          active_pool_id;   /* +0x34: Winning DmmConfig pool ID (e.g. 0x0321) */
+    volatile uint32_t isr_heartbeat;    /* +0x30: Monotonic poller/ISR alive counter */
+    volatile uint32_t active_pool_id;   /* +0x34: Winning DmmConfig pool ID (e.g. 0x0321) */
     volatile uint32_t lpcm_start_off;   /* +0x38: Frame-0 LPCM offset | 1 (Fsys_Open A/V sync!) */
-    uint32_t          reserved_cl0[1];  /* +0x3C..+0x3F: Pad Producer line to exact 64B */
+    volatile uint32_t reserved_cl0[1];  /* +0x3C..+0x3F: Pad Producer line to exact 64B */
 
     /* --- Cache Line 1 (+0x40..+0x7F, 64 Bytes): Consumer (`Linux`) Owned --- */
     volatile uint32_t host_cmd;         /* +0x40: A7R3HostCmd request from Tab 7 / im.elf */
@@ -375,27 +380,35 @@ typedef struct A7R3CrawRingCtrl {
     volatile uint32_t dropped_frames;   /* +0x50: Skipped frames if SD stalled > ring_frames */
     volatile uint32_t lpcm_read_off;    /* +0x54: Flushed to companion MOVxxxxx.WAV */
     volatile uint32_t wav_data_bytes;   /* +0x58: Total PCM bytes committed in clip */
-    uint32_t          clip_index;       /* +0x5C: Increments MOV00001.CRAW / MOV00001.WAV */
+    volatile uint32_t clip_index;       /* +0x5C: Increments MOV00001.CRAW / MOV00001.WAV */
     volatile uint32_t io_error_count;   /* +0x60: SD write / Fsys error counter */
     volatile uint32_t auto_stopped_max; /* +0x64: 1 if clip hit safe 3.75 GiB ceiling */
     volatile uint32_t req_preset_id;    /* +0x68: Tab 7 requested A7R3CrawPresetId (Line 1!) */
     volatile uint32_t req_ring_frames;  /* +0x6C: Tab 7 requested ring frames (64/32/16, Line 1!) */
-    uint32_t          reserved_cl1[4];  /* +0x70..+0x7F: Pad Consumer line to exact 64B */
+    volatile uint32_t reserved_cl1[4];  /* +0x70..+0x7F: Pad Consumer line to exact 64B */
 } A7R3CrawRingCtrl;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(A7R3CrawHeaderV1)     == 4096, "A7R3CrawHeaderV1 must be 4096 bytes");
+_Static_assert(_Alignof(A7R3CrawHeaderV1)   >= 4,    "A7R3CrawHeaderV1 must be >=4B aligned");
 _Static_assert(offsetof(A7R3CrawHeaderV1, pitch_bytes) == 0x50, "pitch_bytes must be at +0x50");
 _Static_assert(sizeof(A7R3WavHeader44)      == 44,   "A7R3WavHeader44 must be 44 bytes");
+_Static_assert(_Alignof(A7R3WavHeader44)    >= 4,    "A7R3WavHeader44 must be >=4B aligned");
+_Static_assert(offsetof(A7R3WavHeader44, data_bytes) == 0x28, "WAV data_bytes must be at +0x28");
 _Static_assert(sizeof(A7R3FsysDirectArea)   == 8,    "A7R3FsysDirectArea must be 8 bytes");
+_Static_assert(_Alignof(A7R3FsysDirectArea) >= 4,    "A7R3FsysDirectArea must be >=4B aligned");
 _Static_assert(sizeof(A7R3LiroDmmBlock)     == 112,  "A7R3LiroDmmBlock must be 0x70 bytes");
+_Static_assert(_Alignof(A7R3LiroDmmBlock)   >= 4,    "A7R3LiroDmmBlock must be >=4B aligned for ARMv7 STM!");
 _Static_assert(offsetof(A7R3LiroDmmBlock, blk_handle)  == 0x04, "blk_handle must be at +0x04");
 _Static_assert(offsetof(A7R3LiroDmmBlock, num_extents) == 0x08, "num_extents must be at +0x08");
 _Static_assert(offsetof(A7R3LiroDmmBlock, phys_addr)   == 0x10, "phys_addr must be at +0x10");
 _Static_assert(offsetof(A7R3LiroDmmBlock, byte_size)   == 0x14, "byte_size must be at +0x14");
 _Static_assert(sizeof(A7R3CamRdcSetupParam) == 20,   "A7R3CamRdcSetupParam must be 20 bytes");
+_Static_assert(_Alignof(A7R3CamRdcSetupParam) >= 4,  "A7R3CamRdcSetupParam must be >=4B aligned");
 _Static_assert(sizeof(A7R3AifRingWindow)    == 40,   "A7R3AifRingWindow must be 40 bytes");
+_Static_assert(_Alignof(A7R3AifRingWindow)  >= 4,    "A7R3AifRingWindow must be >=4B aligned for ARMv7 LDMIA!");
 _Static_assert(sizeof(A7R3CrawRingCtrl)     == 128,  "A7R3CrawRingCtrl must be 128 bytes (2x64B)");
+_Static_assert(_Alignof(A7R3CrawRingCtrl)   >= 4,    "A7R3CrawRingCtrl must be >=4B aligned");
 _Static_assert(offsetof(A7R3CrawRingCtrl, host_cmd) == 64,
                "Consumer fields must start on second 64-byte cache line (+0x40)");
 #endif

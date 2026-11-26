@@ -153,8 +153,8 @@ typedef struct A7R3R3V310TargetCtx {
     A7R3LiroKernelSymtab  liro_syms;
     bool                  has_custom_liro_syms;
 
-    /* Active DMM block metadata (`dmm_allocated` handles valid `blk_handle == 0`!) */
-    A7R3LiroDmmBlock      active_dmm_blk;
+    /* Active DMM block metadata (8B aligned for ARMv7 LDM/STM/STRD; `dmm_allocated` handles `blk_handle == 0`) */
+    _Alignas(8) A7R3LiroDmmBlock active_dmm_blk;
     bool                  dmm_allocated;
     uint16_t              active_pool_id;
     uint32_t              active_ring_pa;
@@ -188,6 +188,8 @@ typedef struct A7R3CaveResidentHeader {
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(A7R3CaveResidentHeader) == 64,
                "A7R3CaveResidentHeader must be 64 bytes so RingCtrl lands at +0x40");
+_Static_assert((offsetof(A7R3R3V310TargetCtx, active_dmm_blk) % 8U) == 0U,
+               "active_dmm_blk must be 8-byte aligned for ARMv7 kernel DmmAlloc STM/STRD!");
 #endif
 
 extern A7R3CrawRingCtrl g_a7r3_shared_ring_ctrl;

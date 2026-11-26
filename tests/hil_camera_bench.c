@@ -1386,6 +1386,31 @@ static int run_self_tests(const char *tmp_dir) {
     free(g_mock_liro.pool_backing);
     printf("  [PASS] Test 10: Locked/missing SD at open_clip -> auto cross-OS CamAif stop & DMM free\n");
 
+    /* --- Test 11: ARMv7 Struct Alignment (`>=4B/8B`), Re-Entrancy & PA Wrap-Around Guards --- */
+    if (_Alignof(A7R3LiroDmmBlock) < 4U || _Alignof(A7R3AifRingWindow) < 4U ||
+        _Alignof(A7R3FsysDirectArea) < 4U || _Alignof(A7R3WavHeader44) < 4U ||
+        (offsetof(A7R3R3V310TargetCtx, active_dmm_blk) % 8U) != 0U) {
+        fprintf(stderr, "FAIL: Test 11 ARMv7 LDM/STM alignment invariant violated!\n");
+        return 1;
+    }
+    /* Verify 32-bit PA wrap-around (`0xFFF00000 + 32*4096000`) is cleanly rejected */
+    uint32_t dummy_slot = 0U;
+    if (a7r3_calc_hw_ring_delta(0xFFF01000UL, 0xFFF00000UL, 4096000UL, 4095552UL, 32U, &dummy_slot) != 0U) {
+        fprintf(stderr, "FAIL: Test 11 did not reject 32-bit ring_pa wrap-around!\n");
+        return 1;
+    }
+    /* Verify `open_clip` rejects corrupted `magic` & `producer_start` rejects RUNNING re-entry */
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.magic, 0xDEADBEEFUL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_RUNNING, __ATOMIC_RELEASE);
+    if (a7r3_linux_consumer_open_clip(&cons9, NULL) != A7R3_ERR_BAD_STATE ||
+        a7r3_liro_producer_start(&liro_ctx, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_ERR_BAD_STATE) {
+        fprintf(stderr, "FAIL: Test 11 magic/re-entrancy guard failed!\n");
+        return 1;
+    }
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.magic, A7R3_RING_CTRL_MAGIC, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_ARMED, __ATOMIC_RELEASE);
+    printf("  [PASS] Test 11: ARMv7 >=4B/8B alignment, 32-bit PA wrap & double-start guards\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 12; ++ci) {
