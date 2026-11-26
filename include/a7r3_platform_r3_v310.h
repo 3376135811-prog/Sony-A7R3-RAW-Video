@@ -366,6 +366,14 @@ A7R3Status a7r3_linux_consumer_init(A7R3LinuxConsumer *cons,
 A7R3Status a7r3_linux_consumer_resolve_sd_drive(A7R3LinuxConsumer *cons,
                                                 char out_drive_root[8]);
 
+/* Computes exact 64-bit free & total bytes from `Fsys_GetFreeSpace` (`FSYS_FREE_SPACE` 40B struct
+ * verified @ `libInfraFsys.so 0x28ACC` & `0x1499C`: `(bytes_per_sector * sectors_per_cluster) * free_clusters`)
+ * using pure 32x32->64 `umull` math (zero `__aeabi_uidiv` / `__aeabi_lmul` on ARMv7!).
+ * Returns false if geometry fields are zero/unpopulated or overflow `uint32_t` cluster size. */
+bool a7r3_calc_fsys_space_bytes(const A7R3FsysFreeSpace *fs,
+                                uint64_t *out_free_bytes,
+                                uint64_t *out_total_bytes);
+
 /* Optional: attach userland-mapped CODEC A 48kHz stereo circular LPCM buffer for `.WAV` sync */
 A7R3Status a7r3_linux_consumer_attach_lpcm(A7R3LinuxConsumer *cons,
                                            const void *lpcm_user_va);

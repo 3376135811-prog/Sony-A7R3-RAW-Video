@@ -128,10 +128,11 @@ typedef struct A7R3Tab7Addon {
     volatile uint32_t  ring_choice_idx;   /* 0->64f, 1->32f, 2->16f */
     volatile uint32_t  wav_sync_enabled;  /* 0=OFF, 1=ON */
     volatile uint32_t  rec_requested;     /* 1 after MOVIE REC press until clip closes */
+    volatile uint32_t  has_custom_meta;   /* 1 if caller supplied explicit A7R3ClipCameraMeta */
+    volatile uint32_t  clip_open;         /* 1 while SD clip files are open (atomic for TSan) */
     volatile uint32_t  worker_stop_flag;  /* 1 to exit background worker cleanly */
     volatile uint32_t  worker_running;    /* 1 while worker thread is alive */
 
-    bool               clip_open;         /* Owned exclusively by worker thread */
     unsigned long      worker_thread_id;  /* `pthread_t` handle for clean join */
 } A7R3Tab7Addon;
 

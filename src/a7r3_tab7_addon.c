@@ -133,9 +133,9 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
     /* Fail-Closed Quarantine: salvage & close any open SD clip immediately so `pthread_join`
      * NEVER deadlocks on `addon->clip_open`, then refuse further SD or ring operations! */
     if (prod_st == (uint32_t)A7R3_REC_QUARANTINED) {
-        if (addon->clip_open) {
+        if (TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
             a7r3_linux_consumer_abort_salvage(&addon->consumer);
-            addon->clip_open = false;
+            TAB7_STORE_REL(&addon->clip_open, 0U);
         }
         TAB7_STORE_REL(&addon->rec_requested, 0U);
         TAB7_STORE_REL(&addon->enabled_ui,    0U);
@@ -143,7 +143,7 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
     }
 
     if (prod_st == (uint32_t)A7R3_REC_RUNNING) {
-        if (!addon->clip_open && TAB7_LOAD_ACQ(&addon->rec_requested) != 0U) {
+        if (TAB7_LOAD_ACQ(&addon->clip_open) == 0U && TAB7_LOAD_ACQ(&addon->rec_requested) != 0U) {
             /* Dynamically `mmap2` physical `WriteLpcm0` ring (`ctrl->lpcm_phys_base`) via `/dev/mem`
              * on real camera hardware (and re-map cleanly if `WriteLpcm0` moved between clips!). */
             if (addon->devmem_fd >= 0) {
@@ -186,22 +186,31 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
                     (void)a7r3_linux_consumer_attach_lpcm(&addon->consumer, NULL);
                 }
             }
-            A7R3ClipCameraMeta meta_snap = addon->clip_meta;
-            meta_snap.record_wav_sync    = (TAB7_LOAD_ACQ(&addon->wav_sync_enabled) != 0U);
-            A7R3Status oc = a7r3_linux_consumer_open_clip(&addon->consumer, &meta_snap);
+            const bool wav_en = (TAB7_LOAD_ACQ(&addon->wav_sync_enabled) != 0U);
+            A7R3Status oc;
+            if (TAB7_LOAD_ACQ(&addon->has_custom_meta) != 0U) {
+                A7R3ClipCameraMeta meta_snap = addon->clip_meta;
+                meta_snap.record_wav_sync    = meta_snap.record_wav_sync && wav_en;
+                oc = a7r3_linux_consumer_open_clip(&addon->consumer, &meta_snap);
+            } else {
+                /* Pass `NULL` so `open_clip` applies live `ctrl->live_iso` / `live_shutter_den` / `live_wb`! */
+                a7r3_craw_default_camera_meta(&addon->consumer.cam_meta);
+                addon->consumer.cam_meta.record_wav_sync = wav_en;
+                oc = a7r3_linux_consumer_open_clip(&addon->consumer, NULL);
+            }
             if (oc == A7R3_OK) {
-                addon->clip_open = true;
+                TAB7_STORE_REL(&addon->clip_open, 1U);
             } else {
                 /* `open_clip` already posted `CMD_STOP_REC` + `REC_ERROR` to `LIRO`! */
                 TAB7_STORE_REL(&addon->rec_requested, 0U);
                 return oc;
             }
         }
-        if (addon->clip_open) {
+        if (TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
             A7R3Status sc = a7r3_linux_consumer_step(&addon->consumer, out_flushed_frames);
             if (sc == A7R3_ERR_IO_WRITE || sc == A7R3_ERR_IO_OPEN) {
                 /* Mid-clip SD fault or `.C01` rollover open fault already salvaged & closed files */
-                addon->clip_open = false;
+                TAB7_STORE_REL(&addon->clip_open,     0U);
                 TAB7_STORE_REL(&addon->rec_requested, 0U);
                 return sc;
             }
@@ -215,9 +224,9 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
     }
 
     if (prod_st == (uint32_t)A7R3_REC_STOPPING || prod_st == (uint32_t)A7R3_REC_ERROR) {
-        if (addon->clip_open) {
+        if (TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
             A7R3Status cc = a7r3_linux_consumer_close_clip(&addon->consumer);
-            addon->clip_open = false;
+            TAB7_STORE_REL(&addon->clip_open,     0U);
             TAB7_STORE_REL(&addon->rec_requested, 0U);
             return cc;
         }
@@ -232,11 +241,11 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
             TAB7_STORE_REL(&addon->rec_requested, 0U);
             return A7R3_ERR_HW_START;
         }
-    } else if (addon->clip_open &&
+    } else if (TAB7_LOAD_ACQ(&addon->clip_open) != 0U &&
                (prod_st == (uint32_t)A7R3_REC_IDLE || prod_st == (uint32_t)A7R3_REC_ARMED)) {
         /* Defensive salvage if `LIRO` unexpectedly reset to `IDLE`/`ARMED` while clip open */
         a7r3_linux_consumer_abort_salvage(&addon->consumer);
-        addon->clip_open = false;
+        TAB7_STORE_REL(&addon->clip_open,     0U);
         TAB7_STORE_REL(&addon->rec_requested, 0U);
     }
 
@@ -445,7 +454,7 @@ A7R3Status a7r3_tab7_on_movie_rec_button(A7R3Tab7Addon *addon, const A7R3ClipCam
         TAB7_LOAD_ACQ(&addon->rec_requested) != 0U) {
         if (st != (uint32_t)A7R3_REC_RUNNING &&
             st != (uint32_t)A7R3_REC_STARTING &&
-            !addon->clip_open) {
+            TAB7_LOAD_ACQ(&addon->clip_open) == 0U) {
             TAB7_STORE_REL(&addon->rec_requested, 0U);
         }
         TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
@@ -458,6 +467,10 @@ A7R3Status a7r3_tab7_on_movie_rec_button(A7R3Tab7Addon *addon, const A7R3ClipCam
 
     if (meta) {
         addon->clip_meta = *meta;
+        TAB7_STORE_REL(&addon->has_custom_meta, 1U);
+    } else {
+        a7r3_craw_default_camera_meta(&addon->clip_meta);
+        TAB7_STORE_REL(&addon->has_custom_meta, 0U);
     }
     uint32_t p_idx = TAB7_LOAD_ACQ(&addon->preset_idx);
     uint32_t r_idx = TAB7_LOAD_ACQ(&addon->ring_choice_idx);
@@ -540,15 +553,17 @@ static void tab7_sleep_1ms(void) {
 static void *tab7_worker_thread_entry(void *arg) {
     A7R3Tab7Addon *addon = (A7R3Tab7Addon *)arg;
     uint32_t stop_drain_ticks = 0U;
-    while (TAB7_LOAD_ACQ(&addon->worker_stop_flag) == 0U || addon->clip_open) {
+    while (TAB7_LOAD_ACQ(&addon->worker_stop_flag) == 0U ||
+           TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
         uint32_t flushed = 0U;
         (void)a7r3_tab7_addon_worker_step(addon, &flushed);
-        if (TAB7_LOAD_ACQ(&addon->worker_stop_flag) != 0U && addon->clip_open) {
+        if (TAB7_LOAD_ACQ(&addon->worker_stop_flag) != 0U &&
+            TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
             if (++stop_drain_ticks >= 500U) {
                 /* Bounded 500ms shutdown guard: salvage & close SD handles so `pthread_join`
                  * can NEVER deadlock even if `LIRO` periodic tick was unhooked or halted! */
                 a7r3_linux_consumer_abort_salvage(&addon->consumer);
-                addon->clip_open = false;
+                TAB7_STORE_REL(&addon->clip_open,     0U);
                 TAB7_STORE_REL(&addon->rec_requested, 0U);
                 break;
             }
@@ -616,9 +631,10 @@ A7R3Status a7r3_tab7_addon_stop_and_join(A7R3Tab7Addon *addon) {
     }
     if (addon->mapped_page_base != NULL && addon->mapped_page_bytes > 0U) {
         (void)munmap(addon->mapped_page_base, (size_t)addon->mapped_page_bytes);
-        addon->mapped_page_base  = NULL;
-        addon->mapped_page_bytes = 0U;
-        addon->ctrl              = NULL;
+        addon->mapped_page_base     = NULL;
+        addon->mapped_page_bytes    = 0U;
+        addon->ctrl                 = NULL;
+        addon->consumer.shared_ctrl = NULL;
     }
     if (addon->devmem_fd >= 0) {
         (void)close(addon->devmem_fd);
@@ -752,9 +768,9 @@ A7R3Status a7r3_bringup_stage0_readonly_probe(const A7R3InfraFsysSymtab *fsys_sy
     }
     if (drv < 0 && fsys_syms->get_free_space) {
         for (int32_t d = 'A'; d <= 'Z'; ++d) {
-            _Alignas(8) uint32_t info[10];
-            tab7_memzero(info, sizeof(info));
-            if (fsys_syms->get_free_space(d, info) == 0) {
+            _Alignas(8) A7R3FsysFreeSpace info;
+            tab7_memzero(&info, sizeof(info));
+            if (fsys_syms->get_free_space(d, &info) == 0) {
                 drv = d;
                 break;
             }
@@ -788,7 +804,7 @@ A7R3Status a7r3_bringup_stage1_sd_4k_check(A7R3Tab7Addon *addon,
         tab7_memzero(out_report, sizeof(*out_report));
         out_report->stage_executed = 1U;
     }
-    if (!addon || addon->clip_open || tab7_is_busy_recording(addon)) {
+    if (!addon || TAB7_LOAD_ACQ(&addon->clip_open) != 0U || tab7_is_busy_recording(addon)) {
         return A7R3_ERR_BAD_STATE;
     }
     A7R3LinuxConsumer *cons = &addon->consumer;
@@ -889,13 +905,17 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
         if (prod_st == (uint32_t)A7R3_REC_QUARANTINED || prod_st == (uint32_t)A7R3_REC_ERROR) {
             return A7R3_ERR_HW_START;
         }
-        /* CRITICAL: Check `prod_st == RUNNING` so a 2nd consecutive Stage-3 run NEVER
-         * trips early on the previous clip's stale `write_seq` while still `ARMED`! */
+        /* CRITICAL: Check `prod_st == RUNNING` AND `clip_index != prev_clip_idx` so:
+         *   1. A 2nd consecutive Stage-3 run NEVER trips early on stale `write_seq`;
+         *   2. Background `pthread` worker (`has_bg_worker`) finishes `open_clip` before stop! */
         if (prod_st == (uint32_t)A7R3_REC_RUNNING) {
-            if (has_bg_worker && !addon->clip_open && TAB7_LOAD_ACQ(&addon->rec_requested) == 0U) {
+            if (has_bg_worker && TAB7_LOAD_ACQ(&addon->clip_open) == 0U &&
+                TAB7_LOAD_ACQ(&addon->rec_requested) == 0U) {
                 return A7R3_ERR_IO_OPEN;
             }
-            if (TAB7_LOAD_ACQ(&addon->ctrl->write_seq) >= target_frames) {
+            if (TAB7_LOAD_ACQ(&addon->ctrl->clip_index) != prev_clip_idx &&
+                TAB7_LOAD_ACQ(&addon->ctrl->write_seq) >=
+                    (target_frames + TAB7_LOAD_ACQ(&addon->ctrl->dropped_frames))) {
                 break;
             }
         }
@@ -913,7 +933,8 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
         if (prod_st == (uint32_t)A7R3_REC_QUARANTINED) {
             return A7R3_ERR_HW_START;
         }
-        if (prod_st == (uint32_t)A7R3_REC_ARMED && !addon->clip_open &&
+        if (prod_st == (uint32_t)A7R3_REC_ARMED &&
+            TAB7_LOAD_ACQ(&addon->clip_open) == 0U &&
             TAB7_LOAD_ACQ(&addon->ctrl->clip_index) != prev_clip_idx) {
             break;
         }

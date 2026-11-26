@@ -401,6 +401,9 @@ typedef struct MockInfraFsysState {
     bool     fail_open;
     bool     inject_stop_mid_open;
     uint32_t inject_cmd_mid_open;
+    bool     override_c_free_clusters;
+    uint32_t c_free_clusters;
+    uint32_t seek_unaligned_errors;
     char     prfile_drive_dir[224];
     int32_t  mock_slot1_drive;
 } MockInfraFsysState;
@@ -418,19 +421,30 @@ static int32_t mock_fsys_get_drive_letter(const char *dev_path) {
 }
 
 static int32_t mock_fsys_get_free_space(int32_t drive_letter, void *out_info40) {
-    if (!out_info40) return -1;
-    uint32_t *w = (uint32_t *)out_info40;
-    memset(w, 0, 40U);
+    if (!out_info40 || (((uintptr_t)out_info40) & 3U) != 0U) return -1;
+    A7R3FsysFreeSpace *fs = (A7R3FsysFreeSpace *)out_info40;
+    memset(fs, 0, sizeof(*fs));
     if (drive_letter == 'A') {
-        /* Simulated tiny 16 MiB internal flash partition */
-        w[0] = 16U * 1024U * 1024U;
-        w[1] = 0U;
+        /* Simulated tiny 16 MiB internal flash partition (512 B/sec * 64 sec/clst = 32 KiB) */
+        fs->total_clusters      = 512U;
+        fs->free_clusters       = 256U; /* 8 MiB free */
+        fs->free_block_clusters = 256U;
+        fs->bytes_per_sector    = 512U;
+        fs->sectors_per_cluster = 64U;
+        fs->bytes_per_dirent    = 32U;
         return 0;
     }
     if (drive_letter == 'C') {
-        /* Simulated 128 GiB UHS-II V90 SDXC card */
-        w[0] = 0U;
-        w[1] = 32U;
+        /* Simulated 128 GiB UHS-II V90 exFAT SDXC card (512 B/sec * 256 sec/clst = 128 KiB) */
+        uint32_t free_cl = g_mock_fsys.override_c_free_clusters
+                               ? g_mock_fsys.c_free_clusters
+                               : 900000U; /* ~109.86 GiB free */
+        fs->total_clusters      = 1048576U;
+        fs->free_clusters       = free_cl;
+        fs->free_block_clusters = free_cl;
+        fs->bytes_per_sector    = 512U;
+        fs->sectors_per_cluster = 256U;
+        fs->bytes_per_dirent    = 32U;
         return 0;
     }
     return -1;
@@ -556,6 +570,11 @@ static int32_t mock_fsys_write(void *hndl, const void *buf, uint32_t bytes) {
 static int32_t mock_fsys_seek(void *hndl, int64_t offset, int32_t whence, int64_t *out_pos) {
     int fd = mock_hndl_to_fd(hndl);
     if (fd < 0 || whence != 0) return -1;
+    /* Enforce real `Fsys_Seek @ 0x18F0E: strd r10, r11, [r5]` 8-byte alignment! */
+    if (out_pos && (((uintptr_t)out_pos) & 7U) != 0U) {
+        g_mock_fsys.seek_unaligned_errors++;
+        return -1;
+    }
     off_t p = lseek(fd, (off_t)offset, SEEK_SET);
     if (p < 0) return -1;
     if (out_pos) *out_pos = (int64_t)p;
@@ -2770,6 +2789,176 @@ static int run_self_tests(const char *tmp_dir) {
         free(backing22);
     }
     printf("  [PASS] Test 22: Zero 60Hz DmmAlloc retry storm + <16ms double-tap + S&Q audio-off & DAG verified\n");
+
+    /* --- Test 23: Real `FSYS_FREE_SPACE` 40B ABI + `Fsys_Seek` 8B `strd` + Tab7 Live ISO/WB + Bg-Worker Stage 3 --- */
+    {
+        /* 23.1: Verify `A7R3FsysFreeSpace` (`libInfraFsys.so @ 0x28ACC`) cluster/sector math & overflow guard */
+        A7R3FsysFreeSpace fs_ok = {
+            .total_clusters = 1048576U, .free_clusters = 200U, .free_block_clusters = 200U,
+            .bytes_per_sector = 512U, .sectors_per_cluster = 256U, .bytes_per_dirent = 32U
+        };
+        A7R3FsysFreeSpace fs_ovf = fs_ok;
+        fs_ovf.bytes_per_sector    = 0x00100000UL;
+        fs_ovf.sectors_per_cluster = 0x00010000UL; /* 64 GiB/cluster -> overflows u32! */
+        uint64_t fb = 0ULL, tb = 0ULL;
+        if (!a7r3_calc_fsys_space_bytes(&fs_ok, &fb, &tb) ||
+            fb != (200ULL * 131072ULL) || tb != (1048576ULL * 131072ULL) ||
+            a7r3_calc_fsys_space_bytes(&fs_ovf, &fb, &tb)) {
+            fprintf(stderr, "FAIL: Test 23.1 A7R3FsysFreeSpace math/overflow check failed!\n");
+            return 1;
+        }
+
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const uint32_t kPool160M_23  = 160U * 1024U * 1024U;
+        uint8_t *backing23           = (uint8_t *)calloc(1U, kPool160M_23);
+        uint8_t *lpcm23              = (uint8_t *)calloc(1U, 32768U);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_23;
+        g_mock_liro.pool_backing     = backing23;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_23;
+        g_mock_fsys.ddr1_backing     = backing23;
+
+        A7R3R3V310TargetCtx ctx23;
+        memset(&ctx23, 0, sizeof(ctx23));
+        (void)a7r3_liro_producer_bind_symtab(&ctx23, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx23, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index      = 24U;
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+
+        A7R3Tab7Addon addon23;
+        (void)a7r3_tab7_addon_init(&addon23, &g_a7r3_shared_ring_ctrl, &fsys_t13, lpcm23, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_tab7_set_value(&addon23, A7R3_TAB7_PROC_ENABLE, 1);
+
+        /* Case A: `0` free clusters (`0 B` free!) -> `open_clip` MUST abort cleanly with ZERO stub files! */
+        g_mock_fsys.override_c_free_clusters = true;
+        g_mock_fsys.c_free_clusters          = 0U;
+        (void)a7r3_tab7_on_movie_rec_button(&addon23, NULL);
+        a7r3_liro_producer_tick(&ctx23, &g_a7r3_shared_ring_ctrl);
+        if (a7r3_tab7_addon_worker_step(&addon23, NULL) != A7R3_ERR_IO_OPEN || addon23.clip_open != 0U) {
+            fprintf(stderr, "FAIL: Test 23.1 zero-free-cluster card was not rejected at open_clip!\n");
+            return 1;
+        }
+        a7r3_liro_producer_tick(&ctx23, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_tick(&ctx23, &g_a7r3_shared_ring_ctrl);
+        char p25_crw[256];
+        snprintf(p25_crw, sizeof(p25_crw), "%s/MOV00025.CRW", tmp_dir);
+        FILE *f25_stub = fopen(p25_crw, "rb");
+        if (f25_stub) fclose(f25_stub);
+        if (f25_stub != NULL || g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 23.1 full-card open left stub file or leaked DMM!\n");
+            return 1;
+        }
+
+        /* Case B + 23.2: Open `2.6K` clip (`MOV00025.CRW`) with live `ISO 6400, 1/120s, WB (2720,1024,1024,1510)`,
+         * then drop free space to `200` clusters (`25 MiB < 64 MiB` reserve) before `.C01` rollover! */
+        g_mock_fsys.override_c_free_clusters     = false;
+        g_a7r3_shared_ring_ctrl.live_iso         = 6400U;
+        g_a7r3_shared_ring_ctrl.live_shutter_den = 120U;
+        g_a7r3_shared_ring_ctrl.live_wb_rg       = (1024UL << 16U) | 2720UL;
+        g_a7r3_shared_ring_ctrl.live_wb_gb       = (1510UL << 16U) | 1024UL;
+
+        (void)a7r3_tab7_on_movie_rec_button(&addon23, NULL);
+        a7r3_liro_producer_tick(&ctx23, &g_a7r3_shared_ring_ctrl);
+        g_a7r3_shared_ring_ctrl.safe_max_frames = 8U;
+        if (a7r3_tab7_addon_worker_step(&addon23, NULL) != A7R3_OK || addon23.clip_open == 0U) {
+            fprintf(stderr, "FAIL: Test 23.2 addon open_clip failed!\n");
+            return 1;
+        }
+        /* Push `16` `2.6K` frames (`8` fill `.CRW`, next `8` hit `.C01` rollover with only `25 MiB` free!) */
+        for (uint32_t fn = 0U; fn < 16U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, kPool160M_23);
+            (void)a7r3_liro_producer_sync_dma(&ctx23, &g_a7r3_shared_ring_ctrl);
+        }
+        g_mock_fsys.override_c_free_clusters = true;
+        g_mock_fsys.c_free_clusters          = 200U; /* 25 MiB < 64 MiB reserve! */
+        if (a7r3_tab7_addon_worker_step(&addon23, NULL) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.auto_stopped_max != 1U) {
+            fprintf(stderr, "FAIL: Test 23.2 low-free-space reserve (<64 MiB) did not halt .C01 rollover!\n");
+            return 1;
+        }
+        a7r3_liro_producer_tick(&ctx23, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_addon_worker_step(&addon23, NULL);
+        a7r3_liro_producer_tick(&ctx23, &g_a7r3_shared_ring_ctrl);
+        g_mock_fsys.override_c_free_clusters = false;
+
+        char p25_c01[256], p25_wav[256];
+        snprintf(p25_c01, sizeof(p25_c01), "%s/MOV00025.C01", tmp_dir);
+        snprintf(p25_wav, sizeof(p25_wav), "%s/MOV00025.WAV", tmp_dir);
+        FILE *f25 = fopen(p25_crw, "rb");
+        FILE *f25_1 = fopen(p25_c01, "rb");
+        A7R3CrawHeaderV1 h25;
+        memset(&h25, 0, sizeof(h25));
+        if (f25) {
+            (void)fread(&h25, 1U, sizeof(h25), f25);
+            fclose(f25);
+        }
+        if (f25_1) fclose(f25_1);
+        unlink(p25_crw); unlink(p25_c01); unlink(p25_wav);
+        if (!f25 || f25_1 != NULL || h25.total_frames != 8U ||
+            h25.iso != 6400U || h25.shutter_den != 120U ||
+            h25.wb_rggb[0] != 2720 || h25.wb_rggb[3] != 1510 ||
+            g_mock_fsys.seek_unaligned_errors != 0U) {
+            fprintf(stderr, "FAIL: Test 23.2 MOV00025.CRW live ISO/WB or low-space stop mismatch (iso=%u tf=%u c01=%p seek_err=%u)!\n",
+                    h25.iso, h25.total_frames, (void *)f25_1, g_mock_fsys.seek_unaligned_errors);
+            return 1;
+        }
+
+        /* 23.3: Multi-threaded `a7r3_craw_addon_run_stage3` WITH active background worker `pthread`
+         *       (`has_bg_worker == true`) under TSan + verify `shutdown_singleton` clears pointers! */
+        g_a7r3_shared_ring_ctrl.live_iso         = 0U;
+        g_a7r3_shared_ring_ctrl.live_shutter_den = 0U;
+        g_a7r3_shared_ring_ctrl.live_wb_rg       = 0U;
+        g_a7r3_shared_ring_ctrl.live_wb_gb       = 0U;
+
+        A7R3Tab7Addon *s23 = a7r3_craw_addon_instance();
+        (void)a7r3_tab7_addon_init(s23, &g_a7r3_shared_ring_ctrl, &fsys_t13, lpcm23, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_craw_addon_tab7_set(A7R3_TAB7_PROC_RING_FRAMES, 1 /* 32f */);
+        if (a7r3_tab7_addon_start_worker(s23) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 23.3 start_worker failed!\n");
+            return 1;
+        }
+        SplitThreadArgs ta23 = {
+            .liro_ctx = &ctx23, .ctrl = &g_a7r3_shared_ring_ctrl,
+            .lpcm_buf = lpcm23, .target_frames = 24U, .prod_err = 0
+        };
+        pthread_t prod23;
+        if (pthread_create(&prod23, NULL, liro_producer_thread_fn, &ta23) != 0) {
+            fprintf(stderr, "FAIL: Test 23.3 pthread_create\n");
+            return 1;
+        }
+        A7R3BringupStageReport rep23;
+        A7R3Status st23 = a7r3_craw_addon_run_stage3(16U, 2000U, &rep23);
+        pthread_join(prod23, NULL);
+        (void)a7r3_craw_addon_shutdown_singleton();
+
+        char p26_crw[256], p26_wav[256];
+        snprintf(p26_crw, sizeof(p26_crw), "%s/MOV00026.CRW", tmp_dir);
+        snprintf(p26_wav, sizeof(p26_wav), "%s/MOV00026.WAV", tmp_dir);
+        FILE *f26 = fopen(p26_crw, "rb");
+        A7R3CrawHeaderV1 h26;
+        memset(&h26, 0, sizeof(h26));
+        if (f26) {
+            (void)fread(&h26, 1U, sizeof(h26), f26);
+            fclose(f26);
+        }
+        unlink(p26_crw); unlink(p26_wav);
+        if (st23 != A7R3_OK || rep23.written_frames < 16U ||
+            h26.iso != 800U || g_mock_fsys.seek_unaligned_errors != 0U ||
+            g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 23.3 bg-worker Stage 3 failed (st=%d wf=%u iso=%u seek_err=%u)!\n",
+                    (int)st23, rep23.written_frames, h26.iso, g_mock_fsys.seek_unaligned_errors);
+            return 1;
+        }
+        free(lpcm23);
+        free(backing23);
+    }
+    printf("  [PASS] Test 23: Real FSYS_FREE_SPACE 40B ABI + Fsys_Seek 8B strd + Tab7 live ISO/WB + bg-worker Stage 3\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

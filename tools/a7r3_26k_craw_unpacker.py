@@ -577,10 +577,13 @@ def build_cinemadng_header(
     strip_bytes = width * height * 2
 
     r_gain, g_gain, _, b_gain = wb_rggb
+    r_gain = max(1, int(r_gain))
+    g_gain = max(1, int(g_gain))
+    b_gain = max(1, int(b_gain))
     as_shot_neutral = [
-        (g_gain, max(1, r_gain)),
+        (g_gain, r_gain),
         (1024, 1024),
-        (g_gain, max(1, b_gain)),
+        (g_gain, b_gain),
     ]
 
     entries = []
@@ -762,7 +765,9 @@ def bundle_or_salvage_sync_wav(wav_src: Path, dst_wav: Path) -> tuple[bool, bool
         return False, False
 
     decl_data = struct.unpack_from("<I", hdr44, 40)[0]
-    actual_pcm = (raw_sz - 44) & ~3  # Exact 4-byte stereo S16LE sample frame multiple
+    actual_pcm = min(0xFFFF0000, (raw_sz - 44) & ~3)  # Exact 4-byte stereo S16LE sample frame multiple
+    if actual_pcm < 4:
+        return False, False
     if (decl_data == 0 and actual_pcm > 0) or decl_data > actual_pcm:
         riff_sz = min(0xFFFFFFFF, 36 + actual_pcm)
         struct.pack_into("<I", hdr44, 4, riff_sz)

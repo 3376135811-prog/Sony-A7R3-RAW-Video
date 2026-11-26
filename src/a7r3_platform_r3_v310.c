@@ -1666,18 +1666,46 @@ static void v310_build_seg_craw_path(char *out, size_t cap,
     }
 }
 
+bool a7r3_calc_fsys_space_bytes(const A7R3FsysFreeSpace *fs,
+                                uint64_t *out_free_bytes,
+                                uint64_t *out_total_bytes) {
+    if (out_free_bytes)  *out_free_bytes  = 0ULL;
+    if (out_total_bytes) *out_total_bytes = 0ULL;
+    if (!fs || fs->bytes_per_sector == 0U || fs->sectors_per_cluster == 0U ||
+        fs->total_clusters == 0U) {
+        return false;
+    }
+    /* Guard 32-bit `cluster_bytes` against corrupt `bps * spc` overflow without `__aeabi_uidiv`,
+     * then compute 64-bit byte totals via ARMv7 `umull` (matching `fsysDepLog_FreeSpaceInfo @ 0x28B14`)! */
+    if (fs->bytes_per_sector > v310_udivmod32(0xFFFFFFFFUL, fs->sectors_per_cluster, NULL)) {
+        return false;
+    }
+    uint32_t cluster_bytes = fs->bytes_per_sector * fs->sectors_per_cluster;
+    if (out_free_bytes) {
+        *out_free_bytes = (uint64_t)cluster_bytes * (uint64_t)fs->free_clusters;
+    }
+    if (out_total_bytes) {
+        *out_total_bytes = (uint64_t)cluster_bytes * (uint64_t)fs->total_clusters;
+    }
+    return true;
+}
+
 static bool v310_has_sd_free_reserve(const A7R3LinuxConsumer *cons) {
     if (!cons->fsys.get_free_space || cons->media_dir[0] < 'A' ||
         cons->media_dir[0] > 'Z' || cons->media_dir[1] != ':') {
         return true;
     }
-    _Alignas(8) uint32_t info[10];
-    v310_memzero(info, sizeof(info));
-    if (cons->fsys.get_free_space((int32_t)cons->media_dir[0], info) != 0) {
+    _Alignas(8) A7R3FsysFreeSpace info;
+    v310_memzero(&info, sizeof(info));
+    if (cons->fsys.get_free_space((int32_t)(uint8_t)cons->media_dir[0], &info) != 0) {
         return true;
     }
-    uint64_t free_b = ((uint64_t)info[1] << 32) | (uint64_t)info[0];
-    return (free_b == 0ULL) || (free_b >= A7R3_SD_MIN_FREE_RESERVE_BYTES);
+    uint64_t free_b  = 0ULL;
+    uint64_t total_b = 0ULL;
+    if (!a7r3_calc_fsys_space_bytes(&info, &free_b, &total_b)) {
+        return true;
+    }
+    return free_b >= A7R3_SD_MIN_FREE_RESERVE_BYTES;
 }
 
 static void v310_consumer_patch_and_close_craw_seg(A7R3LinuxConsumer *cons,
@@ -1687,7 +1715,8 @@ static void v310_consumer_patch_and_close_craw_seg(A7R3LinuxConsumer *cons,
         return;
     }
     if (preset && cons->fsys.fsys_seek && cons->seg_written_frames > 0U) {
-        int64_t new_pos = 0;
+        /* Explicit 8B alignment required by `Fsys_Seek @ 0x18F0E: strd r10, r11, [r5]`! */
+        _Alignas(8) int64_t new_pos = 0;
         v310_fill_craw_hdr(&cons->hdr_page, preset, hw_slot_bytes,
                            &cons->cam_meta, (cons->wav_hndl != NULL),
                            cons->seg_written_frames, cons->seg_index, cons->seg_first_frame);
@@ -1712,7 +1741,7 @@ static void v310_consumer_patch_and_close_files(A7R3LinuxConsumer *cons) {
 
     if (cons->wav_hndl) {
         if (cons->fsys.fsys_seek) {
-            int64_t new_pos = 0;
+            _Alignas(8) int64_t new_pos = 0;
             A7R3WavHeader44 wh;
             v310_fill_wav_hdr44(&wh, V310_LOAD_ACQ(&ctrl->wav_data_bytes));
             if (cons->fsys.fsys_seek(cons->wav_hndl, 0, 0, &new_pos) == 0) {
@@ -1824,15 +1853,20 @@ A7R3Status a7r3_linux_consumer_resolve_sd_drive(A7R3LinuxConsumer *cons,
     /* 2. Fallback path: scan `'A'..'Z'` via `Fsys_GetFreeSpace(drv, info40)` (`libObj @ 0x158764`)
      *    and select the mounted removable drive with the largest free/total capacity! */
     if (chosen < 0 && cons->fsys.get_free_space) {
-        uint64_t best_score = 0ULL;
+        uint64_t best_free  = 0ULL;
+        uint64_t best_total = 0ULL;
         for (int32_t dl = 'A'; dl <= 'Z'; ++dl) {
-            _Alignas(8) uint32_t info[10];
-            v310_memzero(info, sizeof(info));
-            if (cons->fsys.get_free_space(dl, info) == 0) {
-                uint64_t score = ((uint64_t)info[1] << 32) | (uint64_t)info[0];
-                if (chosen < 0 || score > best_score) {
+            _Alignas(8) A7R3FsysFreeSpace info;
+            v310_memzero(&info, sizeof(info));
+            if (cons->fsys.get_free_space(dl, &info) == 0) {
+                uint64_t free_b  = 0ULL;
+                uint64_t total_b = 0ULL;
+                (void)a7r3_calc_fsys_space_bytes(&info, &free_b, &total_b);
+                if (chosen < 0 || free_b > best_free ||
+                    (free_b == best_free && total_b > best_total)) {
                     chosen     = dl;
-                    best_score = score;
+                    best_free  = free_b;
+                    best_total = total_b;
                 }
             }
         }
@@ -1981,9 +2015,12 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
 
     cons->craw_hndl = NULL;
     cons->wav_hndl  = NULL;
-    if (cons->fsys.fsys_open(cons->craw_path, &cons->craw_hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW) != 0 ||
+    /* Refuse to create empty 4KB/44B stub files if the SD card already has `< 64 MiB` free! */
+    if (!v310_has_sd_free_reserve(cons) ||
+        cons->fsys.fsys_open(cons->craw_path, &cons->craw_hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW) != 0 ||
         !cons->craw_hndl) {
-        /* Signal LIRO producer to halt CamAif & release DMM ring if SD card is missing/locked! */
+        cons->craw_hndl = NULL;
+        /* Signal LIRO producer to halt CamAif & release DMM ring if SD card is full/missing/locked! */
         V310_STORE_REL(&ctrl->io_error_count,  V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
         V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
         V310_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
@@ -2334,7 +2371,7 @@ static int32_t r3v310_file_pwrite_header(void *ctx, int fd, uint32_t offset,
         return -1;
     }
     void *hndl = tc->open_handles[fd];
-    int64_t new_pos = 0;
+    _Alignas(8) int64_t new_pos = 0;
     if (tc->fsys.fsys_seek(hndl, (int64_t)offset, 0, &new_pos) != 0) {
         return -1;
     }

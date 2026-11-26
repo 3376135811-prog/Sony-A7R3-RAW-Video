@@ -428,10 +428,85 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
     for lib in ("libc.so.6", "libInfraFsys.so", "libInfraMediaCommon.so"):
         assert lib in obj_needed, f"DT_NEEDED '{lib}' NOT found in v3.10 libObj.so!"
 
+    # Verify `libObj.so @ 0x15876A..0x158778` (`Fsys_GetFreeSpace` caller reading +0x00/+0x04/+0x08/+0x10)!
+    fsp_foff = obj_info["vma_to_foff"](0x15876A)
+    fsp_hws = struct.unpack_from("<8H", libobj_raw, fsp_foff)
+    assert fsp_hws == (0x683B, 0x6023, 0x687B, 0x6063, 0x68BB, 0x60A3, 0x693B, 0x60E3), (
+        f"libObj.so Fsys_GetFreeSpace struct copy mismatch: {[hex(x) for x in fsp_hws]}"
+    )
+
     print(
         f"  [PASS] libObj.so (im.elf v3.10): All {len(required_dlsyms)} dlsym Fsys/Mcmn symbols "
         f"& global DT_NEEDED (libc.so.6, libInfraFsys.so, libInfraMediaCommon.so) verified!"
     )
+
+    # 3. Optional read-only `firmware.tar -> nflasha15` (`libInfraFsys.so` & `libInfraMediaCommon.so`) check
+    fw_tar = fw_dir / "firmware.tar"
+    if fw_tar.is_file():
+        import tarfile
+
+        with tarfile.open(fw_tar, "r") as tf:
+            ext2 = tf.extractfile("0700_part_image/dev/nflasha15").read()
+        s_first_data_block, s_log_block_size = struct.unpack_from("<II", ext2, 1024 + 20)
+        blk_sz = 1024 << s_log_block_size
+        s_inodes_per_group = struct.unpack_from("<I", ext2, 1024 + 40)[0]
+        s_inode_size = struct.unpack_from("<H", ext2, 1024 + 88)[0]
+        gdt_off = (s_first_data_block + 1) * blk_sz
+
+        def _ext2_read_inode(ino: int) -> bytes:
+            grp = (ino - 1) // s_inodes_per_group
+            idx = (ino - 1) % s_inodes_per_group
+            bg_inode_table = struct.unpack_from("<I", ext2, gdt_off + grp * 32 + 8)[0]
+            ioff = bg_inode_table * blk_sz + idx * s_inode_size
+            i_size = struct.unpack_from("<I", ext2, ioff + 4)[0]
+            i_block = struct.unpack_from("<15I", ext2, ioff + 40)
+            blks = [b for b in i_block[:12] if b]
+            if i_block[12]:
+                blks.extend(b for b in struct.unpack_from(f"<{blk_sz // 4}I", ext2, i_block[12] * blk_sz) if b)
+            if i_block[13]:
+                for ib in struct.unpack_from(f"<{blk_sz // 4}I", ext2, i_block[13] * blk_sz):
+                    if ib:
+                        blks.extend(b for b in struct.unpack_from(f"<{blk_sz // 4}I", ext2, ib * blk_sz) if b)
+            out = bytearray()
+            for b in blks:
+                out.extend(ext2[b * blk_sz : (b + 1) * blk_sz])
+            return bytes(out[:i_size])
+
+        def _ext2_lookup(dir_ino: int, target: str) -> int:
+            raw_d = _ext2_read_inode(dir_ino)
+            pos = 0
+            while pos < len(raw_d):
+                ino_e, rec_len, name_len, _ = struct.unpack_from("<IHBB", raw_d, pos)
+                if rec_len == 0:
+                    break
+                if ino_e and raw_d[pos + 8 : pos + 8 + name_len].decode("latin1") == target:
+                    return ino_e
+                pos += rec_len
+            raise FileNotFoundError(f"{target} not found in nflasha15")
+
+        lib_ino = _ext2_lookup(2, "lib")
+        fsys_so = _ext2_read_inode(_ext2_lookup(lib_ino, "libInfraFsys.so"))
+        mcmn_so = _ext2_read_inode(_ext2_lookup(lib_ino, "libInfraMediaCommon.so"))
+        fsys_info = parse_elf32_dynamic_info(fsys_so)
+        mcmn_info = parse_elf32_dynamic_info(mcmn_so)
+
+        # Verify `Fsys_Seek @ 0x18F0E: strd r10, r11, [r5]` (8B out_new_pos write)
+        seek_foff = fsys_info["vma_to_foff"](0x18F0E)
+        assert struct.unpack_from("<2H", fsys_so, seek_foff) == (0xE9C5, 0xAB00), "Fsys_Seek strd opcode mismatch"
+
+        # Verify `fsysDepLog_FreeSpaceInfo @ 0x28AFE..0x28B22` (`FSYS_FREE_SPACE` +0x0C * +0x10 * +0x04 `umull`!)
+        assert struct.unpack_from("<H", fsys_so, fsys_info["vma_to_foff"](0x28AFE))[0] == 0x68CB  # ldr r3, [r1, #0xc]
+        assert struct.unpack_from("<H", fsys_so, fsys_info["vma_to_foff"](0x28B04))[0] == 0x690A  # ldr r2, [r1, #0x10]
+        assert struct.unpack_from("<2H", fsys_so, fsys_info["vma_to_foff"](0x28B14)) == (0xFB02, 0xF803)  # mul r8, r2, r3
+        assert struct.unpack_from("<2H", fsys_so, fsys_info["vma_to_foff"](0x28B20)) == (0xFBA8, 0x890E)  # umull r8, r9, r8, lr
+
+        # Verify `mcmn_buf_SetDirectFileArea @ 0xA0F8` (512 MiB cap) & `@ 0xA14E` (8-area scatter-gather limit)
+        assert struct.unpack_from("<2H", mcmn_so, mcmn_info["vma_to_foff"](0xA0F8)) == (0xF1B0, 0x5F00)
+        assert struct.unpack_from("<2H", mcmn_so, mcmn_info["vma_to_foff"](0xA14E)) == (0xF1B9, 0x0F08)
+        print(
+            "  [PASS] nflasha15 (libInfraFsys.so & libInfraMediaCommon.so): "
+            "FSYS_FREE_SPACE 40B cluster/sector ABI, Fsys_Seek strd & 8-area ADMA2 verified!"
+        )
 
 
 def main() -> None:

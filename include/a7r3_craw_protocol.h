@@ -332,6 +332,21 @@ typedef struct A7R3FsysDirectArea {
     uint32_t size;                 /* +0x04: Byte length (4KB sector multiple) */
 } A7R3FsysDirectArea;
 
+/* Instruction-verified 40-byte `FSYS_FREE_SPACE` output of `Fsys_GetFreeSpace(drv, out40)`
+ * (`libInfraFsys.so @ 0x1ABAC`, `IFSYS_Getfreespace @ 0x1499C`, `fsysDepLog_FreeSpaceInfo @ 0x28ACC`,
+ *  and `libObj.so @ 0x158764`):
+ *   - Free bytes  = (uint64_t)(bytes_per_sector * sectors_per_cluster) * free_clusters
+ *   - Total bytes = (uint64_t)(bytes_per_sector * sectors_per_cluster) * total_clusters */
+typedef struct A7R3FsysFreeSpace {
+    uint32_t total_clusters;       /* +0x00: totalCluster     */
+    uint32_t free_clusters;        /* +0x04: freeCluster      */
+    uint32_t free_block_clusters;  /* +0x08: freeBlockCluster */
+    uint32_t bytes_per_sector;     /* +0x0C: bytePerSector    */
+    uint32_t sectors_per_cluster;  /* +0x10: sectorPerCluster */
+    uint32_t bytes_per_dirent;     /* +0x14: bytesPerDirEnt   */
+    uint32_t reserved[4];          /* +0x18..+0x27: zeroed @ 0x1AC0E..0x1AC1E */
+} A7R3FsysFreeSpace;
+
 /* Instruction-verified `DmmAlloc` (`0x63D260C9` -> inner `0x3961D0`) 0x70-byte reply block
  * (`0x39638A..0x3963D2`, `0x7600F8..0x760122`, and `RawMemManager_MemPool @ 0x31CDC0..0x31CE28`):
  *   - +0x00: cmd_echo    (0x8001)
@@ -459,6 +474,14 @@ _Static_assert(_Alignof(A7R3WavHeader44)    >= 4,    "A7R3WavHeader44 must be >=
 _Static_assert(offsetof(A7R3WavHeader44, data_bytes) == 0x28, "WAV data_bytes must be at +0x28");
 _Static_assert(sizeof(A7R3FsysDirectArea)   == 8,    "A7R3FsysDirectArea must be 8 bytes");
 _Static_assert(_Alignof(A7R3FsysDirectArea) >= 4,    "A7R3FsysDirectArea must be >=4B aligned");
+_Static_assert(sizeof(A7R3FsysFreeSpace)    == 40,   "A7R3FsysFreeSpace must be 40 bytes");
+_Static_assert(_Alignof(A7R3FsysFreeSpace)  >= 4,    "A7R3FsysFreeSpace must be >=4B aligned");
+_Static_assert(offsetof(A7R3FsysFreeSpace, total_clusters)      == 0x00, "total_clusters must be at +0x00");
+_Static_assert(offsetof(A7R3FsysFreeSpace, free_clusters)       == 0x04, "free_clusters must be at +0x04");
+_Static_assert(offsetof(A7R3FsysFreeSpace, free_block_clusters) == 0x08, "free_block_clusters must be at +0x08");
+_Static_assert(offsetof(A7R3FsysFreeSpace, bytes_per_sector)    == 0x0C, "bytes_per_sector must be at +0x0C");
+_Static_assert(offsetof(A7R3FsysFreeSpace, sectors_per_cluster) == 0x10, "sectors_per_cluster must be at +0x10");
+_Static_assert(offsetof(A7R3FsysFreeSpace, bytes_per_dirent)    == 0x14, "bytes_per_dirent must be at +0x14");
 _Static_assert(sizeof(A7R3LiroDmmBlock)     == 112,  "A7R3LiroDmmBlock must be 0x70 bytes");
 _Static_assert(_Alignof(A7R3LiroDmmBlock)   >= 4,    "A7R3LiroDmmBlock must be >=4B aligned for ARMv7 STM!");
 _Static_assert(offsetof(A7R3LiroDmmBlock, blk_handle)  == 0x04, "blk_handle must be at +0x04");
