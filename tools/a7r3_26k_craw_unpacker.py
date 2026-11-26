@@ -235,15 +235,20 @@ def get_c_decoder():
     script_path = Path(__file__).resolve()
     so_path = script_path.parent / f"lib_a7r3_arw2_dec_v3{ext}"
     if not so_path.exists() or so_path.stat().st_mtime < script_path.stat().st_mtime:
-        c_path = so_path.with_suffix(".c")
+        pid = os.getpid()
+        c_path = so_path.with_name(f".{so_path.stem}.{pid}.c")
+        tmp_so = so_path.with_name(f".{so_path.stem}.{pid}{ext}")
         try:
             c_path.write_text(C_DECODER_SRC, encoding="utf-8")
             subprocess.run(
-                [cc, "-O3", "-shared", "-fPIC", str(c_path), "-o", str(so_path)],
+                [cc, "-O3", "-shared", "-fPIC", str(c_path), "-o", str(tmp_so)],
                 check=True,
                 capture_output=True,
             )
+            os.replace(tmp_so, so_path)
         except Exception:
+            if tmp_so.exists():
+                tmp_so.unlink()
             return None
         finally:
             if c_path.exists():
@@ -543,6 +548,7 @@ def parse_arw_metadata(arw_path: Path):
 
 def pack_smpte_timecode8(frame_number: int, fps_num: int = 24000, fps_den: int = 1001) -> bytes:
     """Pack an 8-byte DNG 1.4 SMPTE 12M BCD TimeCodes entry (tag 0xC763)."""
+    frame_number = max(0, int(frame_number))
     nom_fps = max(1, min(120, int(round(fps_num / max(1, fps_den)))))
     ff = frame_number % nom_fps
     tot_s = frame_number // nom_fps
@@ -919,12 +925,17 @@ def cmd_unpack(args):
                 if seg_ord > 0:
                     # Reject stale leftover `.C01..C99` files from an earlier Pure-RAM battery session!
                     exp_first = start_tc_frame + unpacked_count
+                    seg_stride = int(seg_hdr.get("pitch_bytes", 0)) or int(seg_hdr.get("width", 0))
                     if (
-                        int(seg_hdr.get("segment_index", -1)) != seg_ord
+                        int(seg_hdr.get("enc_type", 2)) != 2
+                        or int(seg_hdr.get("segment_index", -1)) != seg_ord
                         or int(seg_hdr.get("first_frame_idx", -1)) != exp_first
                         or int(seg_hdr.get("width", 0)) != width
                         or int(seg_hdr.get("height", 0)) != height
                         or int(seg_hdr.get("frame_bytes", 0)) != slot_bytes
+                        or seg_stride != src_stride
+                        or int(seg_hdr.get("crop_x_px", 0)) != crop_x
+                        or int(seg_hdr.get("crop_y_lines", 0)) != crop_y
                         or int(seg_hdr.get("iso", 0)) != iso
                         or int(seg_hdr.get("shutter_den", 0)) != shutter_den
                     ):

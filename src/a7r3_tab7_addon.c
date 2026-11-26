@@ -676,6 +676,17 @@ A7R3Status a7r3_tab7_addon_resolve_camera_fsys(A7R3InfraFsysSymtab *out_syms) {
     return A7R3_OK;
 }
 
+/* `O_SYNC` `/dev/mem` Device-memory safe header verifier: reads magic & `ring_ctrl_pa`
+ * strictly via aligned 32-bit `volatile uint32_t` loads (guaranteed zero `LDRD` coalescing!). */
+static bool tab7_cave_hdr_magic_matches(const void *page) {
+    if (!page) return false;
+    const volatile uint32_t *w = (const volatile uint32_t *)page;
+    uint32_t lo = w[0];
+    uint32_t hi = w[1];
+    return (lo == (uint32_t)(A7R3_CAVE_HEADER_MAGIC & 0xFFFFFFFFULL) &&
+            hi == (uint32_t)(A7R3_CAVE_HEADER_MAGIC >> 32U));
+}
+
 A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
     if (!addon) {
         return A7R3_ERR_INVALID_ARG;
@@ -698,9 +709,9 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
         return A7R3_ERR_IO_OPEN;
     }
 
-    const A7R3CaveResidentHeader *hdr = (const A7R3CaveResidentHeader *)page;
-    if (hdr->magic != A7R3_CAVE_HEADER_MAGIC ||
-        hdr->ring_ctrl_pa != (uint32_t)A7R3_AVCAM_PA_RING_CTRL) {
+    const volatile uint32_t *hdr_words = (const volatile uint32_t *)page;
+    if (!tab7_cave_hdr_magic_matches(page) ||
+        hdr_words[4] != (uint32_t)A7R3_AVCAM_PA_RING_CTRL) {
         (void)munmap(page, (size_t)A7R3_PAGE_ALIGN_BYTES);
         (void)close(fd);
         return A7R3_ERR_FW_MISMATCH;
@@ -783,7 +794,7 @@ A7R3Status a7r3_bringup_stage0_readonly_probe(const A7R3InfraFsysSymtab *fsys_sy
     }
 
     if (optional_cave_page_ro != NULL && out_report != NULL) {
-        const uint8_t *b = (const uint8_t *)optional_cave_page_ro;
+        const volatile uint8_t *b = (const volatile uint8_t *)optional_cave_page_ro;
         bool all_zero = true;
         for (uint32_t i = 0U; i < 64U; ++i) {
             if (b[i] != 0U) {
@@ -791,9 +802,8 @@ A7R3Status a7r3_bringup_stage0_readonly_probe(const A7R3InfraFsysSymtab *fsys_sy
                 break;
             }
         }
-        const A7R3CaveResidentHeader *ch = (const A7R3CaveResidentHeader *)optional_cave_page_ro;
         out_report->cave_is_clean_zero = all_zero ? 1U : 0U;
-        out_report->cave_magic_present = (ch->magic == A7R3_CAVE_HEADER_MAGIC) ? 1U : 0U;
+        out_report->cave_magic_present = tab7_cave_hdr_magic_matches(optional_cave_page_ro) ? 1U : 0U;
     }
     return A7R3_OK;
 }
@@ -903,6 +913,10 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
         }
         uint32_t prod_st = TAB7_LOAD_ACQ(&addon->ctrl->state);
         if (prod_st == (uint32_t)A7R3_REC_QUARANTINED || prod_st == (uint32_t)A7R3_REC_ERROR) {
+            if (TAB7_LOAD_ACQ(&addon->ctrl->host_cmd) == (uint32_t)A7R3_CMD_START_REC) {
+                TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_NONE);
+            }
+            TAB7_STORE_REL(&addon->rec_requested, 0U);
             return A7R3_ERR_HW_START;
         }
         /* CRITICAL: Check `prod_st == RUNNING` AND `clip_index != prev_clip_idx` so:
@@ -923,9 +937,16 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
         ++waited;
     }
 
-    /* Request clean stop and wait for tail drain + `DmmFree` (`state == ARMED`) */
+    /* Request clean stop (clearing `rec_requested` if `LIRO` never started) and wait for tail drain */
+    uint32_t pre_stop_st = TAB7_LOAD_ACQ(&addon->ctrl->state);
+    if (pre_stop_st != (uint32_t)A7R3_REC_RUNNING &&
+        pre_stop_st != (uint32_t)A7R3_REC_STARTING &&
+        TAB7_LOAD_ACQ(&addon->clip_open) == 0U) {
+        TAB7_STORE_REL(&addon->rec_requested, 0U);
+    }
     TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
-    while (waited < timeout_ms * 2U) {
+    uint32_t stop_waited = 0U;
+    while (stop_waited < timeout_ms) {
         if (!has_bg_worker) {
             (void)a7r3_tab7_addon_worker_step(addon, NULL);
         }
@@ -939,7 +960,7 @@ A7R3Status a7r3_bringup_stage3_short_clip(A7R3Tab7Addon *addon,
             break;
         }
         tab7_sleep_1ms();
-        ++waited;
+        ++stop_waited;
     }
 
     if (out_report) {
@@ -1133,7 +1154,7 @@ bool a7r3_is_im_elf_proc_identity(const char *cmdline_buf,
 
 #if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD)
 static bool tab7_is_running_inside_im_elf(void) {
-    char cmdline[64];
+    char cmdline[128];
     char comm[16];
     tab7_memzero(cmdline, sizeof(cmdline));
     tab7_memzero(comm, sizeof(comm));

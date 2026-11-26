@@ -134,6 +134,7 @@ class CameraStudioEngine:
         self.lock = threading.Lock()
         self.running = False
         self.scene_version = 1
+        self.wav_sync = 1
         self.last_cinemadng_path = ""
         self.last_unpack_summary = ""
 
@@ -208,9 +209,10 @@ class CameraStudioEngine:
             enabled = int(cfg.get("enabled", 1 if t.state != 0 else 0))
             preset_id = int(cfg.get("preset_id", t.preset_id))
             ring_frames = int(cfg.get("ring_frames", t.ring_frames))
-            wav_sync = int(cfg.get("wav_sync", 1))
+            wav_sync = int(cfg.get("wav_sync", self.wav_sync))
+            self.wav_sync = 1 if wav_sync else 0
             sd_speed = float(cfg.get("sd_speed_mb_s", t.sd_speed_mb_s))
-            self.lib.a7r3_studio_configure(enabled, preset_id, ring_frames, wav_sync, sd_speed)
+            self.lib.a7r3_studio_configure(enabled, preset_id, ring_frames, self.wav_sync, sd_speed)
 
     def rec_toggle(self) -> int:
         with self.lock:
@@ -378,6 +380,19 @@ def run_self_test(donor_arw: Path = None) -> int:
         res = eng.unpack_latest_clip()
         assert res["ok"], f"Unpack failed: {res}"
         print(f"  [PASS] Scene: {tel1['scene_name']} -> {res['summary']}")
+
+        # Test wav_sync=0 persists across partial configure updates (e.g. changing SD speed only!)
+        eng.configure({"wav_sync": 0})
+        eng.configure({"sd_speed_mb_s": 150.0})
+        assert eng.wav_sync == 0, "Partial configure() must preserve wav_sync=0!"
+        assert eng.rec_toggle() == 0
+        for _ in range(8):
+            eng.step_once()
+        assert eng.rec_toggle() == 0
+        tel_nowav = eng.get_telemetry_dict()
+        assert tel_nowav["last_wav_path"] == "" and tel_nowav["wav_samples"] == 0, (
+            f"Expected wav_sync=0 to suppress WAV creation: {tel_nowav}"
+        )
 
         # Test slow SD card (35 MB/s) overflow protection on 32-frame ring
         eng.configure({"enabled": 1, "preset_id": 0, "ring_frames": 32, "wav_sync": 1, "sd_speed_mb_s": 35.0})

@@ -1251,7 +1251,16 @@ void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ct
             liro_ctx->start_cmd_latched = true;
             A7R3CrawPresetId req_p = (A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->req_preset_id);
             uint32_t req_rf        = V310_LOAD_ACQ(&ctrl->req_ring_frames);
-            (void)a7r3_liro_producer_start(liro_ctx, ctrl, req_p, req_rf);
+            A7R3Status start_rc    = a7r3_liro_producer_start(liro_ctx, ctrl, req_p, req_rf);
+            if (start_rc != A7R3_OK) {
+                uint32_t post_st = V310_LOAD_ACQ(&ctrl->state);
+                if (post_st != (uint32_t)A7R3_REC_ERROR &&
+                    post_st != (uint32_t)A7R3_REC_QUARANTINED) {
+                    V310_STORE_REL(&ctrl->last_hw_err, (int32_t)start_rc);
+                    V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_ERROR);
+                    v310_sync_producer_cacheline(ctrl);
+                }
+            }
         }
     }
 }
@@ -2496,21 +2505,8 @@ static void r3v310_file_close(void *ctx, int fd) {
     tc->open_handles[fd] = NULL;
 }
 
-A7R3Status a7r3_r3v310_bind_platform(A7R3PlatformOps *out_ops,
-                                     A7R3R3V310TargetCtx *target_ctx,
-                                     void *camaif_port5_this,
-                                     const A7R3InfraFsysSymtab *fsys_syms) {
-    if (!out_ops || !target_ctx) {
-        return A7R3_ERR_INVALID_ARG;
-    }
+static void r3v310_fill_platform_ops(A7R3PlatformOps *out_ops, A7R3R3V310TargetCtx *target_ctx) {
     v310_memzero(out_ops, sizeof(*out_ops));
-    v310_memzero(target_ctx, sizeof(*target_ctx));
-
-    target_ctx->camaif_port5_this = camaif_port5_this;
-    if (fsys_syms) {
-        target_ctx->fsys = *fsys_syms;
-    }
-
     out_ops->user_ctx           = target_ctx;
     out_ops->alloc_ring_uc      = r3v310_alloc_ring_uc;
     out_ops->free_ring_uc       = r3v310_free_ring_uc;
@@ -2525,20 +2521,37 @@ A7R3Status a7r3_r3v310_bind_platform(A7R3PlatformOps *out_ops,
     out_ops->file_write_stream  = r3v310_file_write_stream;
     out_ops->file_pwrite_header = r3v310_file_pwrite_header;
     out_ops->file_close         = r3v310_file_close;
+}
+
+A7R3Status a7r3_r3v310_bind_platform(A7R3PlatformOps *out_ops,
+                                     A7R3R3V310TargetCtx *target_ctx,
+                                     void *camaif_port5_this,
+                                     const A7R3InfraFsysSymtab *fsys_syms) {
+    if (!out_ops || !target_ctx) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    v310_memzero(target_ctx, sizeof(*target_ctx));
+    target_ctx->camaif_port5_this = camaif_port5_this;
+    if (fsys_syms) {
+        target_ctx->fsys = *fsys_syms;
+    }
+    r3v310_fill_platform_ops(out_ops, target_ctx);
     return A7R3_OK;
 }
 
 A7R3Status a7r3_r3v310_cave_boot_init(void *camaif_port5_this,
                                       const A7R3InfraFsysSymtab *fsys_syms) {
+    /* CRITICAL: NEVER swallow `A7R3_ERR_FW_MISMATCH` / `A7R3_ERR_INVALID_ARG`, and NEVER
+     * zero `g_a7r3_cave_ctx` after `a7r3_liro_producer_init` resolved `0x641FDC3C`! */
     A7R3Status st = a7r3_liro_producer_init(&g_a7r3_cave_ctx, camaif_port5_this);
-    if (st != A7R3_OK && camaif_port5_this != NULL) {
-        return st;
-    }
-    A7R3PlatformOps ops;
-    st = a7r3_r3v310_bind_platform(&ops, &g_a7r3_cave_ctx, camaif_port5_this, fsys_syms);
     if (st != A7R3_OK) {
         return st;
     }
+    if (fsys_syms) {
+        g_a7r3_cave_ctx.fsys = *fsys_syms;
+    }
+    A7R3PlatformOps ops;
+    r3v310_fill_platform_ops(&ops, &g_a7r3_cave_ctx);
     return a7r3_craw_recorder_init(&g_a7r3_cave_recorder, &ops, A7R3_FSYS_SLOT1_MOUNT);
 }
 

@@ -330,7 +330,18 @@ def parse_elf32_rel_obj(path: Path) -> ParsedObj:
     return obj
 
 
-def _patch_thumb2_movw_movt(buf: bytearray, off: int, S: int, is_movt: bool) -> None:
+def _arm_sym_addr_t(S: int, st_type: int) -> tuple[int, int]:
+    """ARM IHI 0044F: Bit 0 of S is Thumb bit T ONLY when the target is STT_FUNC!
+    Data / `.rodata.str1.1` (`STT_OBJECT` / `STT_SECTION` / `STT_NOTYPE`) symbols
+    frequently live at odd byte VMAs and MUST keep T = 0 and exact unmasked S."""
+    if st_type == STT_FUNC and (S & 1):
+        return (S & ~1), 1
+    return S, 0
+
+
+def _patch_thumb2_movw_movt(
+    buf: bytearray, off: int, S: int, st_type: int, is_movt: bool
+) -> None:
     hw1, hw2 = struct.unpack_from("<HH", buf, off)
     imm4 = hw1 & 0xF
     i_bit = (hw1 >> 10) & 1
@@ -339,8 +350,13 @@ def _patch_thumb2_movw_movt(buf: bytearray, off: int, S: int, is_movt: bool) -> 
     addend = (imm4 << 12) | (i_bit << 11) | (imm3 << 8) | imm8
     if addend & 0x8000:
         addend -= 0x10000
-    full = (S + addend) & 0xFFFFFFFF
-    val16 = ((full >> 16) & 0xFFFF) if is_movt else (full & 0xFFFF)
+    s_base, t_bit = _arm_sym_addr_t(S, st_type)
+    if is_movt:
+        full = (s_base + addend) & 0xFFFFFFFF
+        val16 = (full >> 16) & 0xFFFF
+    else:
+        full = ((s_base + addend) | t_bit) & 0xFFFFFFFF
+        val16 = full & 0xFFFF
     new_hw1 = (hw1 & 0xFBF0) | (((val16 >> 11) & 1) << 10) | ((val16 >> 12) & 0xF)
     new_hw2 = (hw2 & 0x8F00) | (((val16 >> 8) & 0x7) << 12) | (val16 & 0xFF)
     struct.pack_into("<HH", buf, off, new_hw1, new_hw2)
@@ -502,22 +518,20 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
             if not tsec.kept or rel.r_type in (R_ARM_NONE, R_ARM_PREL31):
                 continue
             P = tsec.out_vma + rel.r_offset
-            S, _st_type = resolve_sym(o, rel.sym_idx)
+            S, st_type = resolve_sym(o, rel.sym_idx)
+            s_base, t_bit = _arm_sym_addr_t(S, st_type)
             if rel.r_type in (R_ARM_ABS32, R_ARM_TARGET1):
                 addend = struct.unpack_from("<i", tsec.data, rel.r_offset)[0]
-                # Preserve bit 0 (Thumb bit) if S is a Thumb function!
-                t_bit = S & 1
-                val = (((S & ~1) + addend) | t_bit) & 0xFFFFFFFF
+                val = ((s_base + addend) | t_bit) & 0xFFFFFFFF
                 struct.pack_into("<I", tsec.data, rel.r_offset, val)
             elif rel.r_type == R_ARM_REL32:
                 addend = struct.unpack_from("<i", tsec.data, rel.r_offset)[0]
-                t_bit = S & 1
-                val = ((((S & ~1) + addend) | t_bit) - P) & 0xFFFFFFFF
+                val = (((s_base + addend) | t_bit) - P) & 0xFFFFFFFF
                 struct.pack_into("<I", tsec.data, rel.r_offset, val)
             elif rel.r_type == R_ARM_THM_MOVW_ABS_NC:
-                _patch_thumb2_movw_movt(tsec.data, rel.r_offset, S, is_movt=False)
+                _patch_thumb2_movw_movt(tsec.data, rel.r_offset, S, st_type, is_movt=False)
             elif rel.r_type == R_ARM_THM_MOVT_ABS:
-                _patch_thumb2_movw_movt(tsec.data, rel.r_offset, S & ~1, is_movt=True)
+                _patch_thumb2_movw_movt(tsec.data, rel.r_offset, S, st_type, is_movt=True)
             elif rel.r_type in (R_ARM_THM_CALL, R_ARM_THM_JUMP24):
                 _patch_thumb2_branch24(tsec.data, rel.r_offset, P, S, rel.r_type)
             else:
@@ -954,31 +968,34 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
                 struct.pack_into("<I", tsec.data, rel.r_offset, val)
                 continue
 
-            # Resolve target symbol VMA (internal or PLT)
+            # Resolve target symbol VMA & st_type (internal or PLT)
             if sym.st_shndx == SHN_UNDEF:
                 if sym.name in def_globals:
                     S = def_globals[sym.name][0]
+                    st_type = def_globals[sym.name][2]
                 elif sym.name in plt_thumb_entry:
                     S = plt_thumb_entry[sym.name]
+                    st_type = STT_FUNC
                 else:
                     raise ValueError(f"Unresolved symbol {sym.name}")
             elif sym.st_type == STT_SECTION:
                 osec = o.sections[sym.st_shndx]
                 S = osec.out_vma
+                st_type = STT_SECTION
             else:
                 S = o.sections[sym.st_shndx].out_vma + sym.st_value
+                st_type = sym.st_type
 
+            s_base, t_bit = _arm_sym_addr_t(S, st_type)
             if rel.r_type in (R_ARM_ABS32, R_ARM_TARGET1):
                 assert P >= load1_vma, f"TEXTREL forbidden: R_ARM_ABS32 at {hex(P)} in R-X segment!"
                 addend = struct.unpack_from("<i", tsec.data, rel.r_offset)[0]
-                t_bit = S & 1
-                val = (((S & ~1) + addend) | t_bit) & 0xFFFFFFFF
+                val = ((s_base + addend) | t_bit) & 0xFFFFFFFF
                 struct.pack_into("<I", tsec.data, rel.r_offset, val)
                 rel_dyn_entries.append(struct.pack("<II", P, R_ARM_RELATIVE))
             elif rel.r_type == R_ARM_REL32:
                 addend = struct.unpack_from("<i", tsec.data, rel.r_offset)[0]
-                t_bit = S & 1
-                val = ((((S & ~1) + addend) | t_bit) - P) & 0xFFFFFFFF
+                val = (((s_base + addend) | t_bit) - P) & 0xFFFFFFFF
                 struct.pack_into("<I", tsec.data, rel.r_offset, val)
             elif rel.r_type in (R_ARM_THM_CALL, R_ARM_THM_JUMP24):
                 _patch_thumb2_branch24(tsec.data, rel.r_offset, P, S, rel.r_type)
@@ -1132,7 +1149,7 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
         (".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, dynamic_vma, dyn_foff, len(dyn_buf), 3, 0, 4, 8),
         (".got", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, got_vma, got_foff, len(got_buf), 0, 0, 4, 4),
         (".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data_vma, vma_to_foff1(data_vma), (load1_vma + load1_filesz) - data_vma, 0, 0, 16, 0),
-        (".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, bss_vma, load1_foff + load1_filesz, load1_memsz - load1_filesz, 0, 0, 16, 0),
+        (".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, bss_vma, load1_foff + load1_filesz, (load1_vma + load1_memsz) - bss_vma, 0, 0, 16, 0),
     ]
     sh_name_offs = [shstr.add(s[0]) for s in sh_specs]
     nm_symtab = shstr.add(".symtab")
@@ -1335,6 +1352,19 @@ def run_self_test() -> int:
     assert bad and val == 3
     assert scrub_elf32_dt_relcount(buf) == 1
     assert not inspect_elf32_dt_relcount(bytes(buf))[0]
+
+    # 1b. Verify ARM IHI 0044F odd-addressed `.rodata.str1.1` (`STT_SECTION`/`STT_OBJECT`) relocations
+    #     NEVER misinterpret bit 0 as a Thumb function bit (regression guard against off-by-1 string bugs!)
+    sb_sec, t_sec = _arm_sym_addr_t(0x6979, STT_SECTION)
+    assert (sb_sec, t_sec) == (0x6979, 0) and (((sb_sec + 63) | t_sec) & 0xFFFFFFFF) == 0x69B8
+    sb_fn, t_fn = _arm_sym_addr_t(0x647F1001, STT_FUNC)
+    assert (sb_fn, t_fn) == (0x647F1000, 1) and (((sb_fn + 0) | t_fn) & 0xFFFFFFFF) == 0x647F1001
+    # Verify MOVT carry across 64KB boundary for odd data symbol `0x647EFFFF + 1 -> 0x647F0000`
+    movt_insn = bytearray(struct.pack("<HH", 0xF2C0, 0x0001))  # movt r0, #1 (addend = +1)
+    _patch_thumb2_movw_movt(movt_insn, 0, 0x647EFFFF, STT_OBJECT, is_movt=True)
+    hw1, hw2 = struct.unpack_from("<HH", movt_insn, 0)
+    imm16_out = ((hw1 & 0xF) << 12) | (((hw1 >> 10) & 1) << 11) | (((hw2 >> 12) & 0x7) << 8) | (hw2 & 0xFF)
+    assert imm16_out == 0x647F, f"MOVT odd-data carry failed: got {hex(imm16_out)}"
 
     # 2. Build actual production camera artifacts into `build/` and verify with `llvm-objdump`!
     return build_full_artifacts(BUILD_DIR, quiet=False)

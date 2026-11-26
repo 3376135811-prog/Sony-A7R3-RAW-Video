@@ -250,18 +250,91 @@ def verify_built_artifacts(build_dir: Path) -> None:
             idx = chains[idx]
         assert found, f"SysV DT_HASH failed to resolve '{exp_nm}'!"
 
-    # Verify every `.rel.dyn` relocation target lies strictly inside writable PT_LOAD[1]!
+    # Verify every `.rel.dyn` relocation target lies strictly inside writable PT_LOAD[1] AND
+    # audit EVERY relocated `.rodata` string pointer (proving zero odd-VMA off-by-1 NUL corruption!)
     load1_vaddr, load1_filesz = loads[1][1], loads[1][2]
     reldyn_foff = v2f(tmap[DT_REL])
+    e_shoff_s, _ef_s, _ehs_s, _eps_s, _epn_s, e_shentsize_s, e_shnum_s, e_shstrndx_s = struct.unpack_from(
+        "<IIHHHHHH", so_raw, 32
+    )
+    so_shdrs = [
+        struct.unpack_from("<10I", so_raw, e_shoff_s + i * e_shentsize_s) for i in range(e_shnum_s)
+    ]
+    shstr_s = so_raw[so_shdrs[e_shstrndx_s][4] : so_shdrs[e_shstrndx_s][4] + so_shdrs[e_shstrndx_s][5]]
+    so_sec_map = {_read_cstr(shstr_s, sh[0]): sh for sh in so_shdrs}
+    so_ro_lo = so_sec_map[".rodata"][3]
+    so_ro_hi = so_ro_lo + so_sec_map[".rodata"][5]
+    so_rel_strings: set[str] = set()
     for pos in range(reldyn_foff, reldyn_foff + tmap[DT_RELSZ], 8):
-        r_off, _r_info = struct.unpack_from("<II", so_raw, pos)
+        r_off, r_info = struct.unpack_from("<II", so_raw, pos)
         assert load1_vaddr <= r_off <= load1_vaddr + load1_filesz - 4, (
             f".rel.dyn target {hex(r_off)} outside writable PT_LOAD[1]!"
         )
+        if (r_info & 0xFF) == 23:  # R_ARM_RELATIVE
+            target_vma = struct.unpack_from("<I", so_raw, v2f(r_off))[0]
+            if so_ro_lo <= target_vma < so_ro_hi:
+                s_val = _read_cstr(so_raw, v2f(target_vma))
+                assert len(s_val) > 0, (
+                    f"FATAL: Off-by-1 NUL-shifted .rodata string pointer at {hex(r_off)} -> {hex(target_vma)} in {so_path.name}!"
+                )
+                so_rel_strings.add(s_val)
+
+    for req_str in (
+        "/dev/mmca1",
+        "/dev/mmca",
+        "/dev/mmcb1",
+        "/dev/mmcb",
+        "Pure-RAM RAW Video",
+        "cRAW Enable",
+        "cRAW Preset",
+        "DMM Ring",
+        "48kHz WAV",
+        "2.6K 16:9 23.98p",
+        "64f (249 MiB)",
+    ):
+        assert req_str in so_rel_strings, (
+            f"Missing or corrupted relocated string {req_str!r} in {so_path.name}!"
+        )
+
+    # Also verify relocated `.rodata` string pointers in `a7r3_liro_cave_v310.elf`!
+    cave_elf_path = build_dir / "a7r3_liro_cave_v310.elf"
+    if cave_elf_path.is_file():
+        ce = cave_elf_path.read_bytes()
+        ce_shoff, _cef, _cehs, _ceps, _cepn, ce_shent, ce_shnum, ce_shstr = struct.unpack_from(
+            "<IIHHHHHH", ce, 32
+        )
+        ce_shdrs = [struct.unpack_from("<10I", ce, ce_shoff + i * ce_shent) for i in range(ce_shnum)]
+        ce_shstr_b = ce[ce_shdrs[ce_shstr][4] : ce_shdrs[ce_shstr][4] + ce_shdrs[ce_shstr][5]]
+        ce_sec = {_read_cstr(ce_shstr_b, sh[0]): sh for sh in ce_shdrs}
+        cro_vma, cro_off, cro_sz = ce_sec[".rodata"][3], ce_sec[".rodata"][4], ce_sec[".rodata"][5]
+        cave_rel_strings: set[str] = set()
+        for i in range(0, cro_sz - 3, 4):
+            w = struct.unpack_from("<I", ce, cro_off + i)[0]
+            if cro_vma <= w < cro_vma + cro_sz:
+                s_val = _read_cstr(ce, cro_off + (w - cro_vma))
+                assert len(s_val) > 0, (
+                    f"FATAL: Off-by-1 NUL-shifted .rodata string pointer at {hex(cro_vma + i)} -> {hex(w)} in {cave_elf_path.name}!"
+                )
+                cave_rel_strings.add(s_val)
+        for req_str in (
+            "/dev/mmca1",
+            "/dev/mmca",
+            "/dev/mmcb1",
+            "/dev/mmcb",
+            "2.6K 16:9 23.98p",
+            "2.6K 16:9 25.00p",
+            "2.6K Scope 59.94p",
+            "3.7K Scope 23.98p",
+            "3.2K 16:9 23.98p",
+            "2.5K HFR 119.88p",
+        ):
+            assert req_str in cave_rel_strings, (
+                f"Missing or corrupted relocated string {req_str!r} in {cave_elf_path.name}!"
+            )
 
     print(
         f"  [PASS] Artifact Audit: {cave_bin_path.name} ({len(cave_raw):,} B) & "
-        f"{so_path.name} ({len(so_raw):,} B, {len(defs)} exports, DT_RELCOUNT=0, contiguous REL)"
+        f"{so_path.name} ({len(so_raw):,} B, {len(defs)} exports, DT_RELCOUNT=0, contiguous REL, strings exact)"
     )
 
 

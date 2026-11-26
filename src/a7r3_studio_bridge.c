@@ -573,6 +573,8 @@ int a7r3_studio_init(const char *out_dir) {
     g_studio.ops.file_close         = studio_file_close;
 
     if (a7r3_craw_recorder_init(&g_studio.rec, &g_studio.ops, out_dir) != A7R3_OK) {
+        free(g_studio.lpcm_ring);
+        g_studio.lpcm_ring = NULL;
         return -1;
     }
     a7r3_craw_attach_lpcm_ring(&g_studio.rec, 0x19000000UL,

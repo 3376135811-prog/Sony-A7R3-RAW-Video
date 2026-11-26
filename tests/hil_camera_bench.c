@@ -3091,6 +3091,114 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 24: DDR1 WriteLpcm0 PA guard + av-cam VMA bounds + Zero-Flash traversal + tail rollover salvage\n");
 
+    /* --- Test 25: Cave Boot-Init Context Preservation + Tick Start-Error Unlock + O_SYNC Magic & Long Cmdline --- */
+    {
+        extern A7R3R3V310TargetCtx g_a7r3_cave_ctx;
+
+        /* 25.1: `a7r3_r3v310_cave_boot_init(NULL, NULL)` MUST NOT swallow `A7R3_ERR_INVALID_ARG`!
+         *       And when initialized with valid `camaif_port5_this`, MUST preserve `camaif_port5_this`
+         *       AND custom `liro_syms` (never wiping `g_a7r3_cave_ctx` back to zero)! */
+        if (a7r3_r3v310_cave_boot_init(NULL, NULL) != A7R3_ERR_INVALID_ARG) {
+            fprintf(stderr, "FAIL: Test 25.1 cave_boot_init(NULL, NULL) swallowed error!\n");
+            return 1;
+        }
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        const uint32_t kPool160M_25  = 160U * 1024U * 1024U;
+        uint8_t *backing25           = (uint8_t *)calloc(1U, kPool160M_25);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_25;
+        g_mock_liro.pool_backing     = backing25;
+
+        (void)a7r3_liro_producer_bind_symtab(&g_a7r3_cave_ctx, &liro_syms);
+        if (a7r3_r3v310_cave_boot_init(&sim_camaif, &fsys_t13) != A7R3_OK ||
+            g_a7r3_cave_ctx.camaif_port5_this != (void *)&sim_camaif ||
+            !g_a7r3_cave_ctx.has_custom_liro_syms ||
+            g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_ARMED) {
+            fprintf(stderr, "FAIL: Test 25.1 cave_boot_init wiped camaif_port5_this or liro_syms!\n");
+            free(backing25);
+            return 1;
+        }
+        /* Prove `a7r3_r3v310_cave_periodic_tick` can actually start & stop DMA after `cave_boot_init`! */
+        g_a7r3_shared_ring_ctrl.req_preset_id   = (uint32_t)A7R3_PRESET_26K_16_9_24P;
+        g_a7r3_shared_ring_ctrl.req_ring_frames = 32U;
+        g_a7r3_shared_ring_ctrl.host_cmd        = (uint32_t)A7R3_CMD_START_REC;
+        a7r3_r3v310_cave_periodic_tick();
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_RUNNING || !g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 25.1 cave_periodic_tick failed to start after cave_boot_init (st=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.state);
+            free(backing25);
+            return 1;
+        }
+        g_a7r3_shared_ring_ctrl.host_cmd = (uint32_t)A7R3_CMD_STOP_REC;
+        a7r3_r3v310_cave_periodic_tick();
+        a7r3_r3v310_cave_periodic_tick();
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_ARMED || g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 25.1 cave_periodic_tick failed to stop/free DMM!\n");
+            free(backing25);
+            return 1;
+        }
+
+        /* 25.2: Corrupt `req_preset_id = 99` during `CMD_START_REC`: `a7r3_liro_producer_tick` MUST
+         *       publish `A7R3_REC_ERROR` + `last_hw_err == A7R3_ERR_INVALID_ARG` so `im.elf` worker_step
+         *       clears `rec_requested = 0` and unlocks Tab 7 (zero UI lockout)! */
+        A7R3Tab7Addon addon25;
+        (void)a7r3_tab7_addon_init(&addon25, &g_a7r3_shared_ring_ctrl, &fsys_t13, NULL, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_tab7_set_value(&addon25, A7R3_TAB7_PROC_ENABLE, 1);
+        (void)a7r3_tab7_on_movie_rec_button(&addon25, NULL);
+        g_a7r3_shared_ring_ctrl.req_preset_id = 99U; /* Simulate corrupt/out-of-range preset */
+        a7r3_r3v310_cave_periodic_tick();
+        A7R3Status w25 = a7r3_tab7_addon_worker_step(&addon25, NULL);
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_ERROR ||
+            g_a7r3_shared_ring_ctrl.last_hw_err != (int32_t)A7R3_ERR_INVALID_ARG ||
+            w25 != A7R3_ERR_HW_START || addon25.rec_requested != 0U ||
+            a7r3_tab7_is_grayout(&addon25, A7R3_TAB7_PROC_PRESET) != 0) {
+            fprintf(stderr, "FAIL: Test 25.2 corrupt req_preset_id caused UI lockout (st=%u err=%d w=%d req=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.state, g_a7r3_shared_ring_ctrl.last_hw_err, (int)w25, addon25.rec_requested);
+            free(backing25);
+            return 1;
+        }
+
+        /* 25.3: Stage 3 immediate `REC_ERROR` cleanup (`rec_requested == 0`, `CMD_START_REC` cleared) */
+        A7R3BringupStageReport rep25_3;
+        g_a7r3_shared_ring_ctrl.state = (uint32_t)A7R3_REC_ERROR;
+        A7R3Status s25_3 = a7r3_bringup_stage3_short_clip(&addon25, 4U, 20U, &rep25_3);
+        if (s25_3 != A7R3_ERR_HW_START || addon25.rec_requested != 0U ||
+            g_a7r3_shared_ring_ctrl.host_cmd == (uint32_t)A7R3_CMD_START_REC) {
+            fprintf(stderr, "FAIL: Test 25.3 Stage 3 error path left addon locked (st=%d req=%u cmd=%u)!\n",
+                    (int)s25_3, addon25.rec_requested, g_a7r3_shared_ring_ctrl.host_cmd);
+            free(backing25);
+            return 1;
+        }
+
+        /* 25.4: Split-word `O_SYNC`-safe magic probe (lo/hi bit-flip rejection) + >64B `cmdline` identity */
+        A7R3CaveResidentHeader good_hdr = g_a7r3_cave_header;
+        A7R3CaveResidentHeader bad_lo   = good_hdr;
+        A7R3CaveResidentHeader bad_hi   = good_hdr;
+        bad_lo.magic ^= 1ULL;
+        bad_hi.magic ^= (1ULL << 32U);
+        A7R3BringupStageReport rp_ok, rp_lo, rp_hi;
+        if (a7r3_bringup_stage0_readonly_probe(&fsys_t13, &good_hdr, &rp_ok) != A7R3_OK ||
+            a7r3_bringup_stage0_readonly_probe(&fsys_t13, &bad_lo,   &rp_lo) != A7R3_OK ||
+            a7r3_bringup_stage0_readonly_probe(&fsys_t13, &bad_hi,   &rp_hi) != A7R3_OK ||
+            rp_ok.cave_magic_present != 1U || rp_lo.cave_magic_present != 0U || rp_hi.cave_magic_present != 0U) {
+            fprintf(stderr, "FAIL: Test 25.4 split-word cave magic probe failed!\n");
+            free(backing25);
+            return 1;
+        }
+        const char *long_im   = "/usr/local/sony/camera/application/embedded/runtime/bin/im.elf";
+        const char *long_fake = "/usr/local/sony/camera/application/embedded/runtime/bin/im.elf.bak";
+        if (!a7r3_is_im_elf_proc_identity(long_im, strlen(long_im) + 1U, "worker") ||
+            a7r3_is_im_elf_proc_identity(long_fake, strlen(long_fake) + 1U, "im.elf")) {
+            fprintf(stderr, "FAIL: Test 25.4 >64B cmdline identity check failed!\n");
+            free(backing25);
+            return 1;
+        }
+
+        (void)a7r3_liro_producer_bind_symtab(&g_a7r3_cave_ctx, NULL);
+        free(backing25);
+    }
+    printf("  [PASS] Test 25: cave_boot_init context preservation + tick error unlock + O_SYNC magic & >64B cmdline\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 18; ++ci) {
