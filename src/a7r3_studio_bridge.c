@@ -666,8 +666,9 @@ int a7r3_studio_load_arw(const char *arw_path) {
     }
     free(hdr);
 
-    if (comp != 32767U || w < 3680U || w > 16384U || (w % 32U) != 0U ||
+    if (comp != 32767U || w < A7R3_CRAW_WIDTH || w > 16384U || (w % 32U) != 0U ||
         h < 1536U || h > 16384U || (h % 2U) != 0U ||
+        soff > 0x7FFFFFFFUL ||
         slen < w * h || slen > (256UL * 1024UL * 1024UL)) {
         fclose(fp);
         return -6;
@@ -749,10 +750,11 @@ int a7r3_studio_rec_toggle(void) {
     if (!g_initialized) return -1;
     uint32_t st = g_studio.rec.ctrl.state;
     if (st == (uint32_t)A7R3_REC_RUNNING) {
+        const bool had_wav = (g_studio.rec.wav_fd >= 0);
         int rc = (int)a7r3_craw_on_rec_stop(&g_studio.rec);
         snprintf(g_studio.last_craw_path, sizeof(g_studio.last_craw_path), "%s", g_studio.rec.craw_path);
         snprintf(g_studio.last_wav_path,  sizeof(g_studio.last_wav_path),  "%s",
-                 g_studio.rec.cam_meta.record_wav_sync ? g_studio.rec.wav_path : "");
+                 had_wav ? g_studio.rec.wav_path : "");
         return rc;
     }
     if (st == (uint32_t)A7R3_REC_IDLE || st == (uint32_t)A7R3_REC_ERROR) {
@@ -770,7 +772,7 @@ int a7r3_studio_rec_toggle(void) {
     if (rc == 0) {
         snprintf(g_studio.last_craw_path, sizeof(g_studio.last_craw_path), "%s", g_studio.rec.craw_path);
         snprintf(g_studio.last_wav_path,  sizeof(g_studio.last_wav_path),  "%s",
-                 g_studio.rec.cam_meta.record_wav_sync ? g_studio.rec.wav_path : "");
+                 (g_studio.rec.wav_fd >= 0) ? g_studio.rec.wav_path : "");
     }
     return rc;
 }
@@ -943,6 +945,8 @@ void a7r3_studio_get_telemetry(A7R3StudioTelemetry *out) {
     snprintf(out->last_craw_path, sizeof(out->last_craw_path), "%s",
              (out->state == (uint32_t)A7R3_REC_RUNNING) ? g_studio.rec.craw_path : g_studio.last_craw_path);
     snprintf(out->last_wav_path, sizeof(out->last_wav_path), "%s",
-             (out->state == (uint32_t)A7R3_REC_RUNNING) ? g_studio.rec.wav_path : g_studio.last_wav_path);
+             (out->state == (uint32_t)A7R3_REC_RUNNING)
+                 ? ((g_studio.rec.wav_fd >= 0) ? g_studio.rec.wav_path : "")
+                 : g_studio.last_wav_path);
     snprintf(out->scene_name, sizeof(out->scene_name), "%s", g_studio.scene_name);
 }

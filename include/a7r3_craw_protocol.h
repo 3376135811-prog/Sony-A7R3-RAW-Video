@@ -47,8 +47,13 @@ extern "C" {
  *   CRITICAL: Logical ID `0x02B4` (`rec 0x3C2`) is only 12.00 MiB (`0x00C00000` B)!
  *   The real 240.00 MiB (`0x0F000000` B) / 200.00 MiB (`0x0C800000` B) `:uc` logical IDs are
  *   `0x0321`, `0x02BC`, `0x0342`, `0x0336`, `0x036E`, and `0x0372`! */
+#define A7R3_DDR0_PA_MIN               0x00100000UL  /* Above memrsv=1M@0 in `kemco.txt`                  */
+#define A7R3_DDR0_PA_LIMIT             0x40000000UL  /* End of 1 GiB DDR0 (`mem=1G@0` in `kemco.txt`)     */
 #define A7R3_DDR0_UC_PA_BASE           0x18800000UL  /* 632 MiB uncached DDR0 (memrsv=632M@0x18800000:uc) */
 #define A7R3_DDR1_UC_PA_BASE           0x80000000UL  /* 256 MiB uncached DDR1 (14M + 242M@0x80e00000:uc)  */
+#define A7R3_DDR1_UC_PA_LIMIT          0x90000000UL  /* End of 256 MiB DDR1 (`mem=256M@0x80000000@1`)     */
+#define A7R3_LIRO_VA_DDR0_MIN          0x60100000UL  /* Kernel DDR0 linear VA start (< 0x80000000 DDR1!)  */
+#define A7R3_LIRO_VA_DDR0_LIMIT        0x80000000UL  /* Upper bound of non-overlapping DDR0 kernel VA     */
 #define A7R3_DDR1_MAIN_UC_PA_BASE      0x80E00000UL  /* 242 MiB main DDR1 :uc pool                        */
 #define A7R3_DDR1_MAIN_UC_BYTES        0x0F200000UL  /* 253,755,392 B (why 64->32->16f step-down is vital)*/
 #define A7R3_DMM_RAW_POOL_ID           0x0321U       /* 240.00 MiB primary :uc pool (`DmmConfig` rec 0x45C)*/
@@ -134,6 +139,7 @@ extern "C" {
 #define A7R3_VMA_CAMAIF_NOP_SLOT3      0x63CCF015UL  /* slot 3 (+0x0C, 0x709014): `bx lr` no-op                    */
 #define A7R3_VMA_CAMAIF_PREPARE_CTX    0x637966E5UL  /* slot 4 (+0x10, 0x1D06E4): 2-arg Prepare(this, mode_ctx)    */
 #define A7R3_VMA_DFECAMAIF_SETUP       0x6379678DUL  /* 0x1D078C: Full 3-arg DfeCamAif::Setup(this, ctx, ring_cfg) */
+#define A7R3_VMA_DFECORE_LOOKUP_MODEROW 0x63CCED7BUL /* 0x708D7A: `ldr r0,[r0,#4]; bx lr` on `dfe+0x10`            */
 #define A7R3_VMA_CAMAIF_LOOKUP_DESC    0x63CD03F3UL  /* 0x70A3F2: LookupPortDesc(camaif, mode_row) -> [desc+6/+8]  */
 #define A7R3_VMA_BUILD_TRANSFER_RING   0x63CD042BUL  /* 0x70A42A: 10-arg 40B A7R3AifRingWindow calculator          */
 #define A7R3_VMA_AIF_SUBDMA_GET_CUR_PA 0x63CCF1A9UL  /* 0x7091A8: Inner GetCurPa(mmio_base, ch)                    */
@@ -174,8 +180,9 @@ extern "C" {
 #define A7R3_VMA_SEQ_MOVIE_SETPARAM    0x63936DF9UL  /* Sequence_Movie REC setup (0x370DF8) */
 #define A7R3_VMA_CODECA_START_LOG      0x63679A51UL  /* Reads [r6+4]=lpcm_start, [r6+8]=size */
 #define A7R3_VMA_LPCM_GET_MGR          0x63606289UL  /* GetLpcmMgr(1) -> WriteLpcm0 0x641A3514 */
-#define A7R3_VMA_LPCM_WRITE0_INST      0x641A3514UL  /* WriteLpcm0 ([+0x1C]==3, [+0x28]=base, [+0x2C]=sz) */
+#define A7R3_VMA_LPCM_WRITE0_INST      0x641A3514UL  /* WriteLpcm0 ([+0x1C]==3, [+0x28]=PA, [+0x2C]=sz) */
 #define A7R3_VMA_LPCM_QUERY_STATUS     0x63C01B0BUL  /* QueryLpcmStatus(mgr, info104) -> [+0x10]=live WP! */
+#define A7R3_VMA_BUFFMGR_UNPACK_DMM    0x63C060ADUL  /* Unpacks DmmBlock.phys_addr (+0x10) -> info[+0x08] */
 
 /* Instruction-verified writable `.data` / `.got` periodic `LIRO` task slots (`nflasha3.img`):
  *   1. `ProcMsgSendYcPin::Execute` (`vtbl 0x6467B0D0 + 0x08 = 0x6467B0D8` -> `0x63BFE933`):

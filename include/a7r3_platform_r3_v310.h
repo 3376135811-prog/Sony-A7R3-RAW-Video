@@ -256,6 +256,22 @@ A7R3CrawPresetId a7r3_adapt_preset_to_sensor_geom(A7R3CrawPresetId requested,
                                                   uint16_t live_sw,
                                                   uint16_t live_sh);
 
+/* Validates that `vma` is aligned to `align_bytes` and `[vma .. vma + min_bytes)` lies strictly
+ * inside `av-cam.bin`'s mapped image (`[0x635C6000 .. 0x647EB100)`), preventing Kernel Data Aborts
+ * when inspecting live `DFECore` / `Port 5` descriptor pointers! */
+bool a7r3_is_valid_avcam_vma(uint32_t vma, uint32_t min_bytes, uint32_t align_bytes);
+
+/* Normalizes `WriteLpcm0` (`0x641A3514` / `0x63C060AC`) ring base & write pointer:
+ * Preserves DDR0 (`0x00100000..0x3FFFFFFF`) and DDR1 (`0x80000000..0x8FFFFFFF`) physical addresses
+ * directly without passing DDR1 PAs (`>= 0x80000000`) into `arch_va_to_phys`! */
+bool a7r3_normalize_lpcm_ring_addr(uint32_t base_val,
+                                   uint32_t raw_ring_bytes,
+                                   uint32_t wp_raw,
+                                   a7r3_liro_virt_to_phys_fn opt_va_to_pa,
+                                   uint32_t *out_ring_pa,
+                                   uint32_t *out_ring_bytes,
+                                   uint32_t *out_wp_off);
+
 A7R3Status a7r3_liro_producer_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_port5_this);
 
 /* Optional: bind custom `LIRO` kernel callbacks for Host HIL / TSan verification */

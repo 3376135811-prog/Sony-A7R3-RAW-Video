@@ -399,6 +399,8 @@ typedef struct MockInfraFsysState {
     uint32_t adma2_batches;
     uint32_t fail_after_adma2_batches;
     bool     fail_open;
+    uint32_t fail_open_after_calls;
+    uint32_t open_calls;
     bool     inject_stop_mid_open;
     uint32_t inject_cmd_mid_open;
     bool     override_c_free_clusters;
@@ -452,6 +454,11 @@ static int32_t mock_fsys_get_free_space(int32_t drive_letter, void *out_info40) 
 
 static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) {
     if (g_mock_fsys.fail_open || !path || !out_hndl || mode != A7R3_FSYS_OPEN_MODE_CREATE_RW) return -1;
+    if (g_mock_fsys.fail_open_after_calls > 0U &&
+        g_mock_fsys.open_calls >= g_mock_fsys.fail_open_after_calls) {
+        return -1;
+    }
+    g_mock_fsys.open_calls++;
     if (g_mock_fsys.inject_stop_mid_open) {
         /* Simulate user double-tapping STOP while `im.elf` is blocked inside exFAT `Fsys_Open`! */
         g_mock_fsys.inject_stop_mid_open = false;
@@ -597,6 +604,13 @@ static int32_t mock_fsys_close(void *hndl) {
  * Byte-Exact `LIRO` Kernel (`Dmm` + `CamRdc0` + `AifSubDma` 3D Stepper) Mock
  * Exercises 100% of `a7r3_liro_producer_*` concurrently with `a7r3_linux_consumer_*`!
  * ============================================================================ */
+
+static uint32_t g_mock_va_to_pa_calls;
+static uint32_t mock_cxd90045_va_to_pa(const void *va) {
+    g_mock_va_to_pa_calls++;
+    uint32_t u = (uint32_t)(uintptr_t)va;
+    return (u >= (uint32_t)A7R3_VA_DDR0_OFFSET) ? (u - (uint32_t)A7R3_VA_DDR0_OFFSET) : 0U;
+}
 
 typedef struct MockLiroKernelState {
     uint8_t             *pool_backing;
@@ -2959,6 +2973,123 @@ static int run_self_tests(const char *tmp_dir) {
         free(backing23);
     }
     printf("  [PASS] Test 23: Real FSYS_FREE_SPACE 40B ABI + Fsys_Seek 8B strd + Tab7 live ISO/WB + bg-worker Stage 3\n");
+
+    /* --- Test 24: DDR1 `WriteLpcm0` PA Guard + `av-cam` VMA Bounds + Path Traversal + Tail Rollover Err --- */
+    {
+        /* 24.1: Prove DDR1 physical LPCM base (`0x80E80000 >= 0x60000000`) is NEVER misclassified as a
+         *       DDR0 kernel virtual address (`va_to_pa` call count MUST stay 0, PA stays `0x80E80000`!),
+         *       while genuine DDR0 kernel VA (`0x79000000`) translates cleanly to `0x19000000`! */
+        uint32_t out_pa = 0U, out_sz = 0U, out_wp = 0U;
+        g_mock_va_to_pa_calls = 0U;
+        if (!a7r3_normalize_lpcm_ring_addr(0x80E80000UL, 65536U, 0x80E81003UL,
+                                           mock_cxd90045_va_to_pa, &out_pa, &out_sz, &out_wp) ||
+            g_mock_va_to_pa_calls != 0U || out_pa != 0x80E80000UL ||
+            out_sz != 65536U || out_wp != 0x1000U) {
+            fprintf(stderr, "FAIL: Test 24.1 DDR1 LPCM PA corrupted by va_to_pa (calls=%u pa=0x%08X wp=0x%X)!\n",
+                    g_mock_va_to_pa_calls, out_pa, out_wp);
+            return 1;
+        }
+        if (!a7r3_normalize_lpcm_ring_addr(0x79000000UL, 32768U, 0x79002000UL,
+                                           mock_cxd90045_va_to_pa, &out_pa, &out_sz, &out_wp) ||
+            g_mock_va_to_pa_calls != 1U || out_pa != 0x19000000UL || out_wp != 0x2000U) {
+            fprintf(stderr, "FAIL: Test 24.1 DDR0 kernel VA LPCM normalization failed (pa=0x%08X wp=0x%X)!\n",
+                    out_pa, out_wp);
+            return 1;
+        }
+        /* Reject reserved low `<1MiB` DDR0 (`0x00001000`), gap `0x40000000`, `>=0x90000000`, and odd PA! */
+        if (a7r3_normalize_lpcm_ring_addr(0x00001000UL, 32768U, 0U, mock_cxd90045_va_to_pa, &out_pa, &out_sz, &out_wp) ||
+            a7r3_normalize_lpcm_ring_addr(0x40000000UL, 32768U, 0U, mock_cxd90045_va_to_pa, &out_pa, &out_sz, &out_wp) ||
+            a7r3_normalize_lpcm_ring_addr(0x90000000UL, 32768U, 0U, mock_cxd90045_va_to_pa, &out_pa, &out_sz, &out_wp) ||
+            a7r3_normalize_lpcm_ring_addr(0x80E80002UL, 32768U, 0U, mock_cxd90045_va_to_pa, &out_pa, &out_sz, &out_wp)) {
+            fprintf(stderr, "FAIL: Test 24.1 out-of-range/unaligned LPCM PA was not rejected!\n");
+            return 1;
+        }
+
+        /* 24.2: Verify `a7r3_is_valid_avcam_vma` & Zero-Flash slash/dot/`..` traversal hardening! */
+        if (!a7r3_is_valid_avcam_vma((uint32_t)A7R3_VMA_DFECORE_INST, 0x2CU, 4U) ||
+            !a7r3_is_valid_avcam_vma((uint32_t)A7R3_VMA_PORT5_DESC_26K, 0x20U, 2U) ||
+            a7r3_is_valid_avcam_vma(0x00000014UL, 0x20U, 4U) ||
+            a7r3_is_valid_avcam_vma((uint32_t)A7R3_VMA_DFECORE_INST + 1U, 0x2CU, 4U) ||
+            a7r3_is_valid_avcam_vma((uint32_t)A7R3_AVCAM_VMA_TAIL - 8U, 0x20U, 4U)) {
+            fprintf(stderr, "FAIL: Test 24.2 a7r3_is_valid_avcam_vma bounds/alignment check failed!\n");
+            return 1;
+        }
+        if (!a7r3_is_forbidden_camera_flash_path("//tmp/leak.bin") ||
+            !a7r3_is_forbidden_camera_flash_path("///dev/nflasha2") ||
+            !a7r3_is_forbidden_camera_flash_path("/./usr/lib/x.so") ||
+            !a7r3_is_forbidden_camera_flash_path("/tmp_bt/../tmp/escape") ||
+            !a7r3_is_forbidden_camera_flash_path("B:/../etc/passwd") ||
+            a7r3_is_forbidden_camera_flash_path("//tmp_bt/craw_ram.so") ||
+            a7r3_is_forbidden_camera_flash_path("C:/MOV00001.CRW")) {
+            fprintf(stderr, "FAIL: Test 24.2 Zero-Flash slash/dotdot normalization check failed!\n");
+            return 1;
+        }
+
+        /* 24.3: Verify `close_clip` propagates `.C01` tail-rollover `Fsys_Open` failure (`ERR_IO_WRITE` +
+         *       `io_error_count` bumped + `.CRW` salvaged cleanly) AND `a7r3_craw_on_rec_start` skips `.WAV`
+         *       when `lpcm_ring_bytes == 0`! */
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const uint32_t kPool160M_24  = 160U * 1024U * 1024U;
+        uint8_t *backing24           = (uint8_t *)calloc(1U, kPool160M_24);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_24;
+        g_mock_liro.pool_backing     = backing24;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_24;
+        g_mock_fsys.ddr1_backing     = backing24;
+
+        A7R3R3V310TargetCtx ctx24;
+        memset(&ctx24, 0, sizeof(ctx24));
+        (void)a7r3_liro_producer_bind_symtab(&ctx24, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx24, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index = 26U;
+
+        A7R3LinuxConsumer cons24;
+        (void)a7r3_linux_consumer_init(&cons24, &g_a7r3_shared_ring_ctrl, &fsys_t13, A7R3_FSYS_SLOT1_MOUNT);
+        a7r3_linux_consumer_set_spanning(&cons24, true);
+
+        if (a7r3_liro_producer_start(&ctx24, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 24.3 producer_start failed!\n");
+            return 1;
+        }
+        g_a7r3_shared_ring_ctrl.safe_max_frames = 4U; /* Force tail rollover at 4f during close_clip! */
+        g_mock_fsys.fail_open_after_calls       = 1U; /* Allow `MOV00027.CRW` open (call #1), fail `MOV00027.C01`! */
+        if (a7r3_linux_consumer_open_clip(&cons24, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 24.3 open_clip failed!\n");
+            return 1;
+        }
+        for (uint32_t fn = 0U; fn < 6U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, kPool160M_24);
+            (void)a7r3_liro_producer_sync_dma(&ctx24, &g_a7r3_shared_ring_ctrl);
+        }
+        a7r3_liro_producer_stop_dma(&ctx24, &g_a7r3_shared_ring_ctrl);
+        A7R3Status cc24 = a7r3_linux_consumer_close_clip(&cons24);
+        a7r3_liro_producer_release_ring(&ctx24, &g_a7r3_shared_ring_ctrl);
+
+        char p27_crw[256];
+        snprintf(p27_crw, sizeof(p27_crw), "%s/MOV00027.CRW", tmp_dir);
+        FILE *f27 = fopen(p27_crw, "rb");
+        A7R3CrawHeaderV1 h27;
+        memset(&h27, 0, sizeof(h27));
+        if (f27) {
+            (void)fread(&h27, 1U, sizeof(h27), f27);
+            fclose(f27);
+        }
+        unlink(p27_crw);
+        if (cc24 != A7R3_ERR_IO_WRITE || g_a7r3_shared_ring_ctrl.io_error_count == 0U ||
+            h27.total_frames != 4U || g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 24.3 tail-rollover fault was not reported/salvaged (cc=%d tf=%u errs=%u)!\n",
+                    (int)cc24, h27.total_frames, g_a7r3_shared_ring_ctrl.io_error_count);
+            return 1;
+        }
+        free(backing24);
+    }
+    printf("  [PASS] Test 24: DDR1 WriteLpcm0 PA guard + av-cam VMA bounds + Zero-Flash traversal + tail rollover salvage\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

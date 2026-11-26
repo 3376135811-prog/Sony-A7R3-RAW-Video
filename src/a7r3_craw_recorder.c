@@ -503,7 +503,8 @@ static void patch_clip_headers(A7R3CrawRecorder *rec) {
     }
     if (rec->craw_fd >= 0) {
         A7R3ClipCameraMeta eff_meta = rec->cam_meta;
-        eff_meta.record_wav_sync    = (rec->wav_fd >= 0);
+        eff_meta.record_wav_sync    = (rec->wav_fd >= 0) &&
+                                      (CRAW_LOAD_ACQ(&rec->ctrl.wav_data_bytes) >= A7R3_AUDIO_BLOCK_ALIGN);
         build_craw_header_page(&rec->hdr_page, preset, &eff_meta,
                                CRAW_LOAD_ACQ(&rec->ctrl.written_frames));
         (void)rec->ops.file_pwrite_header(rec->ops.user_ctx, rec->craw_fd, 0U,
@@ -695,9 +696,11 @@ A7R3Status a7r3_craw_on_rec_start(A7R3CrawRecorder *rec, const A7R3ClipCameraMet
         return A7R3_ERR_IO_OPEN;
     }
 
-    const bool want_wav = rec->cam_meta.record_wav_sync &&
-                          (rec->lpcm_cpu_base != NULL) &&
-                          (rec->ops.file_write_stream != NULL);
+    const uint32_t lpcm_sz = rec->ctrl.lpcm_ring_bytes & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
+    const bool want_wav    = rec->cam_meta.record_wav_sync &&
+                             (rec->lpcm_cpu_base != NULL) &&
+                             (rec->ops.file_write_stream != NULL) &&
+                             (lpcm_sz >= A7R3_AUDIO_BLOCK_ALIGN);
     A7R3ClipCameraMeta eff_meta = rec->cam_meta;
     eff_meta.record_wav_sync    = want_wav;
 
@@ -727,8 +730,9 @@ A7R3Status a7r3_craw_on_rec_start(A7R3CrawRecorder *rec, const A7R3ClipCameraMet
             return A7R3_ERR_IO_WRITE;
         }
         /* Synchronize LPCM read pointer to current live write pointer at frame 0 */
-        uint32_t cur_wp = CRAW_LOAD_ACQ(&rec->ctrl.lpcm_write_off);
-        CRAW_STORE_REL(&rec->ctrl.lpcm_read_off, cur_wp);
+        uint32_t cur_wp = 0U;
+        (void)craw_udivmod32(CRAW_LOAD_ACQ(&rec->ctrl.lpcm_write_off), lpcm_sz, &cur_wp);
+        CRAW_STORE_REL(&rec->ctrl.lpcm_read_off, cur_wp & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U));
     }
 
     /* 4. Reset SPSC ring sequence counters */
@@ -831,6 +835,7 @@ static A7R3Status craw_flush_batches_inner(A7R3CrawRecorder *rec,
         uint32_t cur_wf = CRAW_LOAD_ACQ(&rec->ctrl.written_frames);
         if (max_f > 0U && (cur_wf + batch_n) > max_f) {
             if (st == (uint32_t)A7R3_REC_RUNNING) {
+                (void)drain_lpcm_ring(rec);
                 if (out_flushed_frames) {
                     *out_flushed_frames = flushed_total;
                 }

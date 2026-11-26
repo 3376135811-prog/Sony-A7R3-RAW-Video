@@ -369,10 +369,19 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
         0x63CD02AF,  # CamAif::Stop
         0x63606289,  # GetLpcmMgr(1 -> 0x641A3514)
         0x63C01B0B,  # QueryLpcmStatus(mgr, out104)
+        0x63C060AD,  # BuffMgr DmmBlock.phys_addr (+0x10) -> info[+0x08] unpacker
+        0x63CCED7B,  # LookupModeRow(dfe+0x10) -> [dfe+0x14]
     ]
     for fvma in verified_fn_vmas:
         hw0, hw1 = read_u16(fvma & ~1, 2)
         assert (hw0, hw1) not in ((0, 0), (0xFFFF, 0xFFFF)), f"Empty code at VMA {hex(fvma)}!"
+
+    # Verify `LookupModeRow @ 0x63CCED7A` (`ldr r0, [r0, #0x4]; bx lr`) &
+    # `BuffMgr @ 0x63C060E4..0x63C060EE` (`add.w r1,r2,#0x10; add.w r5,r4,#0x8; ldm r1,{r0,r1}`)
+    assert read_u16(0x63CCED7A, 2) == (0x6840, 0x4770), "LookupModeRow @ 0x63CCED7A opcode mismatch!"
+    assert read_u16(0x63C060E4, 5) == (0xF102, 0x0110, 0xF104, 0x0508, 0xC903), (
+        "BuffMgr DmmBlock.phys_addr unpacker @ 0x63C060E4 opcode mismatch!"
+    )
 
     print(
         f"  [PASS] nflasha3.img (LIRO v3.10): ORIL cave [0x647EC000..0x648C5FFC) verified free, "

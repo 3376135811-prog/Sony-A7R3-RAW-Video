@@ -512,17 +512,17 @@ def parse_arw_metadata(arw_path: Path):
 
     y_knots = (
         struct.unpack_from("<4H", hdr, sub[0x7010][2])
-        if (0x7010 in sub and sub[0x7010][2] + 8 <= len(hdr))
+        if (0x7010 in sub and sub[0x7010][1] >= 4 and 8 <= sub[0x7010][2] <= len(hdr) - 8)
         else DEFAULT_Y_KNOTS
     )
     black = (
         struct.unpack_from("<4H", hdr, sub[0x7310][2])
-        if (0x7310 in sub and sub[0x7310][2] + 8 <= len(hdr))
+        if (0x7310 in sub and sub[0x7310][1] >= 4 and 8 <= sub[0x7310][2] <= len(hdr) - 8)
         else DEFAULT_BLACK_LEVEL
     )
     wb = (
         struct.unpack_from("<4h", hdr, sub[0x7313][2])
-        if (0x7313 in sub and sub[0x7313][2] + 8 <= len(hdr))
+        if (0x7313 in sub and sub[0x7313][1] >= 4 and 8 <= sub[0x7313][2] <= len(hdr) - 8)
         else DEFAULT_WB_RGGB
     )
 
@@ -818,7 +818,9 @@ def cmd_unpack(args):
 
     sidecar_path = craw_path.with_suffix(craw_path.suffix + ".json")
     if not meta and sidecar_path.exists():
-        meta = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        loaded_sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if isinstance(loaded_sidecar, dict):
+            meta = loaded_sidecar
 
     if args.donor_arw:
         donor_meta = parse_arw_metadata(Path(args.donor_arw))
@@ -865,6 +867,16 @@ def cmd_unpack(args):
         wb_rggb = DEFAULT_WB_RGGB
     fix_hot = 0 if getattr(args, "no_hotpixel_fix", False) else 1
 
+    if args.max_frames is not None and args.max_frames <= 0:
+        raise ValueError("Max frames (--max-frames) must be >= 1.")
+
+    seg0_sz = segments[0].stat().st_size
+    if max(0, seg0_sz - data_offset) < slot_bytes:
+        raise ValueError(
+            f"Input cRAW stream '{craw_path.name}' contains 0 complete frames "
+            f"({seg0_sz} B < {data_offset + slot_bytes} B)."
+        )
+
     out_dir = Path(args.output_dir)
     if out_dir.suffix.lower() != ".cinemadng":
         out_dir = out_dir.with_name(out_dir.name + ".cinemadng")
@@ -892,7 +904,7 @@ def cmd_unpack(args):
 
     t0 = time.perf_counter()
     unpacked_count = 0
-    max_total = args.max_frames if args.max_frames else None
+    max_total = args.max_frames
 
     for seg_ord, seg_path in enumerate(segments):
         if max_total is not None and unpacked_count >= max_total:
