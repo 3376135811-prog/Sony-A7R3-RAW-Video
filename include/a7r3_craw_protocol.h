@@ -170,9 +170,19 @@ extern "C" {
 #define A7R3_VMA_SEQ_MOVIE_SETPARAM    0x63936DF9UL  /* Sequence_Movie REC setup (0x370DF8) */
 #define A7R3_VMA_CODECA_START_LOG      0x63679A51UL  /* Reads [r6+4]=lpcm_start, [r6+8]=size */
 
-/* Verified Slot 1 / Slot 2 SDXC canonical device paths in `/lib/libInfraFsys.so` (`0x55EF0`) */
+/* Verified Slot 1 / Slot 2 SDXC canonical device paths & PrFILE2 8.3 rules (`libObj.so @ 0x1581B8`):
+ *   - High-level `Fsys_Open` calls `fsys_CreatePathInfo` (`0x1CFF8`), which strictly enforces
+ *     8.3 short filenames (4-char `.CRAW` is rejected with `0x80000041`; 3-char `.CRW` passes!).
+ *   - `Fsys_Mount` assigns `'A:'..'Z:'` dynamically at boot (`Fsys_GetDriveLetter("/dev/mmca")`).
+ *   - `/tmp` on ILCE-7RM3 v3.10 is persistent NAND flash (`nflasha2`); ONLY `/tmp_bt` is `tmpfs` RAM! */
 #define A7R3_FSYS_SLOT1_MOUNT          "/dev/mmca"
-#define A7R3_FSYS_SLOT2_MOUNT          "/dev/mmca1"
+#define A7R3_FSYS_SLOT1_PART           "/dev/mmca1"
+#define A7R3_FSYS_SLOT2_MOUNT          "/dev/mmcb"
+#define A7R3_FSYS_SLOT2_PART           "/dev/mmcb1"
+#define A7R3_PURE_RAM_TMPFS_DIR        "/tmp_bt"
+#define A7R3_CRAW_FILE_EXT             ".CRW"        /* Strict 8.3 short extension for Fsys_Open */
+#define A7R3_CRAW_LEGACY_EXT           ".CRAW"       /* Accepted by desktop unpacker for compat  */
+#define A7R3_WAV_FILE_EXT              ".WAV"        /* Strict 8.3 companion 48kHz audio         */
 #define A7R3_FSYS_OPEN_MODE_CREATE_RW  0x00000006UL  /* Verified in Fsys_WriteDirectFile @ 0x1CD38 */
 #define A7R3_MCMN_MAX_DIRECT_BYTES     0x20000000UL  /* 512 MiB cap enforced @ libInfraMediaCommon 0xA0F8 */
 
@@ -346,21 +356,23 @@ typedef struct A7R3AifRingWindow {
 #define A7R3_RING_CTRL_MAGIC         0x43524157UL  /* "CRAW" */
 
 typedef enum A7R3RecState {
-    A7R3_REC_IDLE      = 0,  /* Disabled in Tab 7 menu; factory XAVC movie active */
-    A7R3_REC_ARMED     = 1,  /* Enabled in Tab 7 menu; waiting for MOVIE button */
-    A7R3_REC_STARTING  = 2,  /* Allocating Dmm 0x2B4 & writing 4KB A7R3CRAW header */
-    A7R3_REC_RUNNING   = 3,  /* CamAif 0xffff 3D DMA active; consumer flushing 8f */
-    A7R3_REC_STOPPING  = 4,  /* Draining remaining ring frames & patching WAV size */
-    A7R3_REC_ERROR     = 5   /* Allocation or media error; salvaged & clean abort */
+    A7R3_REC_IDLE        = 0,  /* Disabled in Tab 7 menu; factory XAVC movie active */
+    A7R3_REC_ARMED       = 1,  /* Enabled in Tab 7 menu; waiting for MOVIE button */
+    A7R3_REC_STARTING    = 2,  /* Allocating Dmm 0x0321 & writing 4KB A7R3CRAW header */
+    A7R3_REC_RUNNING     = 3,  /* CamAif 0xffff 3D DMA active; consumer flushing 8f */
+    A7R3_REC_STOPPING    = 4,  /* Draining remaining ring frames & patching WAV size */
+    A7R3_REC_ERROR       = 5,  /* Allocation or media error; salvaged & clean abort */
+    A7R3_REC_QUARANTINED = 6   /* Fail-Closed: DMA did not settle; DMM lease held until power-off! */
 } A7R3RecState;
 
 /* Host -> LIRO command mailbox values in `ctrl.host_cmd` (Cache Line 1) */
 typedef enum A7R3HostCmd {
-    A7R3_CMD_NONE      = 0,
-    A7R3_CMD_ARM       = 1,
-    A7R3_CMD_START_REC = 2,
-    A7R3_CMD_STOP_REC  = 3,
-    A7R3_CMD_DISARM    = 4
+    A7R3_CMD_NONE          = 0,
+    A7R3_CMD_ARM           = 1,
+    A7R3_CMD_START_REC     = 2,
+    A7R3_CMD_STOP_REC      = 3,
+    A7R3_CMD_DISARM        = 4,
+    A7R3_CMD_STANDBY_INACT = 5  /* Physical power-switch suspend (`INACT`): stop & release DMM! */
 } A7R3HostCmd;
 
 typedef struct A7R3CrawRingCtrl {

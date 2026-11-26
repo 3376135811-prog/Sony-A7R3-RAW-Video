@@ -243,7 +243,7 @@ class CameraStudioEngine:
         tel = self.get_telemetry_dict()
         craw_path = tel["last_craw_path"]
         if not craw_path or not Path(craw_path).exists():
-            return {"ok": False, "error": "尚未录制生成 .CRAW 文件，请先按红色 MOVIE 键录制一段视频！"}
+            return {"ok": False, "error": "尚未录制生成 .CRW 文件，请先按红色 MOVIE 键录制一段视频！"}
         if tel["state"] == 3:
             return {"ok": False, "error": "正在录制中，请先再次按下 MOVIE 键停录后再解包！"}
 

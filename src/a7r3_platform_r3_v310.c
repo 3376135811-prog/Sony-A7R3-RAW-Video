@@ -36,17 +36,19 @@ A7R3_SEC_STATE     A7R3CrawRecorder    g_a7r3_cave_recorder;
 A7R3_SEC_STATE     A7R3R3V310TargetCtx g_a7r3_cave_ctx;
 
 A7R3_SEC_HEADER const A7R3CaveResidentHeader g_a7r3_cave_header = {
-    .magic         = A7R3_CAVE_HEADER_MAGIC,
-    .abi_version   = 2U,
-    .cave_vma_base = (uint32_t)A7R3_AVCAM_VMA_CAVE_START,
-    .ring_ctrl_pa  = (uint32_t)A7R3_AVCAM_PA_RING_CTRL,
-    .ring_ctrl_vma = (uint32_t)A7R3_AVCAM_VMA_RING_CTRL,
+    .magic          = A7R3_CAVE_HEADER_MAGIC,
+    .abi_version    = 2U,
+    .cave_vma_base  = (uint32_t)A7R3_AVCAM_VMA_CAVE_START,
+    .ring_ctrl_pa   = (uint32_t)A7R3_AVCAM_PA_RING_CTRL,
+    .ring_ctrl_vma  = (uint32_t)A7R3_AVCAM_VMA_RING_CTRL,
 #if defined(__arm__) && defined(__ELF__)
-    .isr_irq0f_vma = (uint32_t)(uintptr_t)&a7r3_r3v310_dfe_irq0f_isr,
+    .isr_irq0f_vma  = (uint32_t)(uintptr_t)&a7r3_r3v310_dfe_irq0f_isr,
+    .tick_entry_vma = (uint32_t)(uintptr_t)&a7r3_r3v310_cave_periodic_tick,
 #else
-    .isr_irq0f_vma = 0U,
+    .isr_irq0f_vma  = 0U,
+    .tick_entry_vma = 0U,
 #endif
-    .reserved_pad  = { 0U }
+    .reserved_pad   = { 0U }
 };
 
 /* ============================================================================
@@ -724,9 +726,10 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     if (!liro_ctx || !ctrl || !preset || !liro_ctx->camaif_port5_this) {
         return A7R3_ERR_INVALID_ARG;
     }
-    /* Re-entrancy guard: never double-allocate DMM or re-program active CamAif DMA! */
+    /* Re-entrancy & Fail-Closed Quarantine guard: never double-allocate DMM or restart
+     * if a prior stop left hardware DMA unsettled (`dma_quarantined == true`)! */
     uint32_t cur_st = V310_LOAD_ACQ(&ctrl->state);
-    if (liro_ctx->dmm_allocated ||
+    if (liro_ctx->dmm_allocated || liro_ctx->dma_quarantined ||
         (cur_st != (uint32_t)A7R3_REC_ARMED &&
          cur_st != (uint32_t)A7R3_REC_IDLE &&
          cur_st != (uint32_t)A7R3_REC_ERROR)) {
@@ -846,6 +849,28 @@ uint32_t a7r3_liro_producer_sync_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRing
     return delta;
 }
 
+static uint32_t r3v310_read_live_cur_pa(const A7R3R3V310TargetCtx *liro_ctx, bool *out_valid) {
+    if (out_valid) {
+        *out_valid = false;
+    }
+    if (!liro_ctx || !liro_ctx->camaif_port5_this) {
+        return 0U;
+    }
+    A7R3LiroKernelSymtab syms;
+    r3v310_get_liro_syms(liro_ctx, &syms);
+
+    void *sub_dma    = NULL;
+    void *unused_rdc = NULL;
+    r3v310_extract_camaif_children(liro_ctx, liro_ctx->camaif_port5_this, &sub_dma, &unused_rdc);
+    if (!sub_dma || !syms.subdma_get_cur) {
+        return 0U;
+    }
+    if (out_valid) {
+        *out_valid = true;
+    }
+    return syms.subdma_get_cur(sub_dma);
+}
+
 void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl) {
     if (!liro_ctx || !ctrl) {
         return;
@@ -854,6 +879,22 @@ void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl
     r3v310_camaif_stop(liro_ctx);
     /* Snapshot any final frame that finished draining right as `CamAif::Stop` idled */
     (void)a7r3_liro_producer_sync_dma(liro_ctx, ctrl);
+
+    /* Fail-Closed Witness #1: verify `AifSubDma::GetCurAddr` has genuinely stopped advancing! */
+    bool ok0 = false, ok1 = false;
+    uint32_t cur0 = r3v310_read_live_cur_pa(liro_ctx, &ok0);
+#if defined(__arm__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    uint32_t cur1 = r3v310_read_live_cur_pa(liro_ctx, &ok1);
+    liro_ctx->stop_settled_cur_pa = cur1;
+    if (ok0 && ok1 && cur0 != cur1) {
+        liro_ctx->dma_quarantined = true;
+        V310_STORE_REL(&ctrl->last_hw_err, -70);
+    }
+
     V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_STOPPING);
     v310_sync_producer_cacheline(ctrl);
 }
@@ -862,11 +903,113 @@ void a7r3_liro_producer_release_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRing
     if (!liro_ctx || !ctrl) {
         return;
     }
-    r3v310_free_ring_uc(liro_ctx, V310_LOAD_ACQ(&ctrl->ring_phys_base),
-                        liro_ctx->active_ring_va, liro_ctx->active_ring_bytes);
+    if (liro_ctx->dma_quarantined ||
+        V310_LOAD_ACQ(&ctrl->state) == (uint32_t)A7R3_REC_QUARANTINED) {
+        liro_ctx->dma_quarantined = true;
+        V310_STORE_REL(&ctrl->last_hw_err, -70);
+        V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_QUARANTINED);
+        v310_sync_producer_cacheline(ctrl);
+        return;
+    }
+    /* Never release DMM while Linux consumer is still opening or draining ADMA2 batches! */
+    if (a7r3_liro_producer_is_consumer_busy(ctrl)) {
+        return;
+    }
+    if (liro_ctx->dmm_allocated) {
+        /* Fail-Closed Witness #2: prove `CurAddr` has NOT moved since `stop_dma`!
+         * If hardware DMA is still writing to physical RAM, retain the DMM lease until
+         * cold power-off (`QUARANTINED`) rather than risking UAF memory corruption! */
+        bool cur_ok = false;
+        uint32_t cur_now = r3v310_read_live_cur_pa(liro_ctx, &cur_ok);
+        if (cur_ok && liro_ctx->stop_settled_cur_pa != 0U &&
+            cur_now != liro_ctx->stop_settled_cur_pa) {
+            liro_ctx->dma_quarantined = true;
+            V310_STORE_REL(&ctrl->last_hw_err, -70);
+            V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_QUARANTINED);
+            v310_sync_producer_cacheline(ctrl);
+            return;
+        }
+        r3v310_free_ring_uc(liro_ctx, V310_LOAD_ACQ(&ctrl->ring_phys_base),
+                            liro_ctx->active_ring_va, liro_ctx->active_ring_bytes);
+    }
+    liro_ctx->stop_settled_cur_pa = 0U;
     V310_STORE_REL(&ctrl->ring_phys_base, 0U);
     V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_ARMED);
     v310_sync_producer_cacheline(ctrl);
+}
+
+void a7r3_liro_producer_on_standby_inact(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl) {
+    if (!liro_ctx || !ctrl) {
+        return;
+    }
+    uint32_t st = V310_LOAD_ACQ(&ctrl->state);
+    if (st == (uint32_t)A7R3_REC_QUARANTINED || liro_ctx->dma_quarantined) {
+        return;
+    }
+    if (st == (uint32_t)A7R3_REC_RUNNING || st == (uint32_t)A7R3_REC_STARTING) {
+        a7r3_liro_producer_stop_dma(liro_ctx, ctrl);
+    }
+    if (liro_ctx->dmm_allocated && !a7r3_liro_producer_is_consumer_busy(ctrl)) {
+        a7r3_liro_producer_release_ring(liro_ctx, ctrl);
+    }
+    if (!liro_ctx->dma_quarantined && !liro_ctx->dmm_allocated) {
+        V310_STORE_REL(&ctrl->ring_phys_base, 0U);
+        V310_STORE_REL(&ctrl->active_pool_id, 0U);
+        V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_IDLE);
+        v310_sync_producer_cacheline(ctrl);
+    }
+}
+
+void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl) {
+    if (!liro_ctx || !ctrl) {
+        return;
+    }
+    uint32_t st = V310_LOAD_ACQ(&ctrl->state);
+    if (st == (uint32_t)A7R3_REC_QUARANTINED) {
+        return;
+    }
+
+    A7R3HostCmd cmd = a7r3_liro_producer_poll_cmd(ctrl);
+    if (cmd == A7R3_CMD_STANDBY_INACT) {
+        a7r3_liro_producer_on_standby_inact(liro_ctx, ctrl);
+        return;
+    }
+
+    if (st == (uint32_t)A7R3_REC_RUNNING) {
+        if (cmd == A7R3_CMD_STOP_REC || cmd == A7R3_CMD_DISARM) {
+            a7r3_liro_producer_stop_dma(liro_ctx, ctrl);
+        } else {
+            (void)a7r3_liro_producer_sync_dma(liro_ctx, ctrl);
+        }
+        return;
+    }
+
+    if (st == (uint32_t)A7R3_REC_STOPPING) {
+        if (!a7r3_liro_producer_is_consumer_busy(ctrl)) {
+            a7r3_liro_producer_release_ring(liro_ctx, ctrl);
+        }
+        return;
+    }
+
+    if (st == (uint32_t)A7R3_REC_IDLE ||
+        st == (uint32_t)A7R3_REC_ARMED ||
+        st == (uint32_t)A7R3_REC_ERROR) {
+        if (cmd == A7R3_CMD_DISARM && st != (uint32_t)A7R3_REC_IDLE) {
+            V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_IDLE);
+            v310_sync_producer_cacheline(ctrl);
+        } else if (cmd == A7R3_CMD_ARM && st == (uint32_t)A7R3_REC_IDLE) {
+            V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_ARMED);
+            v310_sync_producer_cacheline(ctrl);
+        } else if (cmd == A7R3_CMD_START_REC && !liro_ctx->dmm_allocated) {
+            A7R3CrawPresetId req_p = (A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->req_preset_id);
+            uint32_t req_rf        = V310_LOAD_ACQ(&ctrl->req_ring_frames);
+            (void)a7r3_liro_producer_start(liro_ctx, ctrl, req_p, req_rf);
+        }
+    }
+}
+
+void a7r3_r3v310_cave_periodic_tick(void) {
+    a7r3_liro_producer_tick(&g_a7r3_cave_ctx, &g_a7r3_shared_ring_ctrl);
 }
 
 A7R3HostCmd a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl) {
@@ -1072,6 +1215,98 @@ static void v310_consumer_patch_and_close_files(A7R3LinuxConsumer *cons) {
     }
 }
 
+static bool v310_starts_with(const char *s, const char *pfx) {
+    if (!s || !pfx) return false;
+    while (*pfx != '\0') {
+        if (*s++ != *pfx++) return false;
+    }
+    return true;
+}
+
+static bool v310_match_dir_prefix(const char *path, const char *dir_pfx) {
+    if (!v310_starts_with(path, dir_pfx)) return false;
+    size_t n = 0U;
+    while (dir_pfx[n] != '\0') ++n;
+    return (path[n] == '\0' || path[n] == '/');
+}
+
+bool a7r3_is_forbidden_camera_flash_path(const char *path) {
+    if (!path || path[0] == '\0') {
+        return true;
+    }
+    /* `/tmp_bt` is pure `tmpfs` RAM on ILCE-7RM3 v3.10 — explicitly allowed! */
+    if (v310_match_dir_prefix(path, A7R3_PURE_RAM_TMPFS_DIR)) {
+        return false;
+    }
+    /* `/tmp` (`nflasha2`), `/usr` (`nflasha15`), `/etc`, `/system`, `/setting`, `/dev/nflash*`
+     * all reside on persistent camera NAND flash and MUST NEVER be written! */
+    if (v310_starts_with(path, "/dev/nflash") ||
+        v310_match_dir_prefix(path, "/tmp") ||
+        v310_match_dir_prefix(path, "/usr") ||
+        v310_match_dir_prefix(path, "/etc") ||
+        v310_match_dir_prefix(path, "/system") ||
+        v310_match_dir_prefix(path, "/setting")) {
+        return true;
+    }
+    return false;
+}
+
+A7R3Status a7r3_linux_consumer_resolve_sd_drive(A7R3LinuxConsumer *cons,
+                                                char out_drive_root[8]) {
+    if (!cons) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    int32_t chosen = -1;
+
+    /* 1. Primary path: query `Fsys_GetDriveLetter` (`libObj.so @ 0x1581B8`) for Slot 1 UHS-II
+     *    (`/dev/mmca1`, `/dev/mmca`) then Slot 2 (`/dev/mmcb1`, `/dev/mmcb`). */
+    if (cons->fsys.get_drive_letter) {
+        const char *const k_devs[4] = {
+            A7R3_FSYS_SLOT1_PART,
+            A7R3_FSYS_SLOT1_MOUNT,
+            A7R3_FSYS_SLOT2_PART,
+            A7R3_FSYS_SLOT2_MOUNT
+        };
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            int32_t dl = cons->fsys.get_drive_letter(k_devs[i]);
+            if (dl >= 'A' && dl <= 'Z') {
+                chosen = dl;
+                break;
+            }
+        }
+    }
+
+    /* 2. Fallback path: scan `'A'..'Z'` via `Fsys_GetFreeSpace(drv, info40)` (`libObj @ 0x158764`)
+     *    and select the mounted removable drive with the largest free/total capacity! */
+    if (chosen < 0 && cons->fsys.get_free_space) {
+        uint64_t best_score = 0ULL;
+        for (int32_t dl = 'A'; dl <= 'Z'; ++dl) {
+            _Alignas(8) uint32_t info[10];
+            v310_memzero(info, sizeof(info));
+            if (cons->fsys.get_free_space(dl, info) == 0) {
+                uint64_t score = ((uint64_t)info[1] << 32) | (uint64_t)info[0];
+                if (chosen < 0 || score > best_score) {
+                    chosen     = dl;
+                    best_score = score;
+                }
+            }
+        }
+    }
+
+    if (chosen < 'A' || chosen > 'Z') {
+        return A7R3_ERR_IO_OPEN;
+    }
+    cons->media_dir[0] = (char)chosen;
+    cons->media_dir[1] = ':';
+    cons->media_dir[2] = '\0';
+    if (out_drive_root) {
+        out_drive_root[0] = (char)chosen;
+        out_drive_root[1] = ':';
+        out_drive_root[2] = '\0';
+    }
+    return A7R3_OK;
+}
+
 A7R3Status a7r3_linux_consumer_init(A7R3LinuxConsumer *cons,
                                     A7R3CrawRingCtrl *mapped_ctrl,
                                     const A7R3InfraFsysSymtab *fsys_syms,
@@ -1081,13 +1316,26 @@ A7R3Status a7r3_linux_consumer_init(A7R3LinuxConsumer *cons,
         !fsys_syms->set_direct_area || !fsys_syms->clear_direct_area) {
         return A7R3_ERR_INVALID_ARG;
     }
+    const char *dir = (media_dir && media_dir[0] != '\0') ? media_dir : A7R3_FSYS_SLOT1_MOUNT;
+    /* Always forbid `/dev/nflash*` everywhere, and forbid ALL camera NAND flash paths on ARM! */
+    if (v310_starts_with(dir, "/dev/nflash")) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+#if defined(__arm__)
+    if (a7r3_is_forbidden_camera_flash_path(dir)) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+#endif
+
     v310_memzero(cons, sizeof(*cons));
     cons->shared_ctrl = mapped_ctrl;
     cons->fsys        = *fsys_syms;
     a7r3_craw_default_camera_meta(&cons->cam_meta);
 
-    const char *dir = (media_dir && media_dir[0] != '\0') ? media_dir : A7R3_FSYS_SLOT1_MOUNT;
     (void)v310_append_str(cons->media_dir, sizeof(cons->media_dir), 0U, dir);
+    if (v310_starts_with(cons->media_dir, "/dev/mmc")) {
+        (void)a7r3_linux_consumer_resolve_sd_drive(cons, NULL);
+    }
     return A7R3_OK;
 }
 
@@ -1141,6 +1389,11 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         return A7R3_ERR_BAD_STATE;
     }
 
+    /* Re-resolve dynamic `'A:'..'Z:'` SD drive letter at clip open if card was inserted/swapped! */
+    if (v310_starts_with(cons->media_dir, "/dev/mmc")) {
+        (void)a7r3_linux_consumer_resolve_sd_drive(cons, NULL);
+    }
+
     uint32_t next_clip = V310_LOAD_ACQ(&ctrl->clip_index) + 1U;
     size_t p = v310_append_str(cons->craw_path, sizeof(cons->craw_path), 0U, cons->media_dir);
     if (p > 0U && cons->craw_path[p - 1U] != '/') {
@@ -1148,7 +1401,7 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     }
     p = v310_append_str(cons->craw_path, sizeof(cons->craw_path), p, "MOV");
     p = v310_append_u32_pad(cons->craw_path, sizeof(cons->craw_path), p, next_clip, 5U);
-    (void)v310_append_str(cons->craw_path, sizeof(cons->craw_path), p, ".CRAW");
+    (void)v310_append_str(cons->craw_path, sizeof(cons->craw_path), p, A7R3_CRAW_FILE_EXT);
 
     size_t pw = v310_append_str(cons->wav_path, sizeof(cons->wav_path), 0U, cons->media_dir);
     if (pw > 0U && cons->wav_path[pw - 1U] != '/') {
@@ -1156,7 +1409,7 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     }
     pw = v310_append_str(cons->wav_path, sizeof(cons->wav_path), pw, "MOV");
     pw = v310_append_u32_pad(cons->wav_path, sizeof(cons->wav_path), pw, next_clip, 5U);
-    (void)v310_append_str(cons->wav_path, sizeof(cons->wav_path), pw, ".WAV");
+    (void)v310_append_str(cons->wav_path, sizeof(cons->wav_path), pw, A7R3_WAV_FILE_EXT);
 
     const bool want_wav = cons->cam_meta.record_wav_sync &&
                           (cons->lpcm_user_va != NULL) &&
@@ -1390,6 +1643,9 @@ A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons) {
         tail_io_err = true;
     }
     v310_consumer_patch_and_close_files(cons);
+    if (V310_LOAD_ACQ(&ctrl->host_cmd) == (uint32_t)A7R3_CMD_STOP_REC) {
+        V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_NONE);
+    }
     if (tail_io_err) {
         V310_STORE_REL(&ctrl->io_error_count, V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
         V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);

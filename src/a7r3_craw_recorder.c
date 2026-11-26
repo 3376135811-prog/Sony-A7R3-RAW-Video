@@ -261,7 +261,7 @@ static void build_clip_paths(A7R3CrawRecorder *rec, uint32_t clip_idx) {
     }
     p = craw_append_str(rec->craw_path, sizeof(rec->craw_path), p, "MOV");
     p = craw_append_u32_pad(rec->craw_path, sizeof(rec->craw_path), p, clip_idx, 5U);
-    (void)craw_append_str(rec->craw_path, sizeof(rec->craw_path), p, ".CRAW");
+    (void)craw_append_str(rec->craw_path, sizeof(rec->craw_path), p, A7R3_CRAW_FILE_EXT);
 
     p = craw_append_str(rec->wav_path, sizeof(rec->wav_path), 0, rec->media_dir);
     if (p > 0 && rec->wav_path[p - 1] != '/') {
@@ -269,7 +269,7 @@ static void build_clip_paths(A7R3CrawRecorder *rec, uint32_t clip_idx) {
     }
     p = craw_append_str(rec->wav_path, sizeof(rec->wav_path), p, "MOV");
     p = craw_append_u32_pad(rec->wav_path, sizeof(rec->wav_path), p, clip_idx, 5U);
-    (void)craw_append_str(rec->wav_path, sizeof(rec->wav_path), p, ".WAV");
+    (void)craw_append_str(rec->wav_path, sizeof(rec->wav_path), p, A7R3_WAV_FILE_EXT);
 }
 
 /* ============================================================================
@@ -396,11 +396,12 @@ size_t a7r3_craw_format_ctrl_osd_status(const A7R3CrawRingCtrl *ctrl, char *out_
     uint32_t dropped  = CRAW_LOAD_ACQ(&ctrl->dropped_frames);
 
     const char *st_str = "OFF";
-    if (st == (uint32_t)A7R3_REC_ARMED)    st_str = "STBY";
-    if (st == (uint32_t)A7R3_REC_STARTING) st_str = "INIT";
-    if (st == (uint32_t)A7R3_REC_RUNNING)  st_str = "REC";
-    if (st == (uint32_t)A7R3_REC_STOPPING) st_str = "SAVE";
-    if (st == (uint32_t)A7R3_REC_ERROR)    st_str = "ERR";
+    if (st == (uint32_t)A7R3_REC_ARMED)       st_str = "STBY";
+    if (st == (uint32_t)A7R3_REC_STARTING)    st_str = "INIT";
+    if (st == (uint32_t)A7R3_REC_RUNNING)     st_str = "REC";
+    if (st == (uint32_t)A7R3_REC_STOPPING)    st_str = "SAVE";
+    if (st == (uint32_t)A7R3_REC_ERROR)       st_str = "ERR";
+    if (st == (uint32_t)A7R3_REC_QUARANTINED) st_str = "QUAR";
 
     uint32_t fps_approx = (p && p->fps_den > 0U)
                               ? craw_udivmod32(p->fps_num + (p->fps_den >> 1), p->fps_den, NULL)

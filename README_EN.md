@@ -54,9 +54,9 @@ make all test
   --donor-arw /path/to/DSC00001.ARW \
   --out-dir ./hil_out --frames 24
 
-# 2. Unpack the C engine's MOV00001.CRAW + MOV00001.WAV into a CinemaDNG bundle (~100+ fps)
+# 2. Unpack the C engine's MOV00001.CRW + MOV00001.WAV into a CinemaDNG bundle (~100+ fps)
 python3 tools/a7r3_26k_craw_unpacker.py unpack \
-  --input ./hil_out/MOV00001.CRAW \
+  --input ./hil_out/MOV00001.CRW \
   --output-dir ./MOV00001.cinemadng
 ```
 
@@ -68,7 +68,8 @@ Drag the **`MOV00001.cinemadng` folder** straight into DaVinci Resolve's Media P
 
 - **[`tools/a7r3_virtual_camera_studio.py`](tools/a7r3_virtual_camera_studio.py), [`tools/studio_ui.html`](tools/studio_ui.html) & [`src/a7r3_studio_bridge.c`](src/a7r3_studio_bridge.c)** — Interactive 1:1 Sony α7R III Virtual Camera Studio with real-time `.ARW` Bayer demosaic EVF, Tab 7 menu, live 64-slot `DDR1` ring-buffer X-ray, virtual SD speed throttle, and 1-click CinemaDNG export.
 - **[`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) & [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h)** — Freestanding C11 (`-ffreestanding -fno-builtin`, zero libc and zero `libgcc` dependencies) in-camera recorder state machine, HAL (`A7R3PlatformOps`), and Tab 7 menu controller API.
-- **[`src/a7r3_platform_r3_v310.c`](src/a7r3_platform_r3_v310.c), [`include/a7r3_platform_r3_v310.h`](include/a7r3_platform_r3_v310.h) & [`linker/a7r3_liro_cave.ld`](linker/a7r3_liro_cave.ld)** — Instruction-verified `ILCE-7RM3 v3.10` Split-OS hardware adapter isolating the `LIRO` kernel producer (read-only `v3.10` preflight fuse, non-blocking `TMO_POL=0` `DmmAlloc` across `240 MiB` `0x0321`/`0x02BC` `:uc` pools, 64->32->16f auto step-down, VSYNC-exact 4KB-padded 3D ring via `CamRdc0::Setup` @ `0x6379B5E5` + 10-arg `BuildTransferRingWindow` @ `0x63CD042B`, IRQ-free `AifSubDma::GetCurAddr` @ `0x63CCF4AB` polling, and L1+PL310 cache sync) from the `im.elf` userland consumer (`libInfraFsys.so` + `libInfraMediaCommon.so` zero-copy physical ADMA2 writes to `/dev/mmca`), page-aligned at `VMA 0x647EC000` (`PA 0x047EC000`, 128B cache-line-isolated `RingCtrl @ PA 0x047EC040`).
+- **[`src/a7r3_platform_r3_v310.c`](src/a7r3_platform_r3_v310.c), [`include/a7r3_platform_r3_v310.h`](include/a7r3_platform_r3_v310.h) & [`linker/a7r3_liro_cave.ld`](linker/a7r3_liro_cave.ld)** — Instruction-verified `ILCE-7RM3 v3.10` Split-OS hardware adapter isolating the `LIRO` kernel producer (`a7r3_liro_producer_tick`, read-only `v3.10` preflight fuse, non-blocking `TMO_POL=0` `DmmAlloc` across `240 MiB` `0x0321`/`0x02BC` `:uc` pools, 64->32->16f auto step-down, Fail-Closed `QUARANTINED` DMA stop witness, `INACT` standby reset, and L1+PL310 cache sync) from the `im.elf` userland consumer (dynamic `'A:'..'Z:'` `Fsys_GetDriveLetter` lookup + strict `8.3` `MOVxxxxx.CRW` zero-copy physical ADMA2 writes + `/tmp` NAND flash guard), page-aligned at `VMA 0x647EC000` (`PA 0x047EC000`, `RingCtrl @ PA 0x047EC040`).
+- **[`src/a7r3_tab7_addon.c`](src/a7r3_tab7_addon.c), [`include/a7r3_tab7_addon.h`](include/a7r3_tab7_addon.h) & [`tools/build_camera_artifacts.py`](tools/build_camera_artifacts.py)** — Clean-Room `im.elf` worker & Native Tab 7 Page 2 (`proc_id 0x7F07..0x7F0A`) C router with `/dev/mem` (`O_RDWR | O_SYNC`) mapper and ELF32 `DT_RELCOUNT == 0` (`-Wl,-z,nocombreloc`) verifier for `glibc 2.11.2`.
 - **[`tests/hil_camera_bench.c`](tests/hil_camera_bench.c) & [`Makefile`](Makefile)** — Hardware-in-the-Loop (HIL) simulator + bare-metal ARMv7 Thumb-2 zero-`__aeabi_` verification.
 - **[`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h)** — Clean-Room C11 hardware addresses, `A7R3CrawHeaderV1` (4096B), `A7R3WavHeader44` (44B), `A7R3FsysDirectArea`, and lock-free `A7R3CrawRingCtrl` ABI (`_Static_assert` verified).
 - **[`tools/a7r3_26k_craw_unpacker.py`](tools/a7r3_26k_craw_unpacker.py)** — Cross-platform C-accelerated `A7R3CRAW` simulator & CinemaDNG + WAV unpacker (`100+ fps` on Apple Silicon).

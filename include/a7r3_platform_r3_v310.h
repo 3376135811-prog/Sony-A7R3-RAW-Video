@@ -90,6 +90,11 @@ typedef int32_t  (*a7r3_fsys_seek_fn)(void *hndl, int64_t offset,
                                       int32_t whence, int64_t *out_new_pos);
 typedef int32_t  (*a7r3_fsys_flush_fn)(void *hndl);
 typedef int32_t  (*a7r3_fsys_close_fn)(void *hndl);
+/* Instruction-verified @ `libObj.so 0x1581B8` & `0x158764`:
+ *   - `Fsys_GetDriveLetter(dev_path)` returns ASCII `'A'..'Z'` (`0x41..0x5A`) for mounted `/dev/mmc*`!
+ *   - `Fsys_GetFreeSpace(drive_letter, out_info40)` returns `0` when `'A'..'Z'` is mounted & ready! */
+typedef int32_t  (*a7r3_fsys_get_drive_letter_fn)(const char *dev_path);
+typedef int32_t  (*a7r3_fsys_get_free_space_fn)(int32_t drive_letter, void *out_info40);
 typedef int32_t  (*a7r3_mcmn_set_direct_area_fn)(uint32_t total_bytes,
                                                  uint32_t align_bytes,
                                                  const A7R3FsysDirectArea *area_list,
@@ -107,6 +112,9 @@ typedef struct A7R3InfraFsysSymtab {
     a7r3_fsys_close_fn             fsys_close;
     a7r3_mcmn_set_direct_area_fn   set_direct_area;
     a7r3_mcmn_clear_direct_area_fn clear_direct_area;
+    /* Optional dynamic PrFILE2 drive discovery (`NULL`-safe for host tests) */
+    a7r3_fsys_get_drive_letter_fn  get_drive_letter;
+    a7r3_fsys_get_free_space_fn    get_free_space;
 } A7R3InfraFsysSymtab;
 
 /* Optional `LIRO` kernel symbol override table (NULL on real ARMv7 hardware -> uses verified
@@ -163,6 +171,8 @@ typedef struct A7R3R3V310TargetCtx {
     uint32_t              active_ring_bytes;
     uint32_t              active_raw_bytes;
     uint32_t              last_hw_slot;
+    uint32_t              stop_settled_cur_pa;
+    bool                  dma_quarantined;
 
     /* Bound `libInfraFsys.so` dispatch table & open file handle slots */
     A7R3InfraFsysSymtab   fsys;
@@ -183,7 +193,8 @@ typedef struct A7R3CaveResidentHeader {
     uint32_t ring_ctrl_pa;       /* +0x10: 0x047EC040 */
     uint32_t ring_ctrl_vma;      /* +0x14: 0x647EC040 */
     uint32_t isr_irq0f_vma;      /* +0x18: Thumb VMA of a7r3_r3v310_dfe_irq0f_isr */
-    uint32_t reserved_pad[9];    /* +0x1C..+0x3F: Exact 64-byte L1/L2 cache line */
+    uint32_t tick_entry_vma;     /* +0x1C: Thumb VMA of a7r3_r3v310_cave_periodic_tick */
+    uint32_t reserved_pad[8];    /* +0x20..+0x3F: Exact 64-byte L1/L2 cache line */
 } A7R3CaveResidentHeader;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
@@ -236,8 +247,15 @@ uint32_t a7r3_liro_producer_sync_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRing
 /* Stops CamAif/CamRdc cleanly, snapshots final `CurAddr` frame count, and sets STOPPING */
 void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
 
-/* Releases Dmm `:uc` pool after Linux consumer finishes opening/draining (`!consumer_busy`) */
+/* Releases Dmm `:uc` pool ONLY if DMA settled & consumer idle; otherwise enters QUARANTINED! */
 void a7r3_liro_producer_release_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
+
+/* Handles physical power-switch suspend (`INACT`): halts DMA & clears stale pre-WBI DMM state */
+void a7r3_liro_producer_on_standby_inact(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
+
+/* Single-call O(1) cooperative state-machine tick for zero-`.text` GOT/vtable hooking in `LIRO` */
+void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
+void a7r3_r3v310_cave_periodic_tick(void);
 
 /* Invalidates L1 + PL310 L2 on Consumer Cache Line 1 (+0x40..+0x7F) and reads `host_cmd` / `consumer_ack_st` */
 A7R3HostCmd  a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl);
@@ -253,18 +271,27 @@ typedef struct A7R3LinuxConsumer {
     A7R3InfraFsysSymtab fsys;             /* Resolved via dlsym(RTLD_DEFAULT, ...) */
     A7R3ClipCameraMeta  cam_meta;         /* Clip ISO/WB/7010 metadata */
     const uint8_t      *lpcm_user_va;     /* Optional userland VA of ProISP LPCM ring */
-    void               *craw_hndl;        /* Active Fsys_Open handle for .CRAW */
-    void               *wav_hndl;         /* Active Fsys_Open handle for .WAV */
-    char                media_dir[224];   /* Default: "/dev/mmca" */
+    void               *craw_hndl;        /* Active Fsys_Open handle for .CRW (8.3) */
+    void               *wav_hndl;         /* Active Fsys_Open handle for .WAV (8.3) */
+    char                media_dir[224];   /* Dynamic PrFILE2 drive ("A:".."Z:") or host dir */
     char                craw_path[256];
     char                wav_path[256];
     _Alignas(4096) A7R3CrawHeaderV1 hdr_page;
 } A7R3LinuxConsumer;
 
+/* Returns true if `path` targets camera NAND flash (`/dev/nflash*`, `/usr`, `/etc`, `/system`,
+ * `/setting`, or `/tmp` (`nflasha2`) — while explicitly allowing `/tmp_bt` `tmpfs` RAM!) */
+bool a7r3_is_forbidden_camera_flash_path(const char *path);
+
 A7R3Status a7r3_linux_consumer_init(A7R3LinuxConsumer *cons,
                                     A7R3CrawRingCtrl *mapped_ctrl,
                                     const A7R3InfraFsysSymtab *fsys_syms,
                                     const char *media_dir);
+
+/* Dynamically resolves removable SD card drive (`"A:"`..`"Z:"`) via `Fsys_GetDriveLetter`
+ * (`libObj.so @ 0x1581B8`) with `'A'..'Z'` `Fsys_GetFreeSpace` fallback! */
+A7R3Status a7r3_linux_consumer_resolve_sd_drive(A7R3LinuxConsumer *cons,
+                                                char out_drive_root[8]);
 
 /* Optional: attach userland-mapped CODEC A 48kHz stereo circular LPCM buffer for `.WAV` sync */
 A7R3Status a7r3_linux_consumer_attach_lpcm(A7R3LinuxConsumer *cons,

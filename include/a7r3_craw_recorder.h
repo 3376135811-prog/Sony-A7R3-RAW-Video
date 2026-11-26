@@ -88,11 +88,11 @@ typedef struct A7R3CrawRecorder {
     uint32_t           ring_alloc_bytes;      /* Total allocated bytes in Dmm 0x02B4 */
     uint32_t           preferred_ring_frames; /* User preference (64 or 32) before step-down */
 
-    int                craw_fd;               /* Open file descriptor for MOVxxxxx.CRAW */
-    int                wav_fd;                /* Open file descriptor for MOVxxxxx.WAV */
-    char               craw_path[256];        /* e.g. "/dev/mmca/MOV00001.CRAW" */
-    char               wav_path[256];         /* e.g. "/dev/mmca/MOV00001.WAV" */
-    char               media_dir[224];        /* Output directory prefix */
+    int                craw_fd;               /* Open file descriptor for MOVxxxxx.CRW  */
+    int                wav_fd;                /* Open file descriptor for MOVxxxxx.WAV  */
+    char               craw_path[256];        /* e.g. "A:/MOV00001.CRW" (strict 8.3!)   */
+    char               wav_path[256];         /* e.g. "A:/MOV00001.WAV" (strict 8.3!)   */
+    char               media_dir[224];        /* Output directory / PrFILE2 drive root  */
 
     /* Sector-aligned staging page for the 4096B A7R3CRAW header */
     _Alignas(4096) A7R3CrawHeaderV1 hdr_page;

@@ -124,11 +124,11 @@ make all test
 # （或者方式 B：纯命令行快速模拟切片）
 python3 tools/a7r3_26k_craw_unpacker.py simulate \
   --donor-arw /path/to/your/DSC00001.ARW \
-  --output ./hil_out/MOV00001.CRAW
+  --output ./hil_out/MOV00001.CRW
 
 # 2. 约 0.23 秒极速解包为达芬奇 .cinemadng 14-bit 线性视频包，并自动塞入同步音轨 MOV00001.wav
 python3 tools/a7r3_26k_craw_unpacker.py unpack \
-  --input ./hil_out/MOV00001.CRAW \
+  --input ./hil_out/MOV00001.CRW \
   --output-dir ./MOV00001.cinemadng
 ```
 
@@ -145,7 +145,8 @@ python3 tools/a7r3_26k_craw_unpacker.py unpack \
 | :--- | :--- |
 | [`tools/a7r3_virtual_camera_studio.py`](tools/a7r3_virtual_camera_studio.py) & [`src/a7r3_studio_bridge.c`](src/a7r3_studio_bridge.c) | **1:1 索尼 α7R III 可视化虚拟相机工作台**：支持机背 `MENU`/`Tab 7` 操控、`.ARW` 实时彩色冲印取景、`DDR1` 64 槽环形 DMA 透视、SD 慢卡掉速压测滑块与一键达芬奇合包 |
 | [`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) | **机内 C11 录制器核心引擎源码**：零标准库与零 `libgcc` 依赖（`-ffreestanding`），实现 `CamRdc` 四档 4KB 对齐裁切、`64/32` 帧无锁零折断 SPSC 消费、掉帧保护与 `48kHz .WAV` 循环池落盘 |
-| [`src/a7r3_platform_r3_v310.c`](src/a7r3_platform_r3_v310.c) & [`linker/a7r3_liro_cave.ld`](linker/a7r3_liro_cave.ld) | **`ILCE-7RM3 v3.10` 真机双域安全绑定层与页对齐链接脚本**：严格隔离 `LIRO` 内核生产者（非阻塞 `DmmAlloc` + 10 参数 `CamAif` 3D 环 + 64->32 帧自适应降级）与 `im.elf` 用户态消费者（`libInfraFsys.so` + `libInfraMediaCommon.so` `/dev/mmca` 物理零拷贝直写），锁死 `PA 0x047EC000`（`RingCtrl @ PA 0x047EC040`） |
+| [`src/a7r3_platform_r3_v310.c`](src/a7r3_platform_r3_v310.c) & [`linker/a7r3_liro_cave.ld`](linker/a7r3_liro_cave.ld) | **`ILCE-7RM3 v3.10` 真机双域安全绑定层与页对齐链接脚本**：严格隔离 `LIRO` 内核生产者（单入口 `a7r3_liro_producer_tick`、非阻塞 `DmmAlloc`、`Fail-Closed` 停机隔离 `QUARANTINED`、休眠 `INACT` 复位）与 `im.elf` 用户态消费者（动态 `'A:'..'Z:'` `Fsys_GetDriveLetter` 探测 + `8.3` `MOVxxxxx.CRW` 物理零拷贝 `ADMA2` 直写 + `/tmp` 闪存禁写保护），锁死 `PA 0x047EC000`（`RingCtrl @ PA 0x047EC040`） |
+| [`src/a7r3_tab7_addon.c`](src/a7r3_tab7_addon.c), [`include/a7r3_tab7_addon.h`](include/a7r3_tab7_addon.h) & [`tools/build_camera_artifacts.py`](tools/build_camera_artifacts.py) | **原生菜单第 7 大类第 2 页 (`0x7F07..0x7F0A`) 纯内存宿主模块与 `DT_RELCOUNT = 0` 构建校验器**：封装 `/dev/mem` (`O_RDWR\|O_SYNC`) 映射、`dlsym` 动态绑定、后台写卡 `pthread`（禁调 `viewUnified2` 与 `dlclose`）及 `glibc 2.11.2` `-z nocombreloc` 防崩检查 |
 | [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h) & [`include/a7r3_platform_r3_v310.h`](include/a7r3_platform_r3_v310.h) | **平台抽象层 (`A7R3PlatformOps`)、逐指令核实的真机 AAPCS 函数指针表与原生第 7 菜单页 (`Tab 7`) 控制 API** |
 | [`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h) | **跨端共享 C11 硬件协议头文件**：含 `v3.10` 全部核实地址、`A7R3CrawHeaderV1` (4096B)、`A7R3WavHeader44` (44B) 与 128B 双缓存行隔离控制块 (`PA 0x047EC040`) |
 | [`tests/hil_camera_bench.c`](tests/hil_camera_bench.c) & [`Makefile`](Makefile) | **硬件中断级仿真测试台（HIL Simulator）**：在 Mac/Linux 内存模拟 `CamAif` 3D DMA、`0x0f` 帧中断、`ProISP` 音频环回绕、`ADMA2` 4KB 对齐强校验与零 `__aeabi_` 裸机编译检查 |

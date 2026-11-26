@@ -24,6 +24,7 @@
 
 #include "../include/a7r3_craw_recorder.h"
 #include "../include/a7r3_platform_r3_v310.h"
+#include "../include/a7r3_tab7_addon.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -396,9 +397,40 @@ typedef struct MockInfraFsysState {
     uint32_t fail_after_adma2_batches;
     bool     fail_open;
     bool     inject_stop_mid_open;
+    char     prfile_drive_dir[224];
+    int32_t  mock_slot1_drive;
 } MockInfraFsysState;
 
 static MockInfraFsysState g_mock_fsys;
+
+static int32_t mock_fsys_get_drive_letter(const char *dev_path) {
+    if (!dev_path || g_mock_fsys.mock_slot1_drive < 'A' || g_mock_fsys.mock_slot1_drive > 'Z') {
+        return -1;
+    }
+    if (strcmp(dev_path, A7R3_FSYS_SLOT1_PART) == 0 || strcmp(dev_path, A7R3_FSYS_SLOT1_MOUNT) == 0) {
+        return g_mock_fsys.mock_slot1_drive;
+    }
+    return -1;
+}
+
+static int32_t mock_fsys_get_free_space(int32_t drive_letter, void *out_info40) {
+    if (!out_info40) return -1;
+    uint32_t *w = (uint32_t *)out_info40;
+    memset(w, 0, 40U);
+    if (drive_letter == 'A') {
+        /* Simulated tiny 16 MiB internal flash partition */
+        w[0] = 16U * 1024U * 1024U;
+        w[1] = 0U;
+        return 0;
+    }
+    if (drive_letter == 'C') {
+        /* Simulated 128 GiB UHS-II V90 SDXC card */
+        w[0] = 0U;
+        w[1] = 32U;
+        return 0;
+    }
+    return -1;
+}
 
 static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) {
     if (g_mock_fsys.fail_open || !path || !out_hndl || mode != A7R3_FSYS_OPEN_MODE_CREATE_RW) return -1;
@@ -409,6 +441,20 @@ static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) 
         struct timespec ts = { 0, 2000000L }; /* 2 ms slow exFAT open window */
         nanosleep(&ts, NULL);
     }
+    char translated[512];
+    const char *host_path = path;
+    /* Enforce Sony `fsys_CreatePathInfo` (`0x1CFF8`) strict 8.3 filename check on `"X:/..."` paths! */
+    if (path[0] >= 'A' && path[0] <= 'Z' && path[1] == ':' && path[2] == '/') {
+        const char *leaf = path + 3;
+        const char *dot  = strchr(leaf, '.');
+        size_t stem_len  = dot ? (size_t)(dot - leaf) : strlen(leaf);
+        size_t ext_len   = dot ? strlen(dot + 1) : 0U;
+        if (strchr(leaf, '/') != NULL || stem_len == 0U || stem_len > 8U || ext_len > 3U) {
+            return -0x7FFFFFBF; /* 0x80000041 8.3 violation rejected by real libInfraFsys.so! */
+        }
+        snprintf(translated, sizeof(translated), "%s/%s", g_mock_fsys.prfile_drive_dir, leaf);
+        host_path = translated;
+    }
     int slot = -1;
     for (int i = 0; i < 4; ++i) {
         if (g_mock_fsys.fds[i] < 0) {
@@ -417,7 +463,7 @@ static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) 
         }
     }
     if (slot < 0) return -1;
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    int fd = open(host_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd < 0) return -1;
     g_mock_fsys.fds[slot] = fd;
     *out_hndl             = &g_mock_fsys.fds[slot];
@@ -517,6 +563,7 @@ typedef struct MockLiroKernelState {
     uint32_t             trig_en_mask;
     volatile uint32_t    live_cur_pa;
     bool                 camaif_started;
+    bool                 inject_runaway_dma_after_stop;
 } MockLiroKernelState;
 
 static MockLiroKernelState g_mock_liro;
@@ -649,6 +696,10 @@ static void mock_liro_set_thresh(void *subdma_this, uint32_t a, uint32_t b) {
 static uint32_t mock_liro_get_cur(void *subdma_this) {
     if (!subdma_this) {
         return 0U;
+    }
+    if (!g_mock_liro.camaif_started && g_mock_liro.inject_runaway_dma_after_stop) {
+        /* Simulate runaway hardware DMA continuing to advance CurAddr after CamAif::Stop! */
+        return __atomic_fetch_add(&g_mock_liro.live_cur_pa, 4096U, __ATOMIC_ACQ_REL) + 4096U;
     }
     return __atomic_load_n(&g_mock_liro.live_cur_pa, __ATOMIC_ACQUIRE);
 }
@@ -1496,9 +1547,210 @@ static int run_self_tests(const char *tmp_dir) {
     free(g_mock_liro.pool_backing);
     printf("  [PASS] Test 12: 12,000-step random CurAddr conservation & mid-Fsys_Open STOP race\n");
 
+    /* --- Test 13: Dynamic `'A:'..'Z:'` Drive Resolver, Strict `8.3` `.CRW` & `/tmp` Flash Guard --- */
+    if (!a7r3_is_forbidden_camera_flash_path("/tmp") ||
+        !a7r3_is_forbidden_camera_flash_path("/tmp/profile") ||
+        !a7r3_is_forbidden_camera_flash_path("/usr/lib/libIMDB.so") ||
+        !a7r3_is_forbidden_camera_flash_path("/etc/ld.so.preload") ||
+        !a7r3_is_forbidden_camera_flash_path("/dev/nflasha2") ||
+        !a7r3_is_forbidden_camera_flash_path("/system/av-cam.bin") ||
+        a7r3_is_forbidden_camera_flash_path("/tmp_bt") ||
+        a7r3_is_forbidden_camera_flash_path("/tmp_bt/addon_ram.so") ||
+        a7r3_is_forbidden_camera_flash_path("B:/MOV00001.CRW")) {
+        fprintf(stderr, "FAIL: Test 13 NAND flash vs /tmp_bt RAM path guard mismatch!\n");
+        return 1;
+    }
+
+    memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+    for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+    snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+    g_mock_fsys.mock_slot1_drive = 'B'; /* Simulate cold boot where Slot 1 mounted as 'B:'! */
+
+    A7R3InfraFsysSymtab fsys_t13 = fsys_t9;
+    fsys_t13.get_drive_letter = mock_fsys_get_drive_letter;
+    fsys_t13.get_free_space   = mock_fsys_get_free_space;
+
+    A7R3LinuxConsumer cons13;
+    if (a7r3_linux_consumer_init(&cons13, &g_a7r3_shared_ring_ctrl, &fsys_t13, "/dev/nflasha2") !=
+        A7R3_ERR_INVALID_ARG) {
+        fprintf(stderr, "FAIL: Test 13 consumer_init did not reject /dev/nflasha2!\n");
+        return 1;
+    }
+    if (a7r3_linux_consumer_init(&cons13, &g_a7r3_shared_ring_ctrl, &fsys_t13, A7R3_FSYS_SLOT1_MOUNT) != A7R3_OK ||
+        strcmp(cons13.media_dir, "B:") != 0) {
+        fprintf(stderr, "FAIL: Test 13 expected dynamic drive 'B:', got '%s'\n", cons13.media_dir);
+        return 1;
+    }
+    /* Also verify fallback `'A'..'Z'` free-space scan picks 128 GiB SD `'C:'` over 16 MiB `'A:'`! */
+    cons13.fsys.get_drive_letter = NULL;
+    char drv_out[8] = { 0 };
+    if (a7r3_linux_consumer_resolve_sd_drive(&cons13, drv_out) != A7R3_OK ||
+        strcmp(drv_out, "C:") != 0 || strcmp(cons13.media_dir, "C:") != 0) {
+        fprintf(stderr, "FAIL: Test 13 free-space fallback expected 'C:', got '%s'\n", drv_out);
+        return 1;
+    }
+    printf("  [PASS] Test 13: Dynamic 'A:'..'Z:' drive resolver, 8.3 .CRW check & /tmp nflasha2 guard\n");
+
+    /* --- Test 14: End-to-End `A7R3Tab7Addon` Worker + `a7r3_liro_producer_tick` + Fail-Closed Quarantine --- */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'B';
+
+        const uint32_t kPool136M     = 136U * 1024U * 1024U;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool136M;
+        g_mock_liro.pool_backing     = (uint8_t *)calloc(1U, kPool136M);
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool136M;
+        g_mock_fsys.ddr1_backing     = g_mock_liro.pool_backing;
+
+        A7R3R3V310TargetCtx ctx14;
+        memset(&ctx14, 0, sizeof(ctx14));
+        if (a7r3_liro_producer_bind_symtab(&ctx14, &liro_syms) != A7R3_OK ||
+            a7r3_liro_producer_init(&ctx14, &sim_camaif) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 14 producer_init\n");
+            return 1;
+        }
+
+        uint8_t *lpcm14 = (uint8_t *)calloc(1U, 32768U);
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+        g_a7r3_shared_ring_ctrl.lpcm_write_off  = 0U;
+        g_a7r3_shared_ring_ctrl.clip_index      = 12U;
+
+        A7R3Tab7Addon addon;
+        if (a7r3_tab7_addon_init(&addon, &g_a7r3_shared_ring_ctrl, &fsys_t13,
+                                 lpcm14, A7R3_FSYS_SLOT1_MOUNT) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 14 tab7_addon_init\n");
+            return 1;
+        }
+
+        /* Verify Tab 7 Page 2 (`0x7F07..0x7F0A`) menu router & UTF-8 labels */
+        if (!a7r3_tab7_owns_proc_id(A7R3_TAB7_PROC_ENABLE) ||
+            a7r3_tab7_owns_proc_id(0x7F01U) ||
+            a7r3_tab7_get_utf8_label(A7R3_TAB7_RES_ITEM_ENABLE) == NULL ||
+            a7r3_tab7_set_value(&addon, A7R3_TAB7_PROC_RING_FRAMES, 1 /* 32f */) != 0 ||
+            a7r3_tab7_set_value(&addon, A7R3_TAB7_PROC_PRESET, 0 /* 2.6K 24p */) != 0 ||
+            a7r3_tab7_is_grayout(&addon, A7R3_TAB7_PROC_PRESET) != 0) {
+            fprintf(stderr, "FAIL: Test 14 Tab 7 Page 2 menu routing check failed!\n");
+            return 1;
+        }
+
+        if (a7r3_tab7_addon_start_worker(&addon) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 14 start_worker\n");
+            return 1;
+        }
+
+        /* 1. Press MOVIE REC to start clip (`B:/MOV00013.CRW` + `B:/MOV00013.WAV`) */
+        if (a7r3_tab7_on_movie_rec_button(&addon, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 14 MOVIE REC start\n");
+            return 1;
+        }
+        /* Single cooperative `a7r3_liro_producer_tick` allocates DMM & starts CamAif! */
+        a7r3_liro_producer_tick(&ctx14, &g_a7r3_shared_ring_ctrl);
+        if (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_RUNNING ||
+            a7r3_tab7_is_grayout(&addon, A7R3_TAB7_PROC_PRESET) != 1) {
+            fprintf(stderr, "FAIL: Test 14 tick did not enter RUNNING / grayout!\n");
+            return 1;
+        }
+
+        /* Wait for background `im.elf` worker thread to open `B:/MOV00013.CRW` */
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.consumer_ack_st, __ATOMIC_ACQUIRE) !=
+               (uint32_t)A7R3_REC_RUNNING) {
+            struct timespec ts = { 0, 100000L };
+            nanosleep(&ts, NULL);
+        }
+        const uint32_t rspan14 = __atomic_load_n(&g_a7r3_shared_ring_ctrl.frame_bytes, __ATOMIC_ACQUIRE) *
+                                 __atomic_load_n(&g_a7r3_shared_ring_ctrl.ring_frames, __ATOMIC_ACQUIRE);
+        for (uint32_t fn = 0U; fn < 20U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, rspan14);
+            uint32_t wp = __atomic_load_n(&g_a7r3_shared_ring_ctrl.lpcm_write_off, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_a7r3_shared_ring_ctrl.lpcm_write_off, (wp + 256U) % 32768U, __ATOMIC_RELEASE);
+            a7r3_liro_producer_tick(&ctx14, &g_a7r3_shared_ring_ctrl);
+        }
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.written_frames, __ATOMIC_ACQUIRE) < 16U) {
+            struct timespec ts = { 0, 100000L };
+            nanosleep(&ts, NULL);
+        }
+
+        /* Press MOVIE REC again to stop -> `tick` halts DMA -> worker drains 4 tail frames -> `tick` frees DMM */
+        if (a7r3_tab7_on_movie_rec_button(&addon, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 14 MOVIE REC stop\n");
+            return 1;
+        }
+        a7r3_liro_producer_tick(&ctx14, &g_a7r3_shared_ring_ctrl);
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.consumer_ack_st, __ATOMIC_ACQUIRE) !=
+               (uint32_t)A7R3_REC_ARMED) {
+            struct timespec ts = { 0, 100000L };
+            nanosleep(&ts, NULL);
+        }
+        a7r3_liro_producer_tick(&ctx14, &g_a7r3_shared_ring_ctrl);
+
+        if (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_ARMED ||
+            __atomic_load_n(&g_a7r3_shared_ring_ctrl.written_frames, __ATOMIC_ACQUIRE) != 20U ||
+            strcmp(addon.consumer.craw_path, "B:/MOV00013.CRW") != 0 ||
+            g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 14 clip 13 verification failed (path=%s wf=%u)\n",
+                    addon.consumer.craw_path,
+                    __atomic_load_n(&g_a7r3_shared_ring_ctrl.written_frames, __ATOMIC_ACQUIRE));
+            return 1;
+        }
+
+        /* 2. Test physical power-switch standby (`INACT`) -> disarms cleanly to `IDLE` */
+        a7r3_tab7_on_power_inact(&addon);
+        a7r3_liro_producer_tick(&ctx14, &g_a7r3_shared_ring_ctrl);
+        if (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_IDLE) {
+            fprintf(stderr, "FAIL: Test 14 standby INACT did not transition to IDLE!\n");
+            return 1;
+        }
+
+        /* 3. Re-arm, start, and inject runaway DMA after stop -> prove Fail-Closed QUARANTINED! */
+        (void)a7r3_tab7_set_value(&addon, A7R3_TAB7_PROC_ENABLE, 1);
+        a7r3_liro_producer_tick(&ctx14, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_on_movie_rec_button(&addon, NULL);
+        a7r3_liro_producer_tick(&ctx14, &g_a7r3_shared_ring_ctrl);
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.consumer_ack_st, __ATOMIC_ACQUIRE) !=
+               (uint32_t)A7R3_REC_RUNNING) {
+            struct timespec ts = { 0, 100000L };
+            nanosleep(&ts, NULL);
+        }
+
+        uint32_t frees_before_quarantine = g_mock_liro.free_calls;
+        g_mock_liro.inject_runaway_dma_after_stop = true;
+        (void)a7r3_tab7_on_movie_rec_button(&addon, NULL);
+        a7r3_liro_producer_tick(&ctx14, &g_a7r3_shared_ring_ctrl);
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.consumer_ack_st, __ATOMIC_ACQUIRE) !=
+               (uint32_t)A7R3_REC_ARMED) {
+            struct timespec ts = { 0, 100000L };
+            nanosleep(&ts, NULL);
+        }
+        /* Attempt release while runaway DMA is still moving CurAddr -> MUST QUARANTINE & NOT FREE! */
+        a7r3_liro_producer_tick(&ctx14, &g_a7r3_shared_ring_ctrl);
+        char quar_osd[96];
+        (void)a7r3_craw_format_ctrl_osd_status(&g_a7r3_shared_ring_ctrl, quar_osd, sizeof(quar_osd));
+        if (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_QUARANTINED ||
+            g_mock_liro.free_calls != frees_before_quarantine ||
+            !g_mock_liro.handle_in_use[0] ||
+            strstr(quar_osd, "QUAR") == NULL ||
+            a7r3_tab7_on_movie_rec_button(&addon, NULL) != A7R3_ERR_BAD_STATE) {
+            fprintf(stderr, "FAIL: Test 14 Fail-Closed DMA Quarantine violated (st=%u frees=%u/%u osd='%s')!\n",
+                    __atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE),
+                    g_mock_liro.free_calls, frees_before_quarantine, quar_osd);
+            return 1;
+        }
+
+        (void)a7r3_tab7_addon_stop_and_join(&addon);
+        free(lpcm14);
+        free(g_mock_liro.pool_backing);
+    }
+    printf("  [PASS] Test 14: Tab 7 Page 2 worker + LIRO single-tick + INACT standby + Fail-Closed Quarantine\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
-    for (int ci = 1; ci <= 14; ++ci) {
+    for (int ci = 1; ci <= 16; ++ci) {
+        snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.CRW",  tmp_dir, ci); unlink(pbuf);
         snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.CRAW", tmp_dir, ci); unlink(pbuf);
         snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.WAV",  tmp_dir, ci); unlink(pbuf);
     }
