@@ -889,7 +889,7 @@ def cmd_unpack(args):
     unpacked_count = 0
     max_total = args.max_frames if args.max_frames else None
 
-    for seg_path in segments:
+    for seg_ord, seg_path in enumerate(segments):
         if max_total is not None and unpacked_count >= max_total:
             break
         seg_sz = seg_path.stat().st_size
@@ -899,6 +899,19 @@ def cmd_unpack(args):
                 seg_hdr = unpack_craw_header(seg_probe)
                 if seg_hdr is None:
                     break
+                if seg_ord > 0:
+                    # Reject stale leftover `.C01..C99` files from an earlier Pure-RAM battery session!
+                    exp_first = start_tc_frame + unpacked_count
+                    if (
+                        int(seg_hdr.get("segment_index", -1)) != seg_ord
+                        or int(seg_hdr.get("first_frame_idx", -1)) != exp_first
+                        or int(seg_hdr.get("width", 0)) != width
+                        or int(seg_hdr.get("height", 0)) != height
+                        or int(seg_hdr.get("frame_bytes", 0)) != slot_bytes
+                        or int(seg_hdr.get("iso", 0)) != iso
+                        or int(seg_hdr.get("shutter_den", 0)) != shutter_den
+                    ):
+                        break
                 seg_decl = int(seg_hdr.get("total_frames", 0))
             else:
                 seg_decl = 0

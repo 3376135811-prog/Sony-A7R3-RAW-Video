@@ -790,18 +790,12 @@ void a7r3_craw_isr_audio_wp(A7R3CrawRecorder *rec, uint32_t new_lpcm_write_off) 
     CRAW_STORE_REL(&rec->ctrl.lpcm_write_off, aligned);
 }
 
-A7R3Status a7r3_craw_writer_step(A7R3CrawRecorder *rec, uint32_t *out_flushed_frames) {
+static A7R3Status craw_flush_batches_inner(A7R3CrawRecorder *rec,
+                                           uint32_t st,
+                                           uint32_t *out_flushed_frames) {
     if (out_flushed_frames) {
         *out_flushed_frames = 0U;
     }
-    if (!rec) {
-        return A7R3_ERR_INVALID_ARG;
-    }
-    uint32_t st = CRAW_LOAD_ACQ(&rec->ctrl.state);
-    if (st != (uint32_t)A7R3_REC_RUNNING && st != (uint32_t)A7R3_REC_STOPPING) {
-        return A7R3_ERR_BAD_STATE;
-    }
-
     const uint32_t ring_n    = rec->ctrl.ring_frames;
     const uint32_t ring_mask = ring_n - 1U;
     const uint32_t fbytes    = rec->ctrl.frame_bytes;
@@ -837,8 +831,6 @@ A7R3Status a7r3_craw_writer_step(A7R3CrawRecorder *rec, uint32_t *out_flushed_fr
         uint32_t cur_wf = CRAW_LOAD_ACQ(&rec->ctrl.written_frames);
         if (max_f > 0U && (cur_wf + batch_n) > max_f) {
             if (st == (uint32_t)A7R3_REC_RUNNING) {
-                CRAW_STORE_REL(&rec->ctrl.auto_stopped_max, 1U);
-                (void)a7r3_craw_on_rec_stop(rec);
                 if (out_flushed_frames) {
                     *out_flushed_frames = flushed_total;
                 }
@@ -878,6 +870,25 @@ A7R3Status a7r3_craw_writer_step(A7R3CrawRecorder *rec, uint32_t *out_flushed_fr
     return ast;
 }
 
+A7R3Status a7r3_craw_writer_step(A7R3CrawRecorder *rec, uint32_t *out_flushed_frames) {
+    if (out_flushed_frames) {
+        *out_flushed_frames = 0U;
+    }
+    if (!rec) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    uint32_t st = CRAW_LOAD_ACQ(&rec->ctrl.state);
+    if (st != (uint32_t)A7R3_REC_RUNNING && st != (uint32_t)A7R3_REC_STOPPING) {
+        return A7R3_ERR_BAD_STATE;
+    }
+    A7R3Status rc = craw_flush_batches_inner(rec, st, out_flushed_frames);
+    if (rc == A7R3_ERR_CLIP_LIMIT && st == (uint32_t)A7R3_REC_RUNNING) {
+        CRAW_STORE_REL(&rec->ctrl.auto_stopped_max, 1U);
+        (void)a7r3_craw_on_rec_stop(rec);
+    }
+    return rc;
+}
+
 A7R3Status a7r3_craw_on_rec_stop(A7R3CrawRecorder *rec) {
     if (!rec) {
         return A7R3_ERR_INVALID_ARG;
@@ -893,8 +904,8 @@ A7R3Status a7r3_craw_on_rec_stop(A7R3CrawRecorder *rec) {
     }
     rec->ops.camaif_stop(rec->ops.user_ctx);
 
-    /* 2. Flush any complete 8-frame batches first */
-    A7R3Status st = a7r3_craw_writer_step(rec, NULL);
+    /* 2. Flush any complete 8-frame batches first (via non-recursive inner helper -> 100% DAG!) */
+    A7R3Status st = craw_flush_batches_inner(rec, (uint32_t)A7R3_REC_STOPPING, NULL);
     if (st != A7R3_OK) {
         patch_clip_headers(rec);
         cleanup_open_resources(rec);

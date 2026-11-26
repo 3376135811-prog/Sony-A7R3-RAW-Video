@@ -411,7 +411,16 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
         "Fsys_GetFreeSpace",
         "mcmn_buf_SetDirectFileArea",
         "mcmn_buf_ClearDirectFileArea",
+        # All 9 libc / libdl / libpthread imports of `a7r3_craw_tab7_ram.so`:
+        "dlsym",
+        "open",
+        "read",
+        "close",
         "syscall",
+        "munmap",
+        "usleep",
+        "pthread_create",
+        "pthread_join",
     ]
     for sym in required_dlsyms:
         assert sym in obj_syms, f"Symbol '{sym}' NOT found in v3.10 libObj.so .dynsym!"

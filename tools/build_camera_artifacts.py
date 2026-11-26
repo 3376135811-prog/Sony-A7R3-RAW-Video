@@ -359,6 +359,7 @@ def _patch_thumb2_branch24(buf: bytearray, off: int, P: int, S_thumb: int, r_typ
     addend = (raw25 - (1 << 25)) if s else raw25
 
     dest = (S_thumb & ~1) + addend
+    assert (S_thumb & 1) == 1, f"Thumb BL/B.W target missing Thumb bit 0 at {hex(S_thumb)} (P={hex(P)})"
     rel = dest - P
     if rel < -(1 << 24) or rel >= (1 << 24) or (rel & 1):
         raise ValueError(f"Thumb-2 branch out of 16MB range or misaligned: P={hex(P)} dest={hex(dest)}")
@@ -1191,23 +1192,51 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
 # ============================================================================
 
 def check_zero_forbidden_insns(objdump: str, binary_paths: list[Path]) -> None:
-    dis = subprocess.check_output(
-        [objdump, "-d", "--section=.text", "--mcpu=cortex-a9"] + [str(p) for p in binary_paths],
-        text=True,
-    )
+    import re
     forbidden = (
         "vmov", "vldr", "vstr", "vpush", "vpop", "vld", "vst",
         "vadd", "vsub", "vmul", "vdiv", "vcmp", "vcvt", "vmrs", "vmsr", "vneg", "vabs",
         "udiv", "sdiv", "ldrex", "strex",
     )
-    for line in dis.splitlines():
-        if "<unknown>" in line:
-            raise AssertionError(f"Undecoded <unknown> instruction in .text of {binary_paths}: {line}")
-        parts = line.split("\t")
-        if len(parts) >= 3:
-            mnem = parts[2].split()[0].lower()
-            if any(mnem.startswith(f) for f in forbidden):
-                raise AssertionError(f"Forbidden instruction '{mnem}' in {binary_paths}: {line}")
+    for bpath in binary_paths:
+        dis = subprocess.check_output(
+            [objdump, "-d", "--section=.text", "--mcpu=cortex-a9", str(bpath)],
+            text=True,
+        )
+        fn_calls: dict[str, set[str]] = {}
+        cur_fn: str | None = None
+        for line in dis.splitlines():
+            if "<unknown>" in line:
+                raise AssertionError(f"Undecoded <unknown> instruction in .text of {bpath}: {line}")
+            m_fn = re.match(r"^[0-9a-f]+\s+<([^>]+)>:", line)
+            if m_fn:
+                cur_fn = m_fn.group(1)
+                fn_calls.setdefault(cur_fn, set())
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                mnem = parts[2].split()[0].lower()
+                if any(mnem.startswith(f) for f in forbidden):
+                    raise AssertionError(f"Forbidden instruction '{mnem}' in {bpath}: {line}")
+                if cur_fn is not None:
+                    m_bl = re.search(r"\b(?:bl|b\.w)\s+0x[0-9a-f]+\s+<([^+>]+)>", line)
+                    if m_bl:
+                        fn_calls[cur_fn].add(m_bl.group(1))
+        # Prove the static call graph in `.text` is a 100% acyclic DAG (zero direct/mutual recursion)!
+        visiting: set[str] = set()
+        visited: set[str] = set()
+        def dfs(fn: str) -> None:
+            if fn in visited or fn not in fn_calls:
+                return
+            if fn in visiting:
+                raise AssertionError(f"Static recursion / call-graph cycle detected at '{fn}' in {bpath}!")
+            visiting.add(fn)
+            for callee in fn_calls[fn]:
+                dfs(callee)
+            visiting.remove(fn)
+            visited.add(fn)
+        for fn in list(fn_calls):
+            dfs(fn)
 
 
 def build_full_artifacts(out_dir: Path = BUILD_DIR, quiet: bool = False) -> int:

@@ -790,7 +790,8 @@ static bool r3v310_sync_live_lpcm_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRi
 
     ring_sz &= ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
     if (!got_live || ring_pa == 0U || (ring_pa & (A7R3_AUDIO_BLOCK_ALIGN - 1U)) != 0U ||
-        ring_sz < A7R3_AUDIO_BLOCK_ALIGN || ring_sz > (16U * 1024U * 1024U)) {
+        ring_sz < A7R3_AUDIO_BLOCK_ALIGN || ring_sz > (16U * 1024U * 1024U) ||
+        ring_pa > (0xFFFFFFFFUL - ring_sz)) {
         return false;
     }
     uint32_t wp_mod = 0U;
@@ -904,8 +905,18 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
         preset    = a7r3_craw_get_preset(preset_id);
     }
 
-    /* Refresh live `WriteLpcm0` (`0x641A3514`) ring base/size/WP BEFORE latching Frame-0 audio! */
-    (void)r3v310_sync_live_lpcm_ring(liro_ctx, ctrl);
+    /* Refresh live `WriteLpcm0` (`0x641A3514`) ring base/size/WP BEFORE latching Frame-0 audio!
+     * If live `WriteLpcm0` query is active on hardware (or custom hook) and reports audio OFF
+     * (e.g. S&Q mode), clear stale Clip-1 `lpcm_phys_base`/`lpcm_ring_bytes` so no empty 44B
+     * zombie `.WAV` is created on Clip 2! */
+    const bool has_live_lpcm_probe = (!liro_ctx->has_custom_liro_syms ||
+                                      liro_ctx->liro_syms.query_lpcm_ring != NULL);
+    if (!r3v310_sync_live_lpcm_ring(liro_ctx, ctrl) && has_live_lpcm_probe) {
+        V310_STORE_REL(&ctrl->lpcm_phys_base,  0U);
+        V310_STORE_REL(&ctrl->lpcm_ring_bytes, 0U);
+        V310_STORE_REL(&ctrl->lpcm_write_off,  0U);
+        V310_STORE_REL(&ctrl->lpcm_start_off,  0U);
+    }
 
     /* Allocate full 4KB-page-aligned VSYNC slot size (`4,096,000 B` @ 2.6K, `9,183,232 B` @ 4K)
      * across 240/200/150 MiB `:uc` pools with automatic `64 -> 32 -> 16` frame step-down! */
@@ -1137,6 +1148,9 @@ void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ct
     }
 
     A7R3HostCmd cmd = a7r3_liro_producer_poll_cmd(ctrl);
+    if (cmd != A7R3_CMD_START_REC) {
+        liro_ctx->start_cmd_latched = false;
+    }
     if (cmd == A7R3_CMD_STANDBY_INACT) {
         a7r3_liro_producer_on_standby_inact(liro_ctx, ctrl);
         return;
@@ -1164,10 +1178,16 @@ void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ct
         if (cmd == A7R3_CMD_DISARM && st != (uint32_t)A7R3_REC_IDLE) {
             V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_IDLE);
             v310_sync_producer_cacheline(ctrl);
-        } else if (cmd == A7R3_CMD_ARM && st == (uint32_t)A7R3_REC_IDLE) {
+        } else if (cmd == A7R3_CMD_ARM &&
+                   (st == (uint32_t)A7R3_REC_IDLE || st == (uint32_t)A7R3_REC_ERROR)) {
+            V310_STORE_REL(&ctrl->last_hw_err, 0);
             V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_ARMED);
             v310_sync_producer_cacheline(ctrl);
-        } else if (cmd == A7R3_CMD_START_REC && !liro_ctx->dmm_allocated) {
+        } else if (cmd == A7R3_CMD_START_REC &&
+                   !liro_ctx->dmm_allocated &&
+                   !liro_ctx->start_cmd_latched) {
+            /* Edge-latched so a `DmmAlloc` `NO_MEM` failure NEVER causes a 60Hz retry storm! */
+            liro_ctx->start_cmd_latched = true;
             A7R3CrawPresetId req_p = (A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->req_preset_id);
             uint32_t req_rf        = V310_LOAD_ACQ(&ctrl->req_ring_frames);
             (void)a7r3_liro_producer_start(liro_ctx, ctrl, req_p, req_rf);

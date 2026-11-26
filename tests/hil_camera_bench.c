@@ -2651,6 +2651,126 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 21: Zero-deadlock QUARANTINED pthread salvage + prctl-proof /proc/self/cmdline check\n");
 
+    /* --- Test 22: 5-Pass Nitpick Audit (Zero 60Hz DmmAlloc Retry Storm + <16ms Double-Tap + S&Q Audio-Off) --- */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const uint32_t kPool160M_22  = 160U * 1024U * 1024U;
+        uint8_t *backing22           = (uint8_t *)calloc(1U, kPool160M_22);
+        uint8_t *lpcm22              = (uint8_t *)calloc(1U, 32768U);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = 0U; /* Simulate Photo-mode `NO_MEM` (`DmmAlloc` fails!) */
+        g_mock_liro.pool_backing     = backing22;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_22;
+        g_mock_fsys.ddr1_backing     = backing22;
+
+        A7R3LiroKernelSymtab syms22 = liro_syms;
+        syms22.query_lpcm_ring      = mock_liro_query_lpcm_ring;
+
+        A7R3R3V310TargetCtx ctx22;
+        memset(&ctx22, 0, sizeof(ctx22));
+        (void)a7r3_liro_producer_bind_symtab(&ctx22, &syms22);
+        (void)a7r3_liro_producer_init(&ctx22, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index = 22U;
+
+        A7R3Tab7Addon addon22;
+        (void)a7r3_tab7_addon_init(&addon22, &g_a7r3_shared_ring_ctrl, &fsys_t13, lpcm22, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_tab7_set_value(&addon22, A7R3_TAB7_PROC_ENABLE, 1);
+
+        /* 22.1: Press MOVIE REC when `DmmAlloc` fails (`NO_MEM`), then run 10 `LIRO` 60Hz ticks
+         *       BEFORE `im.elf` `worker_step` wakes up: prove `dmm_alloc` runs strictly ONCE
+         *       (6 pools * 2 attempts * 3 ring step-downs = 36 calls, NOT `10 * 36 = 360`!),
+         *       and `worker_step` clears `rec_requested` & `CMD_START_REC`! */
+        (void)a7r3_tab7_on_movie_rec_button(&addon22, NULL);
+        a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+        uint32_t calls_after_1_tick = g_mock_liro.alloc_calls;
+        for (int t = 0; t < 9; ++t) {
+            a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+        }
+        if (calls_after_1_tick == 0U || g_mock_liro.alloc_calls != calls_after_1_tick ||
+            g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_ERROR) {
+            fprintf(stderr, "FAIL: Test 22.1 60Hz DmmAlloc retry storm detected (%u vs %u)!\n",
+                    calls_after_1_tick, g_mock_liro.alloc_calls);
+            return 1;
+        }
+        if (a7r3_tab7_addon_worker_step(&addon22, NULL) != A7R3_ERR_HW_START ||
+            addon22.rec_requested != 0U ||
+            g_a7r3_shared_ring_ctrl.host_cmd != (uint32_t)A7R3_CMD_NONE ||
+            a7r3_tab7_is_grayout(&addon22, A7R3_TAB7_PROC_PRESET) != 0) {
+            fprintf(stderr, "FAIL: Test 22.1 worker_step did not unlock UI after REC_ERROR!\n");
+            return 1;
+        }
+        /* Next tick sees `host_cmd == CMD_NONE` and resets `start_cmd_latched = false`! */
+        a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+
+        /* 22.2: `<16ms` rapid double-tap `MOVIE REC` cancel BEFORE `LIRO` tick runs!
+         *       Prove `rec_requested` clears to `0` and does NOT permanently lock out `MOVIE REC`! */
+        g_mock_liro.pool_total_bytes = kPool160M_22;
+        if (a7r3_tab7_on_movie_rec_button(&addon22, NULL) != A7R3_OK ||
+            a7r3_tab7_on_movie_rec_button(&addon22, NULL) != A7R3_OK ||
+            addon22.rec_requested != 0U) {
+            fprintf(stderr, "FAIL: Test 22.2 <16ms double-tap left rec_requested=%u stuck!\n", addon22.rec_requested);
+            return 1;
+        }
+        a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+
+        /* 22.3: Clip A (`WriteLpcm0` ON -> `MOV00023.WAV` written) followed by
+         *       Clip B (`WriteLpcm0` OFF in S&Q mode -> NO empty 44B zombie `MOV00024.WAV`!)
+         *       AND verify odd `mock_lpcm_pa = 0x80E80001` is rejected cleanly! */
+        g_mock_liro.mock_lpcm_pa    = 0x80E80000UL;
+        g_mock_liro.mock_lpcm_bytes = 32768U;
+        g_mock_liro.mock_lpcm_wp    = 0x80E80000UL;
+        if (a7r3_tab7_on_movie_rec_button(&addon22, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 22.3 Clip A REC button locked out after double-tap!\n");
+            return 1;
+        }
+        a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_addon_worker_step(&addon22, NULL);
+        mock_liro_step_one_3d_dma_frame(0U, kPool160M_22);
+        g_mock_liro.mock_lpcm_wp = 0x80E80000UL + 4000U;
+        (void)a7r3_liro_producer_sync_dma(&ctx22, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_on_movie_rec_button(&addon22, NULL); /* Stop Clip A */
+        a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_addon_worker_step(&addon22, NULL);
+        a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+
+        /* Clip B: simulate `WriteLpcm0` inactive (`mock_lpcm_pa = 0x80E80001` unaligned/invalid!) */
+        g_mock_liro.mock_lpcm_pa = 0x80E80001UL;
+        (void)a7r3_tab7_on_movie_rec_button(&addon22, NULL);
+        a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_addon_worker_step(&addon22, NULL);
+        mock_liro_step_one_3d_dma_frame(0U, kPool160M_22);
+        (void)a7r3_liro_producer_sync_dma(&ctx22, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_on_movie_rec_button(&addon22, NULL); /* Stop Clip B */
+        a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_addon_worker_step(&addon22, NULL);
+        a7r3_liro_producer_tick(&ctx22, &g_a7r3_shared_ring_ctrl);
+
+        char p23_crw[256], p23_wav[256], p24_crw[256], p24_wav[256];
+        snprintf(p23_crw, sizeof(p23_crw), "%s/MOV00023.CRW", tmp_dir);
+        snprintf(p23_wav, sizeof(p23_wav), "%s/MOV00023.WAV", tmp_dir);
+        snprintf(p24_crw, sizeof(p24_crw), "%s/MOV00024.CRW", tmp_dir);
+        snprintf(p24_wav, sizeof(p24_wav), "%s/MOV00024.WAV", tmp_dir);
+        FILE *fw23 = fopen(p23_wav, "rb");
+        FILE *fw24 = fopen(p24_wav, "rb");
+        if (fw23) fclose(fw23);
+        if (fw24) fclose(fw24);
+        unlink(p23_crw); unlink(p23_wav); unlink(p24_crw); unlink(p24_wav);
+        if (!fw23 || fw24 != NULL || g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 22.3 Clip A/B WAV state mismatch (fw23=%p fw24=%p)!\n",
+                    (void *)fw23, (void *)fw24);
+            return 1;
+        }
+        free(lpcm22);
+        free(backing22);
+    }
+    printf("  [PASS] Test 22: Zero 60Hz DmmAlloc retry storm + <16ms double-tap + S&Q audio-off & DAG verified\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 18; ++ci) {

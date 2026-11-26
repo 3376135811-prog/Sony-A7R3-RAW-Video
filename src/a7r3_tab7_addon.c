@@ -149,14 +149,17 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
             if (addon->devmem_fd >= 0) {
                 uint32_t l_pa = TAB7_LOAD_ACQ(&ctrl->lpcm_phys_base);
                 uint32_t l_sz = TAB7_LOAD_ACQ(&ctrl->lpcm_ring_bytes);
-                if (l_pa != 0U && l_sz >= A7R3_AUDIO_BLOCK_ALIGN && l_sz <= (16U * 1024U * 1024U)) {
+                if (l_pa != 0U && (l_pa & (A7R3_AUDIO_BLOCK_ALIGN - 1U)) == 0U &&
+                    l_sz >= A7R3_AUDIO_BLOCK_ALIGN && l_sz <= (16U * 1024U * 1024U) &&
+                    l_pa <= (0xFFFFFFFFUL - l_sz)) {
                     uint32_t page_pa  = l_pa & ~(A7R3_PAGE_ALIGN_BYTES - 1U);
                     uint32_t page_off = l_pa - page_pa;
                     uint32_t map_len  = (page_off + l_sz + (A7R3_PAGE_ALIGN_BYTES - 1U)) &
                                         ~(A7R3_PAGE_ALIGN_BYTES - 1U);
-                    if (addon->mapped_lpcm_base == NULL ||
-                        addon->mapped_lpcm_pa != l_pa ||
-                        addon->mapped_lpcm_bytes != map_len) {
+                    if (page_pa <= (0xFFFFFFFFUL - map_len) &&
+                        (addon->mapped_lpcm_base == NULL ||
+                         addon->mapped_lpcm_pa != l_pa ||
+                         addon->mapped_lpcm_bytes != map_len)) {
                         if (addon->mapped_lpcm_base != NULL && addon->mapped_lpcm_bytes > 0U) {
                             (void)munmap(addon->mapped_lpcm_base, (size_t)addon->mapped_lpcm_bytes);
                             addon->mapped_lpcm_base  = NULL;
@@ -174,6 +177,13 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
                                                                   (const uint8_t *)l_map + page_off);
                         }
                     }
+                } else if (addon->mapped_lpcm_base != NULL && addon->mapped_lpcm_bytes > 0U) {
+                    /* `WriteLpcm0` disabled (e.g. S&Q mode) or unaligned: unmap stale Clip-1 audio! */
+                    (void)munmap(addon->mapped_lpcm_base, (size_t)addon->mapped_lpcm_bytes);
+                    addon->mapped_lpcm_base  = NULL;
+                    addon->mapped_lpcm_bytes = 0U;
+                    addon->mapped_lpcm_pa    = 0U;
+                    (void)a7r3_linux_consumer_attach_lpcm(&addon->consumer, NULL);
                 }
             }
             A7R3ClipCameraMeta meta_snap = addon->clip_meta;
@@ -210,6 +220,17 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
             addon->clip_open = false;
             TAB7_STORE_REL(&addon->rec_requested, 0U);
             return cc;
+        }
+        if (prod_st == (uint32_t)A7R3_REC_ERROR &&
+            (TAB7_LOAD_ACQ(&addon->rec_requested) != 0U ||
+             TAB7_LOAD_ACQ(&ctrl->host_cmd) == (uint32_t)A7R3_CMD_START_REC)) {
+            /* `LIRO` rejected `CMD_START_REC` (`NO_MEM` / `HW_START` / `FW_MISMATCH`) before
+             * `open_clip` ran: clear `CMD_START_REC` & `rec_requested` so UI unlocks cleanly! */
+            if (TAB7_LOAD_ACQ(&ctrl->host_cmd) == (uint32_t)A7R3_CMD_START_REC) {
+                TAB7_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_NONE);
+            }
+            TAB7_STORE_REL(&addon->rec_requested, 0U);
+            return A7R3_ERR_HW_START;
         }
     } else if (addon->clip_open &&
                (prod_st == (uint32_t)A7R3_REC_IDLE || prod_st == (uint32_t)A7R3_REC_ARMED)) {
@@ -417,9 +438,16 @@ A7R3Status a7r3_tab7_on_movie_rec_button(A7R3Tab7Addon *addon, const A7R3ClipCam
         return A7R3_ERR_BAD_STATE;
     }
 
-    /* If currently recording or starting, pressing MOVIE REC stops the clip! */
+    /* If currently recording or starting, pressing MOVIE REC stops the clip!
+     * If `LIRO` has NOT entered `STARTING`/`RUNNING` yet (`<16ms` rapid double-tap cancel),
+     * ALSO clear `rec_requested = 0` immediately so the button & Tab 7 menu NEVER lock out! */
     if (st == (uint32_t)A7R3_REC_RUNNING || st == (uint32_t)A7R3_REC_STARTING ||
         TAB7_LOAD_ACQ(&addon->rec_requested) != 0U) {
+        if (st != (uint32_t)A7R3_REC_RUNNING &&
+            st != (uint32_t)A7R3_REC_STARTING &&
+            !addon->clip_open) {
+            TAB7_STORE_REL(&addon->rec_requested, 0U);
+        }
         TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
         return A7R3_OK;
     }

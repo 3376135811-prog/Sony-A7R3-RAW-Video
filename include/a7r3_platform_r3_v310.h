@@ -185,6 +185,7 @@ typedef struct A7R3R3V310TargetCtx {
     uint32_t              last_hw_slot;
     uint32_t              stop_settled_cur_pa;
     bool                  dma_quarantined;
+    bool                  start_cmd_latched;
 
     /* Scratch buffer for `QueryLpcmStatus` (`0x63C01B0B`, 104B) so ARMv7 kernel stack stays <96B! */
     _Alignas(8) uint8_t   lpcm_status_scratch[112];
