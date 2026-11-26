@@ -364,7 +364,8 @@ typedef struct A7R3CrawRingCtrl {
     volatile int32_t  last_hw_err;      /* +0x2C: Last LIRO DMM/CamAif status code */
     volatile uint32_t isr_heartbeat;    /* +0x30: Monotonic ISR alive counter */
     uint32_t          active_pool_id;   /* +0x34: Winning DmmConfig pool ID (e.g. 0x0321) */
-    uint32_t          reserved_cl0[2];  /* +0x38..+0x3F: Pad Producer line to exact 64B */
+    volatile uint32_t lpcm_start_off;   /* +0x38: Frame-0 LPCM offset | 1 (Fsys_Open A/V sync!) */
+    uint32_t          reserved_cl0[1];  /* +0x3C..+0x3F: Pad Producer line to exact 64B */
 
     /* --- Cache Line 1 (+0x40..+0x7F, 64 Bytes): Consumer (`Linux`) Owned --- */
     volatile uint32_t host_cmd;         /* +0x40: A7R3HostCmd request from Tab 7 / im.elf */
@@ -377,7 +378,9 @@ typedef struct A7R3CrawRingCtrl {
     uint32_t          clip_index;       /* +0x5C: Increments MOV00001.CRAW / MOV00001.WAV */
     volatile uint32_t io_error_count;   /* +0x60: SD write / Fsys error counter */
     volatile uint32_t auto_stopped_max; /* +0x64: 1 if clip hit safe 3.75 GiB ceiling */
-    uint32_t          reserved_cl1[6];  /* +0x68..+0x7F: Pad Consumer line to exact 64B */
+    volatile uint32_t req_preset_id;    /* +0x68: Tab 7 requested A7R3CrawPresetId (Line 1!) */
+    volatile uint32_t req_ring_frames;  /* +0x6C: Tab 7 requested ring frames (64/32/16, Line 1!) */
+    uint32_t          reserved_cl1[4];  /* +0x70..+0x7F: Pad Consumer line to exact 64B */
 } A7R3CrawRingCtrl;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)

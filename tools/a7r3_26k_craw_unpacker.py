@@ -599,6 +599,8 @@ def cmd_unpack(args):
         probe = f.read(CRAW_HEADER_SIZE)
 
     hdr_meta = unpack_craw_header(probe)
+    if hdr_meta and int(hdr_meta.get("enc_type", 2)) != 2:
+        raise ValueError(f"Unsupported A7R3CRAW enc_type={hdr_meta.get('enc_type')} (expected 2).")
     data_offset = CRAW_HEADER_SIZE if hdr_meta else 0
     meta = hdr_meta or {}
 

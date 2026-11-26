@@ -1,8 +1,8 @@
 # Sony-A7R3-RAW-Video — Clean-Room C11 Recorder Core & HIL Simulator Makefile
 
 CC      ?= clang
-CFLAGS  := -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -Iinclude
-LDFLAGS := -lm
+CFLAGS  := -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -pthread -Iinclude
+LDFLAGS := -lm -pthread
 
 BUILD_DIR := build
 HIL_BIN   := $(BUILD_DIR)/hil_camera_bench

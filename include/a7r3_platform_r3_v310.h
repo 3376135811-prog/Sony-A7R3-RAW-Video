@@ -108,25 +108,64 @@ typedef struct A7R3InfraFsysSymtab {
     a7r3_mcmn_clear_direct_area_fn clear_direct_area;
 } A7R3InfraFsysSymtab;
 
+/* Optional `LIRO` kernel symbol override table (NULL on real ARMv7 hardware -> uses verified
+ * `0x63xxxxxx` firmware VMAs; populated in Host HIL / TSan tests to execute the full producer!) */
+typedef struct A7R3LiroKernelSymtab {
+    a7r3_liro_dmm_alloc_fn          dmm_alloc;
+    a7r3_liro_dmm_free_fn           dmm_free;
+    a7r3_liro_phys_to_virt_fn       phys_to_noncache;
+    a7r3_liro_phys_to_virt_fn       phys_to_va;
+    a7r3_liro_phys_to_virt_fn       phys_to_cache;
+    a7r3_camrdc_setup_fn            camrdc_setup;
+    a7r3_build_transfer_ring_fn     build_transfer_ring;
+    a7r3_aif_subdma_set_window_fn   subdma_set_window;
+    a7r3_aif_subdma_set_trig_fn     subdma_set_trig;
+    a7r3_aif_subdma_set_thresh_fn   subdma_set_thresh;
+    a7r3_aif_subdma_get_cur_pa_fn   subdma_get_cur_pa;
+    a7r3_camaif_method_void_fn      camaif_start;
+    a7r3_camaif_method_void_fn      camaif_stop_trig;
+    a7r3_camaif_method_void_fn      camaif_stop;
+    a7r3_dfecore_irq_ctl_fn         trig_irq_en;
+    a7r3_dfecore_irq_ctl_fn         trig_irq_mask;
+} A7R3LiroKernelSymtab;
+
+/* Host 64-bit layout helper for simulating `DFECore::CamAif` + `AifSubDma` without 4B pointer overlap */
+typedef struct A7R3HostSimSubDma {
+    void *const *mmio_holder;
+    uint8_t      ch_idx;
+} A7R3HostSimSubDma;
+
+typedef struct A7R3HostSimCamAif {
+    uint32_t           vptr;
+    uint8_t            port_id;
+    uint8_t            started_flag;
+    A7R3HostSimSubDma *sub_dma;
+    void              *cam_rdc0;
+} A7R3HostSimCamAif;
+
 #define A7R3_MAX_FSYS_HANDLES 4U
 
 typedef struct A7R3R3V310TargetCtx {
     /* Live runtime object pointer for `DFECore::CamAif` Port 5 (`[dfe_core + 0x7430]`) */
-    void               *camaif_port5_this;
+    void                 *camaif_port5_this;
+
+    /* Optional LIRO kernel dispatch table (`has_custom_liro_syms == false` -> hardware VMAs) */
+    A7R3LiroKernelSymtab  liro_syms;
+    bool                  has_custom_liro_syms;
 
     /* Active DMM block metadata (`dmm_allocated` handles valid `blk_handle == 0`!) */
-    A7R3LiroDmmBlock    active_dmm_blk;
-    bool                dmm_allocated;
-    uint16_t            active_pool_id;
-    uint32_t            active_ring_pa;
-    uint8_t            *active_ring_va;
-    uint32_t            active_ring_bytes;
-    uint32_t            active_raw_bytes;
-    uint32_t            last_hw_slot;
+    A7R3LiroDmmBlock      active_dmm_blk;
+    bool                  dmm_allocated;
+    uint16_t              active_pool_id;
+    uint32_t              active_ring_pa;
+    uint8_t              *active_ring_va;
+    uint32_t              active_ring_bytes;
+    uint32_t              active_raw_bytes;
+    uint32_t              last_hw_slot;
 
     /* Bound `libInfraFsys.so` dispatch table & open file handle slots */
-    A7R3InfraFsysSymtab fsys;
-    void               *open_handles[A7R3_MAX_FSYS_HANDLES];
+    A7R3InfraFsysSymtab   fsys;
+    void                 *open_handles[A7R3_MAX_FSYS_HANDLES];
 } A7R3R3V310TargetCtx;
 
 /* ============================================================================
@@ -177,6 +216,10 @@ uint32_t a7r3_calc_hw_ring_delta(uint32_t cur_pa,
 
 A7R3Status a7r3_liro_producer_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_port5_this);
 
+/* Optional: bind custom `LIRO` kernel callbacks for Host HIL / TSan verification */
+A7R3Status a7r3_liro_producer_bind_symtab(A7R3R3V310TargetCtx *liro_ctx,
+                                          const A7R3LiroKernelSymtab *syms);
+
 /* Non-blocking (`TMO_POL=0`) DMM allocation (with 64->32->16 step-down) + CamRdc0/CamAif start */
 A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
                                     A7R3CrawRingCtrl *ctrl,
@@ -193,8 +236,9 @@ void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl
 /* Releases Dmm 0x02B4 after Linux consumer finishes draining tail frames */
 void a7r3_liro_producer_release_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
 
-/* Invalidates L1 + PL310 L2 on Consumer Cache Line 1 (+0x40..+0x7F) and reads `host_cmd` */
-A7R3HostCmd a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl);
+/* Invalidates L1 + PL310 L2 on Consumer Cache Line 1 (+0x40..+0x7F) and reads `host_cmd` / `consumer_ack_st` */
+A7R3HostCmd  a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl);
+A7R3RecState a7r3_liro_producer_poll_consumer_ack(A7R3CrawRingCtrl *ctrl);
 
 /* Hardware ISR entry point for Port 5 `DFE_INT 0x0F` (clears 0xFC0A0018 & bumps write_seq) */
 void a7r3_r3v310_dfe_irq0f_isr(void);

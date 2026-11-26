@@ -17,6 +17,7 @@ Features:
 import argparse
 import ctypes
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -325,10 +326,14 @@ def make_handler(engine: CameraStudioEngine):
             elif self.path == "/api/configure":
                 try:
                     cfg = json.loads(raw.decode("utf-8")) if raw else {}
-                except ValueError:
-                    self._send_json({"ok": False, "error": "Invalid JSON configuration payload"}, 400)
+                    if not isinstance(cfg, dict):
+                        raise ValueError("Configuration payload must be a JSON object")
+                    if "sd_speed_mb_s" in cfg and not math.isfinite(float(cfg["sd_speed_mb_s"])):
+                        raise ValueError("sd_speed_mb_s must be finite")
+                    engine.configure(cfg)
+                except (ValueError, TypeError) as exc:
+                    self._send_json({"ok": False, "error": f"Invalid configuration payload: {exc}"}, 400)
                     return
-                engine.configure(cfg)
                 self._send_json({"ok": True, "telemetry": engine.get_telemetry_dict()})
             elif self.path == "/api/unpack":
                 res = engine.unpack_latest_clip()

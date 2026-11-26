@@ -356,8 +356,8 @@ A7R3Status a7r3_menu_select_preset(A7R3CrawRecorder *rec, A7R3CrawPresetId prese
         st != (uint32_t)A7R3_REC_ERROR) {
         return A7R3_ERR_BAD_STATE;
     }
-    rec->ctrl.preset_id   = (uint32_t)preset_id;
-    rec->ctrl.frame_bytes = p->frame_bytes;
+    CRAW_STORE_REL(&rec->ctrl.preset_id,   (uint32_t)preset_id);
+    CRAW_STORE_REL(&rec->ctrl.frame_bytes, p->frame_bytes);
     return A7R3_OK;
 }
 
@@ -379,20 +379,21 @@ A7R3Status a7r3_menu_set_ring_frames(A7R3CrawRecorder *rec, uint32_t ring_frames
         return A7R3_ERR_BAD_STATE;
     }
     rec->preferred_ring_frames = ring_frames;
-    rec->ctrl.ring_frames      = ring_frames;
+    CRAW_STORE_REL(&rec->ctrl.ring_frames, ring_frames);
     return A7R3_OK;
 }
 
-size_t a7r3_menu_format_osd_status(const A7R3CrawRecorder *rec, char *out_buf, size_t buf_cap) {
-    if (!rec || !out_buf || buf_cap == 0U) {
+size_t a7r3_craw_format_ctrl_osd_status(const A7R3CrawRingCtrl *ctrl, char *out_buf, size_t buf_cap) {
+    if (!ctrl || !out_buf || buf_cap == 0U) {
         return 0U;
     }
     out_buf[0] = '\0';
-    const A7R3CrawPresetDesc *p = a7r3_craw_get_preset((A7R3CrawPresetId)rec->ctrl.preset_id);
+    uint32_t pid      = CRAW_LOAD_ACQ(&ctrl->preset_id);
+    const A7R3CrawPresetDesc *p = a7r3_craw_get_preset((A7R3CrawPresetId)pid);
     const char *label = p ? p->label : "UNKNOWN";
-    uint32_t st       = CRAW_LOAD_ACQ(&rec->ctrl.state);
-    uint32_t written  = CRAW_LOAD_ACQ(&rec->ctrl.written_frames);
-    uint32_t dropped  = CRAW_LOAD_ACQ(&rec->ctrl.dropped_frames);
+    uint32_t st       = CRAW_LOAD_ACQ(&ctrl->state);
+    uint32_t written  = CRAW_LOAD_ACQ(&ctrl->written_frames);
+    uint32_t dropped  = CRAW_LOAD_ACQ(&ctrl->dropped_frames);
 
     const char *st_str = "OFF";
     if (st == (uint32_t)A7R3_REC_ARMED)    st_str = "STBY";
@@ -425,6 +426,14 @@ size_t a7r3_menu_format_osd_status(const A7R3CrawRecorder *rec, char *out_buf, s
     pos = craw_append_str(out_buf, buf_cap, pos, "f) | DROP:");
     pos = craw_append_u32_pad(out_buf, buf_cap, pos, dropped, 1U);
     return pos;
+}
+
+size_t a7r3_menu_format_osd_status(const A7R3CrawRecorder *rec, char *out_buf, size_t buf_cap) {
+    if (!rec) {
+        if (out_buf && buf_cap > 0U) out_buf[0] = '\0';
+        return 0U;
+    }
+    return a7r3_craw_format_ctrl_osd_status(&rec->ctrl, out_buf, buf_cap);
 }
 
 /* ============================================================================

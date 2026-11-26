@@ -131,6 +131,7 @@ A7R3Status a7r3_menu_select_preset(A7R3CrawRecorder *rec, A7R3CrawPresetId prese
 A7R3Status a7r3_menu_set_ring_frames(A7R3CrawRecorder *rec, uint32_t ring_frames);
 
 /* Format live HUD / Tab 7 status line (e.g. "cRAW 2.6K 16:9 23.98p | REC 00:01 (24f) | DROP:0") */
+size_t a7r3_craw_format_ctrl_osd_status(const A7R3CrawRingCtrl *ctrl, char *out_buf, size_t buf_cap);
 size_t a7r3_menu_format_osd_status(const A7R3CrawRecorder *rec, char *out_buf, size_t buf_cap);
 
 /* ============================================================================

@@ -15,6 +15,7 @@
 
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -485,6 +486,284 @@ static int32_t mock_fsys_close(void *hndl) {
 }
 
 /* ============================================================================
+ * Byte-Exact `LIRO` Kernel (`Dmm` + `CamRdc0` + `AifSubDma` 3D Stepper) Mock
+ * Exercises 100% of `a7r3_liro_producer_*` concurrently with `a7r3_linux_consumer_*`!
+ * ============================================================================ */
+
+typedef struct MockLiroKernelState {
+    uint8_t             *pool_backing;
+    uint32_t             pool_base_pa;
+    uint32_t             pool_total_bytes;
+    bool                 handle_in_use[4];
+    uint32_t             alloc_calls;
+    uint32_t             free_calls;
+    uint32_t             frag_reject_frees;
+    bool                 injected_frag_once;
+
+    A7R3CamRdcSetupParam last_rdc_cfg;
+    A7R3AifRingWindow    active_win;
+    bool                 win_valid;
+    uint32_t             align_8b_errors;
+    uint32_t             oob_dma_errors;
+    uint32_t             trig_en_mask;
+    volatile uint32_t    live_cur_pa;
+    bool                 camaif_started;
+} MockLiroKernelState;
+
+static MockLiroKernelState g_mock_liro;
+
+static int32_t mock_liro_dmm_alloc(uint32_t pool_id, uint32_t size, uint32_t mode,
+                                   int32_t timeout, A7R3LiroDmmBlock *out_blk) {
+    g_mock_liro.alloc_calls++;
+    /* Enforce non-blocking TMO_POL == 0 under 500ms hardware WDT! */
+    if (!out_blk || mode != 1U || timeout != A7R3_DMM_TMO_POLL_NONBLOCK) {
+        return -1;
+    }
+    memset(out_blk, 0, sizeof(*out_blk));
+    out_blk->blk_handle = A7R3_DMM_INVALID_HANDLE;
+
+    /* Simulate primary pool `0x0321` busy -> force fallback to `0x02BC`! */
+    if (pool_id == A7R3_DMM_RAW_POOL_ID) {
+        return -3;
+    }
+    if (pool_id != A7R3_DMM_RAW_POOL_ALT_0) {
+        return -3;
+    }
+
+    /* Inject 1 fragmented allocation on `size > 0` (`blk_handle = 2`, `ext0 = 4096 < size`)
+     * to prove `r3v310_try_alloc_single_pool` frees `blk_handle = 2` with ZERO leak
+     * and falls back to `size == 0` (`DmmConfig` whole-record mode, `blk_handle == 0`)! */
+    if (size != 0U) {
+        if (!g_mock_liro.injected_frag_once) {
+            g_mock_liro.injected_frag_once = true;
+            g_mock_liro.handle_in_use[2]   = true;
+            out_blk->cmd_echo              = 0x8001U;
+            out_blk->blk_handle            = 2U;
+            out_blk->magic_55              = 0x0055U;
+            out_blk->num_extents           = 2U;
+            out_blk->phys_addr             = g_mock_liro.pool_base_pa;
+            out_blk->byte_size             = 4096U; /* Too small -> caller MUST DmmFree(2, 0)! */
+            return 0;
+        }
+        return -3; /* Fixed-record pool requires `size == 0` (`0x31CDC2` / `0x31DF8A`) */
+    }
+
+    if (g_mock_liro.handle_in_use[0]) {
+        return -3;
+    }
+    g_mock_liro.handle_in_use[0] = true;
+    out_blk->cmd_echo            = 0x8001U;
+    out_blk->blk_handle          = 0U; /* Deliberately test valid `blk_handle == 0`! */
+    out_blk->magic_55            = 0x0055U;
+    out_blk->num_extents         = 1U;
+    out_blk->phys_addr           = g_mock_liro.pool_base_pa;
+    out_blk->byte_size           = g_mock_liro.pool_total_bytes;
+    return 0;
+}
+
+static int32_t mock_liro_dmm_free(uint32_t blk_handle, uint32_t mode_zero) {
+    if (mode_zero != 0U || blk_handle >= 4U || !g_mock_liro.handle_in_use[blk_handle]) {
+        return -1;
+    }
+    g_mock_liro.handle_in_use[blk_handle] = false;
+    g_mock_liro.free_calls++;
+    if (blk_handle == 2U) {
+        g_mock_liro.frag_reject_frees++;
+    }
+    return 0;
+}
+
+static void *mock_liro_phys_to_noncache(uint32_t pa) {
+    if (pa < g_mock_liro.pool_base_pa) return NULL;
+    uint32_t off = pa - g_mock_liro.pool_base_pa;
+    if (off >= g_mock_liro.pool_total_bytes) return NULL;
+    return g_mock_liro.pool_backing + off;
+}
+
+static void mock_liro_camrdc_setup(void *rdc_this, const A7R3CamRdcSetupParam *cfg) {
+    (void)rdc_this;
+    if (cfg) g_mock_liro.last_rdc_cfg = *cfg;
+}
+
+/* Exact instruction-for-instruction clone of `BuildTransferRingWindow` (`0x70A42A..0x70A478`) */
+static int32_t mock_liro_build_ring(void *camaif_this, uint32_t ring_pa, uint32_t stride_bytes,
+                                    uint32_t x_off_bytes, uint32_t line_bytes, uint32_t height_lines,
+                                    uint32_t v_step_minus1, A7R3AifRingWindow *out_win,
+                                    uint32_t ring_frames, uint32_t y_off_lines) {
+    (void)camaif_this;
+    if (!out_win) return 0;
+    uint32_t start_pa  = ring_pa + x_off_bytes + stride_bytes * y_off_lines;
+    uint32_t line_step = (stride_bytes - line_bytes) + stride_bytes * v_step_minus1;
+    out_win->start_pa      = start_pa;
+    out_win->line_bytes    = line_bytes;
+    out_win->line_step_bytes = line_step;
+    out_win->lines_minus_1 = height_lines - 1U;
+    if (ring_frames > 1U) {
+        uint32_t row_pitch = line_step + line_bytes;
+        out_win->frame_step_bytes     = line_step;
+        out_win->ring_frames_minus_1  = ring_frames - 1U;
+        out_win->ring_wrap_step_bytes = line_step - (row_pitch * height_lines * ring_frames);
+        out_win->outer_repeat_minus_1 = 0xFFFFU;
+    } else {
+        out_win->frame_step_bytes     = 0U;
+        out_win->ring_frames_minus_1  = 0U;
+        out_win->ring_wrap_step_bytes = 0U;
+        out_win->outer_repeat_minus_1 = 0U;
+    }
+    out_win->reserved0 = 0U;
+    out_win->reserved1 = 0U;
+    return 1;
+}
+
+static void mock_liro_set_window(void *subdma_this, const A7R3AifRingWindow *win) {
+    (void)subdma_this;
+    if (!win) return;
+    /* Replicate real `0x1CED80` / `0x1CEDAC` 8-byte alignment checks! */
+    if ((win->start_pa & 7U) != 0U || (win->line_bytes & 7U) != 0U ||
+        (win->line_step_bytes & 7U) != 0U || (win->frame_step_bytes & 7U) != 0U ||
+        (win->ring_wrap_step_bytes & 7U) != 0U || (win->reserved0 & 7U) != 0U) {
+        g_mock_liro.align_8b_errors++;
+    }
+    g_mock_liro.active_win = *win;
+    g_mock_liro.win_valid  = true;
+    __atomic_store_n(&g_mock_liro.live_cur_pa, win->start_pa, __ATOMIC_RELEASE);
+}
+
+static void mock_liro_set_trig(void *subdma_this, uint32_t a, uint32_t b) {
+    (void)subdma_this; (void)a; (void)b;
+}
+
+static void mock_liro_set_thresh(void *subdma_this, uint32_t a, uint32_t b) {
+    (void)subdma_this; (void)a; (void)b;
+}
+
+static uint32_t mock_liro_get_cur_pa(void *mmio_base, uint32_t ch_idx) {
+    if (mmio_base != (void *)(uintptr_t)A7R3_MMIO_CAMAIF_SUBDMA_BASE || ch_idx != 0U) {
+        return 0U;
+    }
+    return __atomic_load_n(&g_mock_liro.live_cur_pa, __ATOMIC_ACQUIRE);
+}
+
+static void mock_liro_camaif_start(void *camaif_this) {
+    (void)camaif_this;
+    g_mock_liro.trig_en_mask |= (1UL << A7R3_DFE_IRQ_PORT5_RDCW0);
+    g_mock_liro.camaif_started = true;
+}
+
+static void mock_liro_camaif_stop_trig(void *camaif_this) {
+    (void)camaif_this;
+    g_mock_liro.trig_en_mask &= ~(1UL << A7R3_DFE_IRQ_PORT5_RDCW0);
+}
+
+static void mock_liro_camaif_stop(void *camaif_this) {
+    (void)camaif_this;
+    g_mock_liro.camaif_started = false;
+}
+
+static void mock_liro_trig_en(uint32_t irq)   { g_mock_liro.trig_en_mask |=  (1UL << irq); }
+static void mock_liro_trig_mask(uint32_t irq) { g_mock_liro.trig_en_mask &= ~(1UL << irq); }
+
+/* Step simulated `AifSubDma` 3D DMA engine across 1 complete VSYNC frame line-by-line! */
+static void mock_liro_step_one_3d_dma_frame(uint32_t frame_idx, uint32_t ring_span_limit) {
+    const A7R3AifRingWindow *w = &g_mock_liro.active_win;
+    uint32_t cur_pa   = __atomic_load_n(&g_mock_liro.live_cur_pa, __ATOMIC_RELAXED);
+    uint32_t n_lines  = w->lines_minus_1 + 1U;
+    uint32_t n_frames = w->ring_frames_minus_1 + 1U;
+    uint32_t ring_pos = frame_idx % n_frames;
+
+    for (uint32_t ln = 0U; ln < n_lines; ++ln) {
+        if (cur_pa < g_mock_liro.pool_base_pa ||
+            (cur_pa - g_mock_liro.pool_base_pa) + w->line_bytes > ring_span_limit) {
+            g_mock_liro.oob_dma_errors++;
+            return;
+        }
+        uint8_t *dst = g_mock_liro.pool_backing + (cur_pa - g_mock_liro.pool_base_pa);
+        /* Stamp deterministic frame sequence tag at start of each line */
+        dst[0] = (uint8_t)(0x40U + (frame_idx & 0x3FU));
+        dst[1] = (uint8_t)(ln & 0xFFU);
+        cur_pa += w->line_bytes;
+        if (ln < w->lines_minus_1) {
+            cur_pa += w->line_step_bytes;
+        }
+    }
+    /* End of last line in frame: hardware adds `frame_step_bytes` or `ring_wrap_step_bytes` */
+    if (ring_pos < w->ring_frames_minus_1) {
+        cur_pa += w->frame_step_bytes;
+    } else {
+        cur_pa += w->ring_wrap_step_bytes;
+    }
+    __atomic_store_n(&g_mock_liro.live_cur_pa, cur_pa, __ATOMIC_RELEASE);
+}
+
+typedef struct SplitThreadArgs {
+    A7R3R3V310TargetCtx *liro_ctx;
+    A7R3CrawRingCtrl    *ctrl;
+    uint8_t             *lpcm_buf;
+    uint32_t             target_frames;
+    int                  prod_err;
+} SplitThreadArgs;
+
+static void *liro_producer_thread_fn(void *arg) {
+    SplitThreadArgs *ta    = (SplitThreadArgs *)arg;
+    A7R3CrawRingCtrl *ctrl = ta->ctrl;
+
+    /* 1. Wait for Linux Tab 7 UI to post `A7R3_CMD_START_REC` on Consumer Cache Line 1 */
+    while (a7r3_liro_producer_poll_cmd(ctrl) != A7R3_CMD_START_REC) {
+        struct timespec ts = { 0, 100000L };
+        nanosleep(&ts, NULL);
+    }
+    A7R3CrawPresetId req_p = (A7R3CrawPresetId)__atomic_load_n(&ctrl->req_preset_id, __ATOMIC_ACQUIRE);
+    uint32_t req_rf        = __atomic_load_n(&ctrl->req_ring_frames, __ATOMIC_ACQUIRE);
+    if (a7r3_liro_producer_start(ta->liro_ctx, ctrl, req_p, req_rf) != A7R3_OK) {
+        ta->prod_err = -1;
+        return NULL;
+    }
+
+    const uint32_t ring_n    = __atomic_load_n(&ctrl->ring_frames, __ATOMIC_ACQUIRE);
+    const uint32_t ring_span = __atomic_load_n(&ctrl->frame_bytes, __ATOMIC_ACQUIRE) * ring_n;
+    const uint32_t lpcm_sz   = __atomic_load_n(&ctrl->lpcm_ring_bytes, __ATOMIC_ACQUIRE);
+    uint32_t emitted = 0U;
+
+    /* 2. Step autonomous 3D DMA & `CurAddr` polling concurrently with Linux ADMA2 consumer */
+    while (emitted < ta->target_frames) {
+        uint32_t w = __atomic_load_n(&ctrl->write_seq, __ATOMIC_ACQUIRE);
+        uint32_t r = __atomic_load_n(&ctrl->read_seq,  __ATOMIC_ACQUIRE);
+        if ((w - r) >= (ring_n - 2U)) {
+            struct timespec ts = { 0, 200000L };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+
+        mock_liro_step_one_3d_dma_frame(emitted, ring_span);
+        (void)a7r3_liro_producer_sync_dma(ta->liro_ctx, ctrl);
+
+        /* Push 256B (64 stereo samples) into circular LPCM ring before updating write_off */
+        uint32_t wp = __atomic_load_n(&ctrl->lpcm_write_off, __ATOMIC_RELAXED);
+        for (uint32_t b = 0U; b < 256U; ++b) {
+            ta->lpcm_buf[(wp + b) % lpcm_sz] = (uint8_t)(emitted + b);
+        }
+        __atomic_store_n(&ctrl->lpcm_write_off, (wp + 256U) % lpcm_sz, __ATOMIC_RELEASE);
+        emitted++;
+    }
+
+    /* 3. Poll `a7r3_liro_producer_poll_cmd` until Linux consumer requests `STOP_REC` */
+    while (a7r3_liro_producer_poll_cmd(ctrl) != A7R3_CMD_STOP_REC) {
+        struct timespec ts = { 0, 200000L };
+        nanosleep(&ts, NULL);
+    }
+    a7r3_liro_producer_stop_dma(ta->liro_ctx, ctrl);
+
+    /* 4. Wait until Linux consumer finishes tail ADMA2 drain (`consumer_ack_st != RUNNING`)
+     *    BEFORE releasing the physical `:uc` DMM ring (`DmmFree`)! */
+    while (a7r3_liro_producer_poll_consumer_ack(ctrl) == A7R3_REC_RUNNING) {
+        struct timespec ts = { 0, 100000L };
+        nanosleep(&ts, NULL);
+    }
+    a7r3_liro_producer_release_ring(ta->liro_ctx, ctrl);
+    return NULL;
+}
+
+/* ============================================================================
  * Automated Self-Test Suite (Exercises Presets, Tail Drain, Audio Wrap & Stall)
  * ============================================================================ */
 
@@ -880,11 +1159,201 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 8: Pass-4 IRQ-free CurAddr (0x63CCF1A9) wrap math & ILCE-7RM3 v3.10 preflight fuse\n");
 
+    /* --- Test 9: Full Concurrent `pthread` Split-OS (`LIRO` Producer + 3D DMA + `Linux` Consumer) --- */
+    memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+    memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+    for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+
+    /* 160 MiB `:uc` pool: fits 32f @ 2.6K (125 MiB), forces 32f->16f step-down @ 3.7K (140.1 MiB)! */
+    const uint32_t kPool160M        = 160U * 1024U * 1024U;
+    g_mock_liro.pool_base_pa        = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+    g_mock_liro.pool_total_bytes    = kPool160M;
+    g_mock_liro.pool_backing        = (uint8_t *)calloc(1U, kPool160M);
+    g_mock_fsys.ddr1_base_pa        = g_mock_liro.pool_base_pa;
+    g_mock_fsys.ddr1_size           = kPool160M;
+    g_mock_fsys.ddr1_backing        = g_mock_liro.pool_backing;
+
+    void *sim_mmio_ptr              = (void *)(uintptr_t)A7R3_MMIO_CAMAIF_SUBDMA_BASE;
+    A7R3HostSimSubDma sim_subdma    = { .mmio_holder = &sim_mmio_ptr, .ch_idx = 0U };
+    int sim_rdc0_obj                = 1;
+    A7R3HostSimCamAif sim_camaif    = {
+        .vptr         = (uint32_t)A7R3_VMA_CAMAIF_VTABLE,
+        .port_id      = A7R3_CAMAIF_PORT5_ID,
+        .started_flag = 0U,
+        .sub_dma      = &sim_subdma,
+        .cam_rdc0     = &sim_rdc0_obj
+    };
+    const A7R3LiroKernelSymtab liro_syms = {
+        .dmm_alloc           = mock_liro_dmm_alloc,
+        .dmm_free            = mock_liro_dmm_free,
+        .phys_to_noncache    = mock_liro_phys_to_noncache,
+        .phys_to_va          = NULL,
+        .phys_to_cache       = NULL,
+        .camrdc_setup        = mock_liro_camrdc_setup,
+        .build_transfer_ring = mock_liro_build_ring,
+        .subdma_set_window   = mock_liro_set_window,
+        .subdma_set_trig     = mock_liro_set_trig,
+        .subdma_set_thresh   = mock_liro_set_thresh,
+        .subdma_get_cur_pa   = mock_liro_get_cur_pa,
+        .camaif_start        = mock_liro_camaif_start,
+        .camaif_stop_trig    = mock_liro_camaif_stop_trig,
+        .camaif_stop         = mock_liro_camaif_stop,
+        .trig_irq_en         = mock_liro_trig_en,
+        .trig_irq_mask       = mock_liro_trig_mask
+    };
+    const A7R3InfraFsysSymtab fsys_t9 = {
+        .fsys_open         = mock_fsys_open,
+        .fsys_write        = mock_fsys_write,
+        .fsys_seek         = mock_fsys_seek,
+        .fsys_flush        = mock_fsys_flush,
+        .fsys_close        = mock_fsys_close,
+        .set_direct_area   = mock_mcmn_set_direct,
+        .clear_direct_area = mock_mcmn_clear_direct
+    };
+
+    A7R3R3V310TargetCtx liro_ctx;
+    memset(&liro_ctx, 0, sizeof(liro_ctx));
+    if (a7r3_liro_producer_bind_symtab(&liro_ctx, &liro_syms) != A7R3_OK ||
+        a7r3_liro_producer_init(&liro_ctx, &sim_camaif) != A7R3_OK) {
+        fprintf(stderr, "FAIL: Test 9 liro_producer_init\n");
+        return 1;
+    }
+
+    uint8_t *t9_lpcm = (uint8_t *)calloc(1U, 65536U);
+    g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 65536U;
+    g_a7r3_shared_ring_ctrl.lpcm_write_off  = 61440U; /* Forces wrap across 64 KiB boundary! */
+    g_a7r3_shared_ring_ctrl.clip_index      = 8U;
+
+    A7R3LinuxConsumer cons9;
+    if (a7r3_linux_consumer_init(&cons9, &g_a7r3_shared_ring_ctrl, &fsys_t9, tmp_dir) != A7R3_OK ||
+        a7r3_linux_consumer_attach_lpcm(&cons9, t9_lpcm) != A7R3_OK) {
+        fprintf(stderr, "FAIL: Test 9 consumer init\n");
+        return 1;
+    }
+
+    /* Run 2 back-to-back concurrent multi-threaded clips:
+     *   Clip A (MOV00009): Preset 0 (2.6K 23.98p, 32f ring = 125 MiB, 37 frames -> wraps 32f ring!)
+     *   Clip B (MOV00010): Preset 3 (3.7K Scope, 32f->16f auto step-down = 140.1 MiB, 19 frames!) */
+    const A7R3CrawPresetId t9_presets[2] = { A7R3_PRESET_26K_16_9_24P, A7R3_PRESET_37K_SCOPE_24P };
+    const uint32_t t9_frames[2]          = { 37U, 19U };
+    const uint32_t t9_exp_ring[2]        = { 32U, 16U };
+
+    for (int run = 0; run < 2; ++run) {
+        SplitThreadArgs ta = {
+            .liro_ctx      = &liro_ctx,
+            .ctrl          = &g_a7r3_shared_ring_ctrl,
+            .lpcm_buf      = t9_lpcm,
+            .target_frames = t9_frames[run],
+            .prod_err      = 0
+        };
+        pthread_t prod_th;
+        if (pthread_create(&prod_th, NULL, liro_producer_thread_fn, &ta) != 0) {
+            fprintf(stderr, "FAIL: Test 9 pthread_create\n");
+            return 1;
+        }
+
+        /* Linux Tab 7 UI posts requested preset & ring frames strictly on Consumer Line 1 */
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.req_preset_id,   (uint32_t)t9_presets[run], __ATOMIC_RELEASE);
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.req_ring_frames, 32U,                       __ATOMIC_RELEASE);
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd,        (uint32_t)A7R3_CMD_START_REC, __ATOMIC_RELEASE);
+
+        /* Wait until LIRO producer allocates DMM pool, starts CamAif, and publishes RUNNING */
+        char live_osd[96];
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_RUNNING) {
+            (void)a7r3_craw_format_ctrl_osd_status(&g_a7r3_shared_ring_ctrl, live_osd, sizeof(live_osd));
+            struct timespec ts = { 0, 100000L };
+            nanosleep(&ts, NULL);
+        }
+        if (__atomic_load_n(&g_a7r3_shared_ring_ctrl.active_pool_id, __ATOMIC_ACQUIRE) != A7R3_DMM_RAW_POOL_ALT_0 ||
+            __atomic_load_n(&g_a7r3_shared_ring_ctrl.ring_frames, __ATOMIC_ACQUIRE) != t9_exp_ring[run]) {
+            fprintf(stderr, "FAIL: Test 9 pool/step-down mismatch run %d\n", run);
+            return 1;
+        }
+        if (a7r3_linux_consumer_open_clip(&cons9, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 9 open_clip run %d\n", run);
+            return 1;
+        }
+
+        /* Verify `close_clip` is rejected while `LIRO` CamAif 3D DMA is still `RUNNING`! */
+        if (a7r3_linux_consumer_close_clip(&cons9) != A7R3_ERR_BAD_STATE) {
+            fprintf(stderr, "FAIL: Test 9 close_clip did not reject RUNNING state!\n");
+            return 1;
+        }
+
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.write_seq, __ATOMIC_ACQUIRE) < t9_frames[run]) {
+            if (a7r3_linux_consumer_step(&cons9, NULL) != A7R3_OK) {
+                fprintf(stderr, "FAIL: Test 9 consumer_step run %d\n", run);
+                return 1;
+            }
+            /* Concurrently format live HUD telemetry under TSan */
+            if (a7r3_craw_format_ctrl_osd_status(&g_a7r3_shared_ring_ctrl, live_osd, sizeof(live_osd)) == 0U) {
+                fprintf(stderr, "FAIL: Test 9 live OSD empty\n");
+                return 1;
+            }
+            struct timespec ts = { 0, 200000L };
+            nanosleep(&ts, NULL);
+        }
+        /* Flush remaining full batches, then signal STOP_REC to producer thread */
+        if (a7r3_linux_consumer_step(&cons9, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 9 final batch step run %d\n", run);
+            return 1;
+        }
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_STOP_REC, __ATOMIC_RELEASE);
+
+        /* Keep draining until LIRO halts CamAif and publishes `A7R3_REC_STOPPING` */
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_STOPPING) {
+            (void)a7r3_linux_consumer_step(&cons9, NULL);
+            struct timespec ts = { 0, 100000L };
+            nanosleep(&ts, NULL);
+        }
+
+        /* Drain tail frames, patch headers, close SD handles & publish `consumer_ack_st = ARMED` */
+        if (a7r3_linux_consumer_close_clip(&cons9) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 9 close_clip run %d\n", run);
+            return 1;
+        }
+
+        /* Producer now sees `consumer_ack_st == ARMED`, calls `release_ring` (`DmmFree`), and exits! */
+        pthread_join(prod_th, NULL);
+        if (ta.prod_err != 0 ||
+            __atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_ARMED) {
+            fprintf(stderr, "FAIL: Test 9 producer exit state mismatch run %d\n", run);
+            return 1;
+        }
+
+        uint32_t got_wf   = __atomic_load_n(&g_a7r3_shared_ring_ctrl.written_frames, __ATOMIC_ACQUIRE);
+        uint32_t got_drop = __atomic_load_n(&g_a7r3_shared_ring_ctrl.dropped_frames, __ATOMIC_ACQUIRE);
+        uint32_t got_wav  = __atomic_load_n(&g_a7r3_shared_ring_ctrl.wav_data_bytes, __ATOMIC_ACQUIRE);
+        if (got_wf != t9_frames[run] || got_drop != 0U || got_wav != t9_frames[run] * 256U ||
+            g_mock_liro.align_8b_errors != 0U || g_mock_liro.oob_dma_errors != 0U) {
+            fprintf(stderr,
+                    "FAIL: Test 9 run %d verification mismatch (wf=%u/%u drop=%u wav=%u/%u align=%u oob=%u)\n",
+                    run, got_wf, t9_frames[run], got_drop, got_wav, t9_frames[run] * 256U,
+                    g_mock_liro.align_8b_errors, g_mock_liro.oob_dma_errors);
+            return 1;
+        }
+    }
+
+    /* Verify ZERO leaked DMM handles (including fragmented handle 2 & valid zero handle 0!) */
+    for (int h = 0; h < 4; ++h) {
+        if (g_mock_liro.handle_in_use[h]) {
+            fprintf(stderr, "FAIL: Test 9 leaked DMM blk_handle=%d!\n", h);
+            return 1;
+        }
+    }
+    if (g_mock_liro.frag_reject_frees == 0U) {
+        fprintf(stderr, "FAIL: Test 9 fragmented DMM extent leak guard did not fire!\n");
+        return 1;
+    }
+    free(t9_lpcm);
+    free(g_mock_liro.pool_backing);
+    printf("  [PASS] Test 9: Concurrent pthread Split-OS (2.6K 37f + 3.7K 32->16f, 3D DMA stepper, 0 DMM leaks)\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
-    for (int ci = 1; ci <= 8; ++ci) {
-        snprintf(pbuf, sizeof(pbuf), "%s/MOV0000%d.CRAW", tmp_dir, ci); unlink(pbuf);
-        snprintf(pbuf, sizeof(pbuf), "%s/MOV0000%d.WAV",  tmp_dir, ci); unlink(pbuf);
+    for (int ci = 1; ci <= 12; ++ci) {
+        snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.CRAW", tmp_dir, ci); unlink(pbuf);
+        snprintf(pbuf, sizeof(pbuf), "%s/MOV%05d.WAV",  tmp_dir, ci); unlink(pbuf);
     }
     free(hw.lpcm_ring);
     printf("[HIL Self-Test] ALL C11 RECORDER TESTS PASSED!\n");

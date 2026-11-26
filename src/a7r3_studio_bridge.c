@@ -540,6 +540,10 @@ static uint32_t rd32(const uint8_t *p, size_t o) {
 
 int a7r3_studio_init(const char *out_dir) {
     if (g_initialized) {
+        if (g_studio.rec.ctrl.state == (uint32_t)A7R3_REC_RUNNING) {
+            (void)a7r3_craw_on_rec_stop(&g_studio.rec);
+        }
+        free(g_studio.ring_va);
         free(g_studio.scene_arw2_strip);
         free(g_studio.preview_bmp);
         free(g_studio.lpcm_ring);
@@ -657,7 +661,7 @@ int a7r3_studio_load_arw(const char *arw_path) {
     }
     free(hdr);
 
-    if (comp != 32767U || w < 2656U || w > 16384U || (w % 32U) != 0U ||
+    if (comp != 32767U || w < 3680U || w > 16384U || (w % 32U) != 0U ||
         h < 1536U || h > 16384U || (h % 2U) != 0U ||
         slen < w * h || slen > (256UL * 1024UL * 1024UL)) {
         fclose(fp);
@@ -777,11 +781,17 @@ int a7r3_studio_step_frame(void) {
     uint32_t x_off  = (uint32_t)lrint(pan_u * (double)max_bx) * 32U;
     uint32_t y_off  = ((uint32_t)lrint(pan_v * (double)max_y)) & ~1U;
 
-    uint32_t slot = g_studio.hw_dma_seq % g_studio.rec.ctrl.ring_frames;
-    uint8_t *dst  = g_studio.ring_va + ((size_t)slot * (size_t)p->frame_bytes);
+    uint32_t slot   = g_studio.hw_dma_seq % g_studio.rec.ctrl.ring_frames;
+    uint8_t *dst    = g_studio.ring_va + ((size_t)slot * (size_t)p->frame_bytes);
+    uint32_t copy_w = (g_studio.scene_w < p->out_w) ? g_studio.scene_w : p->out_w;
     for (uint32_t r = 0; r < p->out_h; ++r) {
-        size_t s_off = (size_t)(y_off + r) * (size_t)g_studio.scene_w + (size_t)x_off;
-        memcpy(dst + (size_t)r * (size_t)p->out_w, g_studio.scene_arw2_strip + s_off, p->out_w);
+        uint32_t src_r = (y_off + r < g_studio.scene_h) ? (y_off + r) : (g_studio.scene_h - 1U);
+        size_t s_off   = (size_t)src_r * (size_t)g_studio.scene_w + (size_t)x_off;
+        uint8_t *d_row = dst + (size_t)r * (size_t)p->out_w;
+        memcpy(d_row, g_studio.scene_arw2_strip + s_off, copy_w);
+        if (copy_w < p->out_w) {
+            memset(d_row + copy_w, 0, p->out_w - copy_w);
+        }
     }
     g_studio.hw_dma_seq++;
     a7r3_craw_isr_frame_done(&g_studio.rec);
