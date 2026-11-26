@@ -20,8 +20,8 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 # 1. Host Hardware-in-the-Loop (HIL) camera simulator & unit test binary
-$(HIL_BIN): src/a7r3_craw_recorder.c tests/hil_camera_bench.c include/a7r3_craw_protocol.h include/a7r3_craw_recorder.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) src/a7r3_craw_recorder.c tests/hil_camera_bench.c -o $(HIL_BIN) $(LDFLAGS)
+$(HIL_BIN): src/a7r3_craw_recorder.c src/a7r3_platform_r3_v310.c tests/hil_camera_bench.c include/a7r3_craw_protocol.h include/a7r3_craw_recorder.h include/a7r3_platform_r3_v310.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) src/a7r3_craw_recorder.c src/a7r3_platform_r3_v310.c tests/hil_camera_bench.c -o $(HIL_BIN) $(LDFLAGS)
 
 # 2. Bare-metal ARMv7 Thumb-2 freestanding compilation check (Sony CXD90045 LIRO target ABI)
 armv7-check: src/a7r3_craw_recorder.c src/a7r3_platform_r3_v310.c include/a7r3_craw_protocol.h include/a7r3_craw_recorder.h include/a7r3_platform_r3_v310.h | $(BUILD_DIR)

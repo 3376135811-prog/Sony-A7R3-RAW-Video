@@ -7,7 +7,7 @@
 #include "../include/a7r3_craw_recorder.h"
 
 /* ============================================================================
- * Minimal Freestanding Memory & String Helpers (Zero libc dependency)
+ * Minimal Freestanding Memory & String Helpers (Zero libc / libgcc dependency)
  * ============================================================================ */
 
 static void craw_memzero(void *dst, size_t n) {
@@ -39,7 +39,9 @@ static size_t craw_strlen(const char *s) {
 /* Zero-libgcc 32-bit unsigned divmod so ARMv7 Cortex-A9 needs zero __aeabi_uidiv! */
 static uint32_t craw_udivmod32(uint32_t num, uint32_t den, uint32_t *out_rem) {
     if (den == 0U) {
-        if (out_rem) *out_rem = 0U;
+        if (out_rem) {
+            *out_rem = 0U;
+        }
         return 0U;
     }
     uint32_t quot = 0U;
@@ -75,8 +77,9 @@ static size_t craw_append_u32_pad(char *dst, size_t cap, size_t pos, uint32_t va
         tmp[len++] = '0';
     } else {
         while (val > 0 && len < sizeof(tmp)) {
-            tmp[len++] = (char)('0' + (val % 10U));
-            val /= 10U;
+            uint32_t rem = 0U;
+            val = craw_udivmod32(val, 10U, &rem);
+            tmp[len++] = (char)('0' + rem);
         }
     }
     while (len < width && len < sizeof(tmp)) {
@@ -231,7 +234,8 @@ static void build_craw_header_page(A7R3CrawHeaderV1 *hdr,
 static void build_wav_header_44(A7R3WavHeader44 *wh, uint32_t data_bytes) {
     craw_memzero(wh, sizeof(*wh));
     craw_memcpy(wh->riff_id, "RIFF", 4U);
-    wh->riff_size       = 36U + data_bytes;
+    /* Guard 32-bit RIFF size against wrap if data_bytes approaches 0xFFFFFFDB */
+    wh->riff_size       = (data_bytes <= (0xFFFFFFFFUL - 36UL)) ? (36U + data_bytes) : 0xFFFFFFFFUL;
     craw_memcpy(wh->wave_id, "WAVE", 4U);
     craw_memcpy(wh->fmt_id,  "fmt ", 4U);
     wh->fmt_size        = 16U;
@@ -293,12 +297,13 @@ A7R3Status a7r3_craw_recorder_init(A7R3CrawRecorder *rec,
 
     a7r3_craw_default_camera_meta(&rec->cam_meta);
 
-    rec->ctrl.magic       = A7R3_RING_CTRL_MAGIC;
-    rec->ctrl.state       = (uint32_t)A7R3_REC_IDLE;
-    rec->ctrl.preset_id   = (uint32_t)A7R3_PRESET_26K_16_9_24P;
-    rec->ctrl.frame_bytes = k_a7r3_presets[0].frame_bytes;
-    rec->ctrl.ring_frames = A7R3_CRAW_RING_FRAMES_DEFAULT;
-    rec->ctrl.clip_index  = 0U;
+    rec->preferred_ring_frames = A7R3_CRAW_RING_FRAMES_DEFAULT;
+    rec->ctrl.magic            = A7R3_RING_CTRL_MAGIC;
+    rec->ctrl.state            = (uint32_t)A7R3_REC_IDLE;
+    rec->ctrl.preset_id        = (uint32_t)A7R3_PRESET_26K_16_9_24P;
+    rec->ctrl.frame_bytes      = k_a7r3_presets[0].frame_bytes;
+    rec->ctrl.ring_frames      = A7R3_CRAW_RING_FRAMES_DEFAULT;
+    rec->ctrl.clip_index       = 0U;
     return A7R3_OK;
 }
 
@@ -346,7 +351,8 @@ A7R3Status a7r3_menu_select_preset(A7R3CrawRecorder *rec, A7R3CrawPresetId prese
         return A7R3_ERR_INVALID_ARG;
     }
     uint32_t st = CRAW_LOAD_ACQ(&rec->ctrl.state);
-    if (st != (uint32_t)A7R3_REC_IDLE && st != (uint32_t)A7R3_REC_ARMED) {
+    if (st != (uint32_t)A7R3_REC_IDLE && st != (uint32_t)A7R3_REC_ARMED &&
+        st != (uint32_t)A7R3_REC_ERROR) {
         return A7R3_ERR_BAD_STATE;
     }
     rec->ctrl.preset_id   = (uint32_t)preset_id;
@@ -358,16 +364,21 @@ A7R3Status a7r3_menu_set_ring_frames(A7R3CrawRecorder *rec, uint32_t ring_frames
     if (!rec) {
         return A7R3_ERR_INVALID_ARG;
     }
-    /* Enforce power-of-two >= 16 and exact multiple of 8-frame batch (e.g. 32 or 64) */
-    if (ring_frames < 16U || (ring_frames & (ring_frames - 1U)) != 0U ||
+    /* Enforce power-of-two in [16..64] and exact multiple of 8-frame batch
+     * so `frame_bytes * ring_frames` can NEVER overflow uint32_t! */
+    if (ring_frames < A7R3_CRAW_RING_FRAMES_MIN ||
+        ring_frames > A7R3_CRAW_RING_FRAMES_MAX ||
+        (ring_frames & (ring_frames - 1U)) != 0U ||
         (ring_frames % A7R3_CRAW_BATCH_FRAMES) != 0U) {
         return A7R3_ERR_INVALID_ARG;
     }
     uint32_t st = CRAW_LOAD_ACQ(&rec->ctrl.state);
-    if (st != (uint32_t)A7R3_REC_IDLE && st != (uint32_t)A7R3_REC_ARMED) {
+    if (st != (uint32_t)A7R3_REC_IDLE && st != (uint32_t)A7R3_REC_ARMED &&
+        st != (uint32_t)A7R3_REC_ERROR) {
         return A7R3_ERR_BAD_STATE;
     }
-    rec->ctrl.ring_frames = ring_frames;
+    rec->preferred_ring_frames = ring_frames;
+    rec->ctrl.ring_frames      = ring_frames;
     return A7R3_OK;
 }
 
@@ -395,9 +406,9 @@ size_t a7r3_menu_format_osd_status(const A7R3CrawRecorder *rec, char *out_buf, s
     if (fps_approx == 0U) {
         fps_approx = 24U;
     }
-    uint32_t secs = craw_udivmod32(written, fps_approx, NULL);
-    uint32_t mins = secs / 60U;
-    secs %= 60U;
+    uint32_t total_secs = craw_udivmod32(written, fps_approx, NULL);
+    uint32_t secs       = 0U;
+    uint32_t mins       = craw_udivmod32(total_secs, 60U, &secs);
 
     size_t pos = 0U;
     pos = craw_append_str(out_buf, buf_cap, pos, "cRAW ");
@@ -416,7 +427,7 @@ size_t a7r3_menu_format_osd_status(const A7R3CrawRecorder *rec, char *out_buf, s
 }
 
 /* ============================================================================
- * Internal Hardware Setup & Audio Ring Drain
+ * Internal Hardware Setup, Salvage Patch & Audio Ring Drain
  * ============================================================================ */
 
 static void program_camrdc_window(A7R3CrawRecorder *rec, const A7R3CrawPresetDesc *p) {
@@ -432,6 +443,63 @@ static void program_camrdc_window(A7R3CrawRecorder *rec, const A7R3CrawPresetDes
     rec->ops.mmio_write32(rec->ops.user_ctx, base + A7R3_CAMRDC_REG_OUT_SIZE,
                           ((uint32_t)p->out_h << 16) | (uint32_t)p->out_w);
     rec->ops.mmio_write32(rec->ops.user_ctx, base + A7R3_CAMRDC_REG_STRIDE, (uint32_t)p->out_w);
+}
+
+static void patch_clip_headers(A7R3CrawRecorder *rec) {
+    const A7R3CrawPresetDesc *preset = a7r3_craw_get_preset((A7R3CrawPresetId)rec->ctrl.preset_id);
+    if (!rec->ops.file_pwrite_header || !preset) {
+        return;
+    }
+    if (rec->craw_fd >= 0) {
+        A7R3ClipCameraMeta eff_meta = rec->cam_meta;
+        eff_meta.record_wav_sync    = (rec->wav_fd >= 0);
+        build_craw_header_page(&rec->hdr_page, preset, &eff_meta,
+                               CRAW_LOAD_ACQ(&rec->ctrl.written_frames));
+        (void)rec->ops.file_pwrite_header(rec->ops.user_ctx, rec->craw_fd, 0U,
+                                          &rec->hdr_page, A7R3_CRAW_HEADER_BYTES);
+    }
+    if (rec->wav_fd >= 0) {
+        A7R3WavHeader44 wh;
+        build_wav_header_44(&wh, CRAW_LOAD_ACQ(&rec->ctrl.wav_data_bytes));
+        (void)rec->ops.file_pwrite_header(rec->ops.user_ctx, rec->wav_fd, 0U,
+                                          &wh, sizeof(wh));
+    }
+}
+
+static void cleanup_open_resources(A7R3CrawRecorder *rec) {
+    if (rec->craw_fd >= 0) {
+        rec->ops.file_close(rec->ops.user_ctx, rec->craw_fd);
+        rec->craw_fd = -1;
+    }
+    if (rec->wav_fd >= 0) {
+        rec->ops.file_close(rec->ops.user_ctx, rec->wav_fd);
+        rec->wav_fd = -1;
+    }
+    if (rec->ring_alloc_bytes != 0U || rec->ctrl.ring_phys_base != 0U || rec->ring_cpu_base != NULL) {
+        rec->ops.free_ring_uc(rec->ops.user_ctx, rec->ctrl.ring_phys_base,
+                              rec->ring_cpu_base, rec->ring_alloc_bytes);
+        rec->ctrl.ring_phys_base = 0U;
+        rec->ring_cpu_base       = NULL;
+        rec->ring_alloc_bytes    = 0U;
+    }
+}
+
+/* Emergency circuit breaker: halts DMA, salvages already-written frames by patching
+ * headers before closing files, frees Dmm 0x02B4, and enters A7R3_REC_ERROR cleanly. */
+static void emergency_salvage_and_abort(A7R3CrawRecorder *rec) {
+    uint32_t errs = CRAW_LOAD_ACQ(&rec->ctrl.io_error_count) + 1U;
+    CRAW_STORE_REL(&rec->ctrl.io_error_count, errs);
+
+    if (rec->ops.camaif_mask_irq) {
+        rec->ops.camaif_mask_irq(rec->ops.user_ctx, A7R3_DFE_IRQ_PORT5_RDCW0);
+    }
+    rec->ops.camaif_stop(rec->ops.user_ctx);
+
+    if (CRAW_LOAD_ACQ(&rec->ctrl.written_frames) > 0U) {
+        patch_clip_headers(rec);
+    }
+    cleanup_open_resources(rec);
+    CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);
 }
 
 static A7R3Status drain_lpcm_ring(A7R3CrawRecorder *rec) {
@@ -483,24 +551,6 @@ static A7R3Status drain_lpcm_ring(A7R3CrawRecorder *rec) {
     return A7R3_OK;
 }
 
-static void cleanup_open_resources(A7R3CrawRecorder *rec) {
-    if (rec->craw_fd >= 0) {
-        rec->ops.file_close(rec->ops.user_ctx, rec->craw_fd);
-        rec->craw_fd = -1;
-    }
-    if (rec->wav_fd >= 0) {
-        rec->ops.file_close(rec->ops.user_ctx, rec->wav_fd);
-        rec->wav_fd = -1;
-    }
-    if (rec->ctrl.ring_phys_base != 0U || rec->ring_cpu_base != NULL) {
-        rec->ops.free_ring_uc(rec->ops.user_ctx, rec->ctrl.ring_phys_base,
-                              rec->ring_cpu_base, rec->ring_alloc_bytes);
-        rec->ctrl.ring_phys_base = 0U;
-        rec->ring_cpu_base       = NULL;
-        rec->ring_alloc_bytes    = 0U;
-    }
-}
-
 /* ============================================================================
  * Recorder Start / Interrupts / Batch Consumer / Stop Lifecycle
  * ============================================================================ */
@@ -514,7 +564,7 @@ A7R3Status a7r3_craw_on_rec_start(A7R3CrawRecorder *rec, const A7R3ClipCameraMet
     }
 
     const A7R3CrawPresetDesc *preset = a7r3_craw_get_preset((A7R3CrawPresetId)rec->ctrl.preset_id);
-    if (!preset || (preset->frame_bytes % A7R3_PAGE_ALIGN_BYTES) != 0U) {
+    if (!preset || (preset->frame_bytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
         return A7R3_ERR_ALIGNMENT;
     }
 
@@ -524,23 +574,47 @@ A7R3Status a7r3_craw_on_rec_start(A7R3CrawRecorder *rec, const A7R3ClipCameraMet
         rec->cam_meta = *meta;
     }
 
-    /* 1. Allocate 4KB-aligned uncached ring buffer from DmmMemPool 0x02B4 */
-    const uint32_t ring_bytes = preset->frame_bytes * rec->ctrl.ring_frames;
-    void *cpu_ptr = NULL;
-    uint32_t phys = rec->ops.alloc_ring_uc(rec->ops.user_ctx, A7R3_DMM_RAW_POOL_ID,
-                                           ring_bytes, A7R3_PAGE_ALIGN_BYTES, &cpu_ptr);
-    if (phys == 0U || !cpu_ptr || (phys % A7R3_PAGE_ALIGN_BYTES) != 0U ||
-        (((uintptr_t)cpu_ptr) % A7R3_PAGE_ALIGN_BYTES) != 0U) {
+    /* 1. Allocate 4KB-aligned uncached ring buffer from DmmMemPool 0x02B4 with
+     *    automatic graceful step-down (64 -> 32 -> 16 frames) for 242 MiB DDR1 :uc! */
+    uint32_t try_frames = (rec->preferred_ring_frames >= A7R3_CRAW_RING_FRAMES_MIN &&
+                           rec->preferred_ring_frames <= A7R3_CRAW_RING_FRAMES_MAX)
+                              ? rec->preferred_ring_frames
+                              : A7R3_CRAW_RING_FRAMES_DEFAULT;
+    uint32_t phys       = 0U;
+    void    *cpu_ptr    = NULL;
+    uint32_t ring_bytes = 0U;
+
+    while (try_frames >= A7R3_CRAW_RING_FRAMES_MIN) {
+        ring_bytes = preset->frame_bytes * try_frames;
+        cpu_ptr    = NULL;
+        phys       = rec->ops.alloc_ring_uc(rec->ops.user_ctx, A7R3_DMM_RAW_POOL_ID,
+                                            ring_bytes, A7R3_PAGE_ALIGN_BYTES, &cpu_ptr);
+        if (phys != 0U && cpu_ptr != NULL &&
+            (phys & (A7R3_PAGE_ALIGN_BYTES - 1U)) == 0U &&
+            (((uintptr_t)cpu_ptr) & (A7R3_PAGE_ALIGN_BYTES - 1U)) == 0U) {
+            break;
+        }
         if (phys != 0U || cpu_ptr != NULL) {
             rec->ops.free_ring_uc(rec->ops.user_ctx, phys, cpu_ptr, ring_bytes);
+            phys    = 0U;
+            cpu_ptr = NULL;
         }
+        try_frames >>= 1U;
+    }
+
+    if (phys == 0U || !cpu_ptr) {
         CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);
         return A7R3_ERR_NO_MEM;
     }
-    rec->ctrl.ring_phys_base = phys;
-    rec->ctrl.frame_bytes    = preset->frame_bytes;
-    rec->ring_cpu_base       = (uint8_t *)cpu_ptr;
-    rec->ring_alloc_bytes    = ring_bytes;
+
+    rec->ctrl.ring_phys_base  = phys;
+    rec->ctrl.frame_bytes     = preset->frame_bytes;
+    rec->ctrl.ring_frames     = try_frames;
+    rec->ctrl.safe_max_frames = craw_udivmod32(
+        (uint32_t)(A7R3_SAFE_MAX_CLIP_BYTES - A7R3_CRAW_HEADER_BYTES),
+        preset->frame_bytes, NULL);
+    rec->ring_cpu_base        = (uint8_t *)cpu_ptr;
+    rec->ring_alloc_bytes     = ring_bytes;
 
     /* 2. Open MOVxxxxx.CRAW and write 4096-byte sector-aligned A7R3CRAW header */
     const uint32_t next_clip = rec->ctrl.clip_index + 1U;
@@ -590,14 +664,15 @@ A7R3Status a7r3_craw_on_rec_start(A7R3CrawRecorder *rec, const A7R3ClipCameraMet
     }
 
     /* 4. Reset SPSC ring sequence counters */
-    CRAW_STORE_REL(&rec->ctrl.write_seq,      0U);
-    CRAW_STORE_REL(&rec->ctrl.read_seq,       0U);
-    CRAW_STORE_REL(&rec->ctrl.written_frames, 0U);
-    CRAW_STORE_REL(&rec->ctrl.dropped_frames, 0U);
-    CRAW_STORE_REL(&rec->ctrl.wav_data_bytes, 0U);
+    CRAW_STORE_REL(&rec->ctrl.write_seq,        0U);
+    CRAW_STORE_REL(&rec->ctrl.read_seq,         0U);
+    CRAW_STORE_REL(&rec->ctrl.written_frames,   0U);
+    CRAW_STORE_REL(&rec->ctrl.dropped_frames,   0U);
+    CRAW_STORE_REL(&rec->ctrl.wav_data_bytes,   0U);
+    CRAW_STORE_REL(&rec->ctrl.auto_stopped_max, 0U);
     rec->ctrl.clip_index = next_clip;
 
-    /* 5. Configure CamRdc (0xFC098000) crop & encType=2, setup 3D ring DMA, and kick CamAif */
+    /* 5. Configure CamRdc crop & encType=2, setup 3D ring DMA, and kick CamAif */
     program_camrdc_window(rec, preset);
 
     if (rec->ops.camaif_setup_ring(rec->ops.user_ctx, preset->drive_mode,
@@ -628,6 +703,8 @@ void a7r3_craw_isr_frame_done(A7R3CrawRecorder *rec) {
     if (!rec) {
         return;
     }
+    uint32_t hb = CRAW_LOAD_ACQ(&rec->ctrl.isr_heartbeat);
+    CRAW_STORE_REL(&rec->ctrl.isr_heartbeat, hb + 1U);
     if (CRAW_LOAD_ACQ(&rec->ctrl.state) != (uint32_t)A7R3_REC_RUNNING) {
         return;
     }
@@ -662,6 +739,7 @@ A7R3Status a7r3_craw_writer_step(A7R3CrawRecorder *rec, uint32_t *out_flushed_fr
     const uint32_t fbytes    = rec->ctrl.frame_bytes;
     const uint32_t batch_n   = A7R3_CRAW_BATCH_FRAMES;
     const uint32_t batch_sz  = fbytes * batch_n;
+    const uint32_t max_f     = rec->ctrl.safe_max_frames;
 
     uint32_t flushed_total = 0U;
     uint32_t w = CRAW_LOAD_ACQ(&rec->ctrl.write_seq);
@@ -674,42 +752,54 @@ A7R3Status a7r3_craw_writer_step(A7R3CrawRecorder *rec, uint32_t *out_flushed_fr
      */
     if ((w - r) > ring_n) {
         uint32_t excess  = (w - r) - (ring_n - batch_n);
-        uint32_t skip_b  = (excess + (batch_n - 1U)) / batch_n;
-        uint32_t skipped = skip_b * batch_n;
+        uint32_t skip_b  = (excess + (batch_n - 1U)) >> 3U; /* batch_n == 8 */
+        uint32_t skipped = skip_b << 3U;
         r += skipped;
         CRAW_STORE_REL(&rec->ctrl.read_seq, r);
         uint32_t drops = CRAW_LOAD_ACQ(&rec->ctrl.dropped_frames) + skipped;
         CRAW_STORE_REL(&rec->ctrl.dropped_frames, drops);
     }
 
-    /*
-     * Zero-wrap-split batch loop:
-     * Because ring_n (32 or 64) % 8 == 0 and r starts at 0 advancing by 8,
-     * slot = r & ring_mask is strictly in {0, 8, 16, ..., ring_n - 8}.
-     * Every 8-frame batch is guaranteed contiguous in physical memory!
-     */
     while ((w - r) >= batch_n) {
+        /* 3.75 GiB safe clip ceiling guard (prevents 32-bit RIFF/FAT32 overflow) */
+        uint32_t cur_wf = CRAW_LOAD_ACQ(&rec->ctrl.written_frames);
+        if (max_f > 0U && (cur_wf + batch_n) > max_f) {
+            if (st == (uint32_t)A7R3_REC_RUNNING) {
+                CRAW_STORE_REL(&rec->ctrl.auto_stopped_max, 1U);
+                (void)a7r3_craw_on_rec_stop(rec);
+                if (out_flushed_frames) {
+                    *out_flushed_frames = flushed_total;
+                }
+                return A7R3_ERR_CLIP_LIMIT;
+            }
+            break;
+        }
+
         uint32_t slot = r & ring_mask;
         const uint8_t *src = rec->ring_cpu_base + ((size_t)slot * (size_t)fbytes);
         int32_t nw = rec->ops.file_write_direct(rec->ops.user_ctx, rec->craw_fd, src, batch_sz);
         if (nw != (int32_t)batch_sz) {
+            if (st == (uint32_t)A7R3_REC_RUNNING) {
+                emergency_salvage_and_abort(rec);
+            }
             return A7R3_ERR_IO_WRITE;
         }
         r += batch_n;
         flushed_total += batch_n;
         CRAW_STORE_REL(&rec->ctrl.read_seq, r);
-        uint32_t wf = CRAW_LOAD_ACQ(&rec->ctrl.written_frames) + batch_n;
-        CRAW_STORE_REL(&rec->ctrl.written_frames, wf);
+        CRAW_STORE_REL(&rec->ctrl.written_frames, cur_wf + batch_n);
 
-        /* Refresh write_seq so newly arrived frames can be drained smoothly */
         w = CRAW_LOAD_ACQ(&rec->ctrl.write_seq);
         if ((w - r) > ring_n) {
             break;
         }
     }
 
-    /* Flush accompanying 48 kHz stereo LPCM samples to MOVxxxxx.WAV */
     A7R3Status ast = drain_lpcm_ring(rec);
+    if (ast != A7R3_OK && st == (uint32_t)A7R3_REC_RUNNING) {
+        emergency_salvage_and_abort(rec);
+        return ast;
+    }
     if (out_flushed_frames) {
         *out_flushed_frames = flushed_total;
     }
@@ -734,74 +824,71 @@ A7R3Status a7r3_craw_on_rec_stop(A7R3CrawRecorder *rec) {
     /* 2. Flush any complete 8-frame batches first */
     A7R3Status st = a7r3_craw_writer_step(rec, NULL);
     if (st != A7R3_OK) {
+        patch_clip_headers(rec);
         cleanup_open_resources(rec);
         CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);
         return st;
     }
 
-    /* 3. Drain remaining 1..7 tail frames.
-     * Note: since slot <= (ring_n - 8) and rem <= 7, (slot + rem) <= (ring_n - 1),
-     * so even the tail drain is 100% contiguous and 4096-byte page aligned! */
-    uint32_t w = CRAW_LOAD_ACQ(&rec->ctrl.write_seq);
-    uint32_t r = CRAW_LOAD_ACQ(&rec->ctrl.read_seq);
+    /* 3. Drain remaining 1..7 tail frames (respecting safe_max_frames ceiling) */
+    uint32_t w   = CRAW_LOAD_ACQ(&rec->ctrl.write_seq);
+    uint32_t r   = CRAW_LOAD_ACQ(&rec->ctrl.read_seq);
     uint32_t rem = w - r;
+    if (rem > rec->ctrl.ring_frames) {
+        rem = rec->ctrl.ring_frames;
+    }
+    uint32_t cur_wf = CRAW_LOAD_ACQ(&rec->ctrl.written_frames);
+    if (rec->ctrl.safe_max_frames > 0U && (cur_wf + rem) > rec->ctrl.safe_max_frames) {
+        rem = (rec->ctrl.safe_max_frames > cur_wf) ? (rec->ctrl.safe_max_frames - cur_wf) : 0U;
+    }
+
     if (rem > 0U) {
-        const uint32_t ring_n    = rec->ctrl.ring_frames;
-        const uint32_t ring_mask = ring_n - 1U;
-        const uint32_t fbytes    = rec->ctrl.frame_bytes;
-        uint32_t slot            = r & ring_mask;
-        uint32_t first_n         = (slot + rem <= ring_n) ? rem : (ring_n - slot);
-        uint32_t first_bytes     = first_n * fbytes;
+        const uint32_t ring_n      = rec->ctrl.ring_frames;
+        const uint32_t ring_mask   = ring_n - 1U;
+        const uint32_t fbytes      = rec->ctrl.frame_bytes;
+        uint32_t       slot        = r & ring_mask;
+        uint32_t       first_n     = (slot + rem <= ring_n) ? rem : (ring_n - slot);
+        uint32_t       first_bytes = first_n * fbytes;
 
         if (rec->ops.file_write_direct(rec->ops.user_ctx, rec->craw_fd,
                                        rec->ring_cpu_base + ((size_t)slot * (size_t)fbytes),
                                        first_bytes) != (int32_t)first_bytes) {
+            patch_clip_headers(rec);
             cleanup_open_resources(rec);
             CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);
             return A7R3_ERR_IO_WRITE;
         }
+        CRAW_STORE_REL(&rec->ctrl.written_frames, cur_wf + first_n);
+
         if (rem > first_n) {
-            uint32_t wrap_bytes = (rem - first_n) * fbytes;
+            uint32_t wrap_n     = rem - first_n;
+            uint32_t wrap_bytes = wrap_n * fbytes;
             if (rec->ops.file_write_direct(rec->ops.user_ctx, rec->craw_fd,
                                            rec->ring_cpu_base, wrap_bytes) != (int32_t)wrap_bytes) {
+                patch_clip_headers(rec);
                 cleanup_open_resources(rec);
                 CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);
                 return A7R3_ERR_IO_WRITE;
             }
+            CRAW_STORE_REL(&rec->ctrl.written_frames, cur_wf + rem);
         }
         r += rem;
         CRAW_STORE_REL(&rec->ctrl.read_seq, r);
-        uint32_t wf = CRAW_LOAD_ACQ(&rec->ctrl.written_frames) + rem;
-        CRAW_STORE_REL(&rec->ctrl.written_frames, wf);
     }
 
     /* 4. Drain final LPCM audio bytes */
     st = drain_lpcm_ring(rec);
     if (st != A7R3_OK) {
+        patch_clip_headers(rec);
         cleanup_open_resources(rec);
         CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);
         return st;
     }
 
     /* 5. Patch final total_frames into MOVxxxxx.CRAW header & RIFF sizes into MOVxxxxx.WAV */
-    const A7R3CrawPresetDesc *preset = a7r3_craw_get_preset((A7R3CrawPresetId)rec->ctrl.preset_id);
-    if (rec->ops.file_pwrite_header && preset) {
-        A7R3ClipCameraMeta eff_meta = rec->cam_meta;
-        eff_meta.record_wav_sync    = (rec->wav_fd >= 0);
-        build_craw_header_page(&rec->hdr_page, preset, &eff_meta,
-                               CRAW_LOAD_ACQ(&rec->ctrl.written_frames));
-        (void)rec->ops.file_pwrite_header(rec->ops.user_ctx, rec->craw_fd, 0U,
-                                          &rec->hdr_page, A7R3_CRAW_HEADER_BYTES);
+    patch_clip_headers(rec);
 
-        if (rec->wav_fd >= 0) {
-            A7R3WavHeader44 wh;
-            build_wav_header_44(&wh, CRAW_LOAD_ACQ(&rec->ctrl.wav_data_bytes));
-            (void)rec->ops.file_pwrite_header(rec->ops.user_ctx, rec->wav_fd, 0U,
-                                              &wh, sizeof(wh));
-        }
-    }
-
-    /* 6. Close files, release Dmm 0x02B4 ring buffer, and return to ARMED standby */
+    /* 6. Close files, release Dmm 0x02B4 ring back to pool, and return to ARMED standby */
     cleanup_open_resources(rec);
     CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ARMED);
     return A7R3_OK;

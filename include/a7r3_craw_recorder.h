@@ -26,7 +26,8 @@ typedef enum A7R3Status {
     A7R3_ERR_ALIGNMENT      = -4,
     A7R3_ERR_IO_OPEN        = -5,
     A7R3_ERR_IO_WRITE       = -6,
-    A7R3_ERR_HW_START       = -7
+    A7R3_ERR_HW_START       = -7,
+    A7R3_ERR_CLIP_LIMIT     = -8
 } A7R3Status;
 
 /* Per-clip camera exposure & calibration metadata captured at REC start */
@@ -42,8 +43,8 @@ typedef struct A7R3ClipCameraMeta {
 
 /*
  * Platform Hardware Abstraction Layer (HAL)
- * Bind to real LIRO v3.10 symbols on camera testbeds, or to simulated DMA/SD
- * callbacks inside the macOS/Linux Hardware-in-the-Loop (HIL) testbench.
+ * Used in unified host HIL simulation (`hil_camera_bench` / `Virtual Camera Studio`)
+ * or paired with the split-OS `LIRO` producer + `im.elf` consumer in `a7r3_platform_r3_v310.c`.
  */
 typedef struct A7R3PlatformOps {
     void *user_ctx;
@@ -54,10 +55,10 @@ typedef struct A7R3PlatformOps {
                               uint32_t align, void **out_cpu_ptr);
     void     (*free_ring_uc)(void *ctx, uint32_t phys_addr, void *cpu_ptr, uint32_t bytes);
 
-    /* MMIO register write to CamRdc (0xFC098000 + reg_off) */
+    /* Logical window register notification (used by HIL simulator & Studio telemetry) */
     void     (*mmio_write32)(void *ctx, uint32_t mmio_addr, uint32_t value);
 
-    /* DFECore::CamAif (vtable @ 0x64691FD0) & SetTransferRing (0x63CD042B) */
+    /* DFECore::CamAif (0x64691FD0), CamRdc0::Setup (0x6379B5E5) & Ring Setup (0x63CD042B) */
     int      (*camaif_setup_ring)(void *ctx, uint8_t drive_mode, uint32_t ring_pa,
                                   uint32_t frame_bytes, uint32_t ring_frames,
                                   uint16_t outer_repeat);
@@ -66,7 +67,7 @@ typedef struct A7R3PlatformOps {
     void     (*camaif_stop)(void *ctx);
     void     (*camaif_mask_irq)(void *ctx, uint8_t dfe_irq_num);
 
-    /* File I/O: FileOpen (0x63914885) & ADMA2 zero-copy FileWriteDirect (0x639149C9) */
+    /* File I/O: Fsys_Open (0x0001BF84) & ADMA2 zero-copy Fsys_Write (0x000187B0) */
     int      (*file_open_write)(void *ctx, const char *path);
     int32_t  (*file_write_direct)(void *ctx, int fd, const void *buf_4k_aligned, uint32_t bytes);
     int32_t  (*file_write_stream)(void *ctx, int fd, const void *buf, uint32_t bytes);
@@ -77,19 +78,20 @@ typedef struct A7R3PlatformOps {
 
 /* Complete freestanding recorder instance (zero heap allocations) */
 typedef struct A7R3CrawRecorder {
-    A7R3CrawRingCtrl   ctrl;              /* Shared lock-free control & telemetry block */
-    A7R3PlatformOps    ops;               /* Bound hardware / simulator callbacks */
-    A7R3ClipCameraMeta cam_meta;          /* Current exposure, WB & companding curve */
+    A7R3CrawRingCtrl   ctrl;                  /* 128B cache-line-isolated SPSC control block */
+    A7R3PlatformOps    ops;                   /* Bound hardware / simulator callbacks */
+    A7R3ClipCameraMeta cam_meta;              /* Current exposure, WB & companding curve */
 
-    uint8_t           *ring_cpu_base;     /* CPU pointer to 64/32-frame RAW ring */
-    const uint8_t     *lpcm_cpu_base;     /* CPU pointer to ProISP 48kHz LPCM ring */
-    uint32_t           ring_alloc_bytes;  /* Total allocated bytes in Dmm 0x02B4 */
+    uint8_t           *ring_cpu_base;         /* CPU pointer to 64/32/16-frame RAW ring */
+    const uint8_t     *lpcm_cpu_base;         /* CPU pointer to ProISP 48kHz LPCM ring */
+    uint32_t           ring_alloc_bytes;      /* Total allocated bytes in Dmm 0x02B4 */
+    uint32_t           preferred_ring_frames; /* User preference (64 or 32) before step-down */
 
-    int                craw_fd;           /* Open file descriptor for MOVxxxxx.CRAW */
-    int                wav_fd;            /* Open file descriptor for MOVxxxxx.WAV */
-    char               craw_path[256];    /* e.g. "/mnt/sd/PRIVATE/CRAW/MOV00001.CRAW" */
-    char               wav_path[256];     /* e.g. "/mnt/sd/PRIVATE/CRAW/MOV00001.WAV" */
-    char               media_dir[224];    /* Output directory prefix */
+    int                craw_fd;               /* Open file descriptor for MOVxxxxx.CRAW */
+    int                wav_fd;                /* Open file descriptor for MOVxxxxx.WAV */
+    char               craw_path[256];        /* e.g. "/dev/mmca/MOV00001.CRAW" */
+    char               wav_path[256];         /* e.g. "/dev/mmca/MOV00001.WAV" */
+    char               media_dir[224];        /* Output directory prefix */
 
     /* Sector-aligned staging page for the 4096B A7R3CRAW header */
     _Alignas(4096) A7R3CrawHeaderV1 hdr_page;
@@ -124,7 +126,7 @@ A7R3Status a7r3_menu_set_enabled(A7R3CrawRecorder *rec, bool enabled);
 /* Switch active readout preset (2.6K 24p / 25p / 60p / 3.7K 24p) while not recording */
 A7R3Status a7r3_menu_select_preset(A7R3CrawRecorder *rec, A7R3CrawPresetId preset_id);
 
-/* Select 64-frame (249 MiB) or 32-frame (124.5 MiB) ring size */
+/* Select 64, 32, or 16-frame ring size (enforces power-of-two in [16..64]) */
 A7R3Status a7r3_menu_set_ring_frames(A7R3CrawRecorder *rec, uint32_t ring_frames);
 
 /* Format live HUD / Tab 7 status line (e.g. "cRAW 2.6K 16:9 23.98p | REC 00:01 (24f) | DROP:0") */
@@ -134,7 +136,8 @@ size_t a7r3_menu_format_osd_status(const A7R3CrawRecorder *rec, char *out_buf, s
  * 3. Movie Start / Interrupt / Writer Consumer / Stop State Machine
  * ============================================================================ */
 
-/* Triggered when user presses MOVIE button while state == A7R3_REC_ARMED */
+/* Triggered when user presses MOVIE button while state == A7R3_REC_ARMED.
+ * Automatically steps down ring_frames (64 -> 32 -> 16) if DDR1 :uc (242 MiB) is tight! */
 A7R3Status a7r3_craw_on_rec_start(A7R3CrawRecorder *rec, const A7R3ClipCameraMeta *meta);
 
 /* O(1) lock-free producer called in Port 5 DFE_INT (0x0F) frame-complete ISR */
@@ -144,7 +147,8 @@ void a7r3_craw_isr_frame_done(A7R3CrawRecorder *rec);
 void a7r3_craw_isr_audio_wp(A7R3CrawRecorder *rec, uint32_t new_lpcm_write_off);
 
 /* Writer thread step: flushes all ready 8-frame (31.125 MiB) batches & LPCM audio.
- * Writes number of video frames flushed in this call to *out_flushed_frames (optional). */
+ * On mid-clip SD error, immediately halts DMA, patches headers to salvage recorded frames,
+ * closes handles, frees Dmm 0x02B4, and transitions to A7R3_REC_ERROR. */
 A7R3Status a7r3_craw_writer_step(A7R3CrawRecorder *rec, uint32_t *out_flushed_frames);
 
 /* Triggered when user presses MOVIE button to stop: halts CamAif DMA, drains remaining

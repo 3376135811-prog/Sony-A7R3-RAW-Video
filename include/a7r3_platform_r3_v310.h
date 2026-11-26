@@ -1,13 +1,21 @@
 /*
- * a7r3_platform_r3_v310.h — Verified ILCE-7RM3 v3.10 Hardware & InfraFsys Binding Layer
+ * a7r3_platform_r3_v310.h — Instruction-Verified ILCE-7RM3 v3.10 Split-OS & HAL Layer
  *
- * Bridges the freestanding `A7R3CrawRecorder` engine (`src/a7r3_craw_recorder.c`) to:
- *   1. LIRO (`av-cam.bin`) kernel-space primitives (`DmmAlloc` @ 0x63D260C9, `DmmFree` @
- *      0x63D26169, `VirtToPhys` @ 0x635E4999, `CamRdc` @ 0xFC098000, `DFE_INT` @ 0xFC0A0000,
- *      and `DFECore::CamAif` vtable @ 0x64691FD0).
- *   2. Userland `/lib/libInfraFsys.so` dynamic symbols (`Fsys_Open`,
- *      `mcmn_buf_SetDirectFileArea`, `Fsys_Write`, `Fsys_Seek`, `Fsys_Flush`, `Fsys_Close`)
- *      for zero-copy physical ADMA2 writes to `/dev/mmca` (Slot 1 UHS-II SDXC).
+ * Bridges the freestanding recorder protocol to the real heterogeneous CXD90045 ("Astra")
+ * dual-execution-domain architecture of Sony α7R III Firmware v3.10:
+ *
+ *   1. Producer Domain (`LIRO` RTOS Kernel / `av-cam.bin`, VMA `0x647EC000`):
+ *      - Non-blocking (`TMO_POL = 0`) `DmmAlloc(0x02B4)` & `DmmFree` (`0x63D260C9` / `0x63D26169`)
+ *      - `CamRdc0::Setup` (`0x6379B5E5`), 10-arg `BuildTransferRingWindow` (`0x63CD042B`),
+ *        `AifSubDma::SetWindow` (`0x63CCF3AD`), `CamAif::Start` (`0x63CD0371`),
+ *        `CamAif::StopRequestAndMaskIrq` (`0x63CD031F`), `CamAif::Stop` (`0x63CD02AF`)
+ *      - `DFE_INT 0x0F` (`0xFC0A0000`) frame-complete ISR & ARMv7 cache line maintenance
+ *
+ *   2. Consumer Domain (`Linux im.elf` Userland Thread):
+ *      - Dynamic `dlsym` resolution of `/lib/libInfraFsys.so` & `/lib/libInfraMediaCommon.so`
+ *      - Zero-copy physical `ADMA2` streaming directly from `ctrl->ring_phys_base` via
+ *        `mcmn_buf_SetDirectFileArea(bytes, 4096, &area, 1, &direct_va, &direct_len)` ->
+ *        `Fsys_Write` -> `mcmn_buf_ClearDirectFileArea` (zero `mmap` of 249 MiB ring needed!)
  *
  * License: MIT License (100% Clean-Room)
  */
@@ -15,6 +23,7 @@
 #ifndef A7R3_PLATFORM_R3_V310_H
 #define A7R3_PLATFORM_R3_V310_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "a7r3_craw_recorder.h"
 
@@ -23,10 +32,10 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * 1. Exact ARMv7 Thumb-2 AAPCS Function Pointer Typedefs (Verified Report 09)
+ * 1. Instruction-Verified ARMv7 Thumb-2 AAPCS Function Pointer Typedefs
  * ============================================================================ */
 
-/* LIRO DmmAlloc (0x63D260C9) & DmmFree (0x63D26169) */
+/* LIRO DmmAlloc (0x63D260C9) & DmmFree (0x63D26169) & Address Translation */
 typedef int32_t  (*a7r3_liro_dmm_alloc_fn)(uint32_t pool_id, uint32_t size,
                                            uint32_t mode, int32_t timeout,
                                            A7R3LiroDmmBlock *out_blk);
@@ -34,88 +43,162 @@ typedef int32_t  (*a7r3_liro_dmm_free_fn)(uint32_t pool_id, uint16_t blk_handle)
 typedef void    *(*a7r3_liro_phys_to_virt_fn)(uint32_t phys_addr);
 typedef uint32_t (*a7r3_liro_virt_to_phys_fn)(const void *virt_addr);
 
-/* DFECore::CamAif (vtable @ 0x64691FD0) & SetTransferRing (0x63CD042B) */
-typedef void     (*a7r3_camaif_method_void_fn)(void *camaif_this);
-typedef int32_t  (*a7r3_camaif_method_int_fn)(void *camaif_this);
-typedef int32_t  (*a7r3_set_transfer_ring_fn)(void *camaif_this, uint32_t ring_pa,
-                                              uint32_t width_bytes, uint32_t height,
-                                              uint32_t ring_frames, uint16_t outer_repeat);
+/* Verified CamRdc0::Setup (0x6379B5E5 @ 0x1D55E4) */
+typedef void     (*a7r3_camrdc_setup_fn)(void *camrdc_this,
+                                         const A7R3CamRdcSetupParam *cfg);
 
-/* `/lib/libInfraFsys.so` dynamic symbol signatures (resolved via `dlsym` in `im.elf`) */
+/* Verified 10-argument `BuildTransferRingWindow` (0x63CD042B @ 0x70A42A):
+ *   r0 = camaif_this (overwritten internally with out_win)
+ *   r1 = ring_pa, r2 = stride_bytes, r3 = x_off_bytes,
+ *   [sp+0x00] = line_bytes, [sp+0x04] = height_lines, [sp+0x08] = v_step_minus1 (0),
+ *   [sp+0x0C] = out_win (40B output pointer!), [sp+0x10] = ring_frames, [sp+0x14] = y_off_lines */
+typedef int32_t  (*a7r3_build_transfer_ring_fn)(void *camaif_this,
+                                                uint32_t ring_pa,
+                                                uint32_t stride_bytes,
+                                                uint32_t x_off_bytes,
+                                                uint32_t line_bytes,
+                                                uint32_t height_lines,
+                                                uint32_t v_step_minus1,
+                                                A7R3AifRingWindow *out_win,
+                                                uint32_t ring_frames,
+                                                uint32_t y_off_lines);
+
+/* Verified AifSubDma::SetWindow (0x63CCF3AD @ 0x7093AC) & SetTrigger (0x63CCF2B1 @ 0x7092B0) */
+typedef void     (*a7r3_aif_subdma_set_window_fn)(void *subdma_this,
+                                                  const A7R3AifRingWindow *win);
+typedef void     (*a7r3_aif_subdma_set_trig_fn)(void *subdma_this,
+                                                uint32_t mode_a,
+                                                uint32_t mode_b);
+
+/* Verified DFECore::CamAif vtable methods (0x63CD0371 Start, 0x63CD031F StopTrig, 0x63CD02AF Stop) */
+typedef void     (*a7r3_camaif_method_void_fn)(void *camaif_this);
+
+/* Verified `/lib/libInfraFsys.so` & `/lib/libInfraMediaCommon.so` dynamic symbols:
+ *   CRITICAL: Disassembly @ `0xA0E8` (`libInfraMediaCommon.so`) & `0x1CD4A` (`libInfraFsys.so`)
+ *   proves `r0 = total_bytes`, `r1 = align_bytes (4096)`, `r2 = area_list`, `r3 = area_count (1)`! */
 typedef int32_t  (*a7r3_fsys_open_fn)(const char *path, void **out_hndl, uint32_t mode);
 typedef int32_t  (*a7r3_fsys_write_fn)(void *hndl, const void *buf, uint32_t bytes);
 typedef int32_t  (*a7r3_fsys_seek_fn)(void *hndl, int64_t offset,
                                       int32_t whence, int64_t *out_new_pos);
 typedef int32_t  (*a7r3_fsys_flush_fn)(void *hndl);
 typedef int32_t  (*a7r3_fsys_close_fn)(void *hndl);
-typedef int32_t  (*a7r3_mcmn_set_direct_area_fn)(uint32_t area_count,
-                                                 uint32_t max_bytes,
+typedef int32_t  (*a7r3_mcmn_set_direct_area_fn)(uint32_t total_bytes,
+                                                 uint32_t align_bytes,
                                                  const A7R3FsysDirectArea *area_list,
-                                                 uint32_t total_bytes,
+                                                 uint32_t area_count,
                                                  void **out_direct_buf,
                                                  uint32_t *out_direct_len);
 typedef void     (*a7r3_mcmn_clear_direct_area_fn)(void *direct_buf);
 
 /* Symbol table populated once in `im.elf` via `dlsym(RTLD_DEFAULT, ...)` */
 typedef struct A7R3InfraFsysSymtab {
-    a7r3_fsys_open_fn             fsys_open;
-    a7r3_fsys_write_fn            fsys_write;
-    a7r3_fsys_seek_fn             fsys_seek;
-    a7r3_fsys_flush_fn            fsys_flush;
-    a7r3_fsys_close_fn            fsys_close;
-    a7r3_mcmn_set_direct_area_fn  set_direct_area;
+    a7r3_fsys_open_fn              fsys_open;
+    a7r3_fsys_write_fn             fsys_write;
+    a7r3_fsys_seek_fn              fsys_seek;
+    a7r3_fsys_flush_fn             fsys_flush;
+    a7r3_fsys_close_fn             fsys_close;
+    a7r3_mcmn_set_direct_area_fn   set_direct_area;
     a7r3_mcmn_clear_direct_area_fn clear_direct_area;
 } A7R3InfraFsysSymtab;
 
-/* Open file slot table mapping integer fd (0..3) -> opaque `Fsys` void* handle */
 #define A7R3_MAX_FSYS_HANDLES 4U
 
 typedef struct A7R3R3V310TargetCtx {
-    /* Live runtime object pointer for `DFECore::CamAif` Port 5 instance */
+    /* Live runtime object pointer for `DFECore::CamAif` Port 5 (`[dfe_core + 0x7430]`) */
     void               *camaif_port5_this;
 
-    /* Active DMM block metadata for clean `DmmFree(0x02B4, blk_handle)` at stop */
+    /* Active DMM block metadata (`dmm_allocated` handles valid `blk_handle == 0`!) */
     A7R3LiroDmmBlock    active_dmm_blk;
+    bool                dmm_allocated;
     uint32_t            active_ring_pa;
     uint8_t            *active_ring_va;
-    uint32_t            header_staging_pa;
+    uint32_t            active_ring_bytes;
 
-    /* Bound `libInfraFsys.so` dispatch table & handle slots */
+    /* Bound `libInfraFsys.so` dispatch table & open file handle slots */
     A7R3InfraFsysSymtab fsys;
     void               *open_handles[A7R3_MAX_FSYS_HANDLES];
 } A7R3R3V310TargetCtx;
 
 /* ============================================================================
- * 2. Deterministic Resident Cave Header (`PA 0x047EB200` / `VMA 0x647EB200`)
+ * 2. Deterministic 64-Byte Cave Header (`PA 0x047EC000` / `VMA 0x647EC000`)
+ *    Followed at +0x40 (`PA 0x047EC040`) by 128-Byte `g_a7r3_shared_ring_ctrl`!
  * ============================================================================ */
 
-#define A7R3_CAVE_HEADER_MAGIC 0x31444F4D33523741ULL /* "A7R3MOD1" little-endian */
+#define A7R3_CAVE_HEADER_MAGIC 0x32444F4D33523741ULL /* "A7R3MOD2" little-endian */
 
 typedef struct A7R3CaveResidentHeader {
-    uint64_t magic;              /* +0x00: "A7R3MOD1" */
-    uint32_t abi_version;        /* +0x08: 1 */
-    uint32_t cave_vma_base;      /* +0x0C: 0x647EB200 */
-    uint32_t ring_ctrl_pa;       /* +0x10: 0x047EB220 */
-    uint32_t isr_irq0f_vma;      /* +0x14: Thumb VMA of a7r3_r3v310_dfe_irq0f_isr */
-    uint32_t rec_instance_vma;   /* +0x18: VMA of g_a7r3_cave_recorder */
-    uint32_t reserved_pad;       /* +0x1C: Aligns `g_a7r3_cave_recorder.ctrl` to +0x20! */
+    uint64_t magic;              /* +0x00: "A7R3MOD2" */
+    uint32_t abi_version;        /* +0x08: 2 (Cache-line isolated Split-OS ABI) */
+    uint32_t cave_vma_base;      /* +0x0C: 0x647EC000 */
+    uint32_t ring_ctrl_pa;       /* +0x10: 0x047EC040 */
+    uint32_t ring_ctrl_vma;      /* +0x14: 0x647EC040 */
+    uint32_t isr_irq0f_vma;      /* +0x18: Thumb VMA of a7r3_r3v310_dfe_irq0f_isr */
+    uint32_t reserved_pad[9];    /* +0x1C..+0x3F: Exact 64-byte L1/L2 cache line */
 } A7R3CaveResidentHeader;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
-_Static_assert(sizeof(A7R3CaveResidentHeader) == 32,
-               "A7R3CaveResidentHeader must be 32 bytes so RingCtrl lands at +0x20");
+_Static_assert(sizeof(A7R3CaveResidentHeader) == 64,
+               "A7R3CaveResidentHeader must be 64 bytes so RingCtrl lands at +0x40");
 #endif
 
-/* Bind `A7R3PlatformOps` to verified ILCE-7RM3 v3.10 LIRO + InfraFsys targets */
+extern A7R3CrawRingCtrl g_a7r3_shared_ring_ctrl;
+
+/* ============================================================================
+ * 3. Split-OS Safe Entry Points (LIRO Producer vs Linux `im.elf` Consumer)
+ * ============================================================================ */
+
+/* --- Domain A: `LIRO` Kernel Producer (`av-cam.bin`, VMA `0x647EC000`) --- */
+A7R3Status a7r3_liro_producer_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_port5_this);
+
+/* Non-blocking (`TMO_POL=0`) DMM allocation (with 64->32->16 step-down) + CamRdc0/CamAif start */
+A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
+                                    A7R3CrawRingCtrl *ctrl,
+                                    A7R3CrawPresetId preset_id,
+                                    uint32_t preferred_ring_frames);
+
+/* Masks IRQ 0x0F, stops CamAif/CamRdc cleanly, and transitions state to STOPPING */
+void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
+
+/* Releases Dmm 0x02B4 after Linux consumer finishes draining tail frames */
+void a7r3_liro_producer_release_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl);
+
+/* Hardware ISR entry point for Port 5 `DFE_INT 0x0F` (clears 0xFC0A0018 & bumps write_seq) */
+void a7r3_r3v310_dfe_irq0f_isr(void);
+
+/* --- Domain B: `Linux im.elf` Userland Consumer (`libInfraFsys.so` ADMA2 Writer) --- */
+typedef struct A7R3LinuxConsumer {
+    A7R3CrawRingCtrl   *shared_ctrl;      /* Mapped pointer to PA 0x047EC040 */
+    A7R3InfraFsysSymtab fsys;             /* Resolved via dlsym(RTLD_DEFAULT, ...) */
+    A7R3ClipCameraMeta  cam_meta;         /* Clip ISO/WB/7010 metadata */
+    const uint8_t      *lpcm_user_va;     /* Optional userland VA of ProISP LPCM ring */
+    void               *craw_hndl;        /* Active Fsys_Open handle for .CRAW */
+    void               *wav_hndl;         /* Active Fsys_Open handle for .WAV */
+    char                media_dir[224];   /* Default: "/dev/mmca" */
+    char                craw_path[256];
+    char                wav_path[256];
+    _Alignas(4096) A7R3CrawHeaderV1 hdr_page;
+} A7R3LinuxConsumer;
+
+A7R3Status a7r3_linux_consumer_init(A7R3LinuxConsumer *cons,
+                                    A7R3CrawRingCtrl *mapped_ctrl,
+                                    const A7R3InfraFsysSymtab *fsys_syms,
+                                    const char *media_dir);
+
+A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
+                                         const A7R3ClipCameraMeta *meta);
+
+/* Streams ready 8-frame batches directly from `ctrl->ring_phys_base` via ADMA2! */
+A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flushed);
+
+/* Drains remaining 1..7 tail frames, patches headers, and flushes/closes SD files */
+A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons);
+
+/* Unified HAL binder (retained for single-address-space test harnesses) */
 A7R3Status a7r3_r3v310_bind_platform(A7R3PlatformOps *out_ops,
                                      A7R3R3V310TargetCtx *target_ctx,
                                      void *camaif_port5_this,
                                      const A7R3InfraFsysSymtab *fsys_syms);
 
-/* Hardware ISR entry point for Port 5 `DFE_INT 0x0F` (clears 0xFC0A0018 & bumps write_seq) */
-void a7r3_r3v310_dfe_irq0f_isr(void);
-
-/* Initialize the global resident cave recorder at `VMA 0x647EB200` */
 A7R3Status a7r3_r3v310_cave_boot_init(void *camaif_port5_this,
                                       const A7R3InfraFsysSymtab *fsys_syms);
 

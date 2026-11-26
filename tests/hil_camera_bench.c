@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "../include/a7r3_craw_recorder.h"
+#include "../include/a7r3_platform_r3_v310.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -56,7 +57,9 @@ typedef struct SimAstraHw {
     uint32_t lpcm_hw_wp;
     uint64_t audio_sample_cursor;
 
-    /* Telemetry & strict alignment counters */
+    /* Telemetry, pool cap & fault-injection controls */
+    uint32_t max_pool_bytes;
+    uint32_t fail_after_direct_writes;
     uint32_t direct_write_calls;
     uint64_t direct_write_bytes;
     uint32_t alignment_violations;
@@ -66,6 +69,9 @@ static uint32_t sim_alloc_ring_uc(void *ctx, uint16_t pool_id, uint32_t bytes,
                                   uint32_t align, void **out_cpu_ptr) {
     SimAstraHw *hw = (SimAstraHw *)ctx;
     (void)pool_id;
+    if (hw->max_pool_bytes > 0U && bytes > hw->max_pool_bytes) {
+        return 0U;
+    }
     void *mem = NULL;
     if (posix_memalign(&mem, (size_t)align, (size_t)bytes) != 0 || !mem) {
         return 0U;
@@ -154,6 +160,10 @@ static int32_t sim_file_write_direct(void *ctx, int fd, const void *buf_4k_align
         fprintf(stderr, "[SimADMA2] ALIGNMENT VIOLATION: buf=%p bytes=%u\n",
                 buf_4k_aligned, bytes);
         return -1;
+    }
+    if (hw->fail_after_direct_writes > 0U &&
+        hw->direct_write_calls >= hw->fail_after_direct_writes) {
+        return -1; /* Simulated SDXC full / write-protect fault */
     }
     ssize_t nw = write(fd, buf_4k_aligned, (size_t)bytes);
     if (nw == (ssize_t)bytes) {
@@ -344,6 +354,89 @@ static int load_donor_arw(const char *path, DonorArw *out) {
 }
 
 /* ============================================================================
+ * Mock `libInfraFsys.so` + `libInfraMediaCommon.so` (`0xA0E8`) Split-OS Verifier
+ * ============================================================================ */
+
+typedef struct MockInfraFsysState {
+    uint8_t *ddr1_backing;
+    uint32_t ddr1_base_pa;
+    uint32_t ddr1_size;
+    int      fd;
+    bool     direct_active;
+    uint32_t direct_pa;
+    uint32_t direct_bytes;
+    uint32_t adma2_batches;
+} MockInfraFsysState;
+
+static MockInfraFsysState g_mock_fsys;
+
+static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) {
+    if (!path || !out_hndl || mode != A7R3_FSYS_OPEN_MODE_CREATE_RW) return -1;
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) return -1;
+    g_mock_fsys.fd = fd;
+    *out_hndl      = &g_mock_fsys.fd;
+    return 0;
+}
+
+static int32_t mock_mcmn_set_direct(uint32_t total_bytes, uint32_t align_bytes,
+                                    const A7R3FsysDirectArea *area_list, uint32_t area_count,
+                                    void **out_direct_buf, uint32_t *out_direct_len) {
+    /* Replicate exact `libInfraMediaCommon.so @ 0xA0E8` checks! */
+    if (total_bytes == 0U || total_bytes > A7R3_MCMN_MAX_DIRECT_BYTES ||
+        align_bytes != A7R3_PAGE_ALIGN_BYTES || !area_list ||
+        area_count == 0U || area_count > 8U || !out_direct_buf || !out_direct_len ||
+        g_mock_fsys.direct_active || area_list[0].size != total_bytes) {
+        return -0x7FFFFFFB; /* 0x80000005 error returned by real 0xA13C */
+    }
+    g_mock_fsys.direct_active = true;
+    g_mock_fsys.direct_pa     = area_list[0].phys_addr;
+    g_mock_fsys.direct_bytes  = total_bytes;
+    /* Return real firmware synthetic non-pointer token `0x20000001` (`0xA17E..0xA186`)! */
+    *out_direct_buf = (void *)(uintptr_t)0x20000001UL;
+    *out_direct_len = total_bytes;
+    return 0;
+}
+
+static void mock_mcmn_clear_direct(void *direct_buf) {
+    if (direct_buf == (void *)(uintptr_t)0x20000001UL) {
+        g_mock_fsys.direct_active = false;
+    }
+}
+
+static int32_t mock_fsys_write(void *hndl, const void *buf, uint32_t bytes) {
+    if (hndl != &g_mock_fsys.fd || g_mock_fsys.fd < 0) return -1;
+    if (buf == (void *)(uintptr_t)0x20000001UL) {
+        if (!g_mock_fsys.direct_active || bytes != g_mock_fsys.direct_bytes) return -1;
+        if (g_mock_fsys.direct_pa < g_mock_fsys.ddr1_base_pa) return -1;
+        uint32_t off = g_mock_fsys.direct_pa - g_mock_fsys.ddr1_base_pa;
+        if (off + bytes > g_mock_fsys.ddr1_size) return -1;
+        g_mock_fsys.adma2_batches++;
+        return (int32_t)write(g_mock_fsys.fd, g_mock_fsys.ddr1_backing + off, bytes);
+    }
+    return (int32_t)write(g_mock_fsys.fd, buf, bytes);
+}
+
+static int32_t mock_fsys_seek(void *hndl, int64_t offset, int32_t whence, int64_t *out_pos) {
+    if (hndl != &g_mock_fsys.fd || whence != 0) return -1;
+    off_t p = lseek(g_mock_fsys.fd, (off_t)offset, SEEK_SET);
+    if (p < 0) return -1;
+    if (out_pos) *out_pos = (int64_t)p;
+    return 0;
+}
+
+static int32_t mock_fsys_flush(void *hndl) {
+    return (hndl == &g_mock_fsys.fd) ? 0 : -1;
+}
+
+static int32_t mock_fsys_close(void *hndl) {
+    if (hndl != &g_mock_fsys.fd || g_mock_fsys.fd < 0) return -1;
+    close(g_mock_fsys.fd);
+    g_mock_fsys.fd = -1;
+    return 0;
+}
+
+/* ============================================================================
  * Automated Self-Test Suite (Exercises Presets, Tail Drain, Audio Wrap & Stall)
  * ============================================================================ */
 
@@ -447,12 +540,113 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 2: 3.7K Scope (3680x1536) + 32f ring stall recovery -> \"%s\"\n", osd);
 
+    /* --- Test 3: Real 242 MiB DDR1 :uc pool cap (`kemco.txt`) -> 64f auto-steps down to 32f --- */
+    hw.max_pool_bytes = (uint32_t)A7R3_DDR1_MAIN_UC_BYTES; /* 242 MiB < 249 MiB (64f @ 2.6K) */
+    if (a7r3_menu_select_preset(&rec, A7R3_PRESET_26K_16_9_24P) != A7R3_OK ||
+        a7r3_menu_set_ring_frames(&rec, 64U) != A7R3_OK ||
+        a7r3_craw_on_rec_start(&rec, NULL) != A7R3_OK) {
+        fprintf(stderr, "FAIL: Test 3 242MiB DDR1 auto step-down failed!\n");
+        return 1;
+    }
+    if (rec.ctrl.ring_frames != 32U || a7r3_craw_on_rec_stop(&rec) != A7R3_OK) {
+        fprintf(stderr, "FAIL: Test 3 expected ring_frames=32, got %u\n", rec.ctrl.ring_frames);
+        return 1;
+    }
+    hw.max_pool_bytes = 0U;
+    printf("  [PASS] Test 3: 242 MiB DDR1 :uc ceiling -> non-blocking 64f->32f (124.5 MiB) auto step-down\n");
+
+    /* --- Test 4: Mid-clip SD write failure circuit breaker & header salvage --- */
+    hw.direct_write_calls       = 0U;
+    hw.fail_after_direct_writes = 3U; /* 1 header write + 2x8f batches (16f) succeed; 3rd batch fails! */
+    if (a7r3_craw_on_rec_start(&rec, NULL) != A7R3_OK) {
+        fprintf(stderr, "FAIL: Test 4 start\n");
+        return 1;
+    }
+    A7R3Status fault_st = A7R3_OK;
+    for (uint32_t fn = 0; fn < 24U; ++fn) {
+        hw.hw_dma_frame_counter++;
+        a7r3_craw_isr_frame_done(&rec);
+        fault_st = a7r3_craw_writer_step(&rec, NULL);
+        if (fault_st != A7R3_OK) break;
+    }
+    hw.fail_after_direct_writes = 0U;
+    if (fault_st != A7R3_ERR_IO_WRITE || rec.ctrl.state != (uint32_t)A7R3_REC_ERROR ||
+        hw.dma_running || hw.irq_0f_enabled || hw.ring_va != NULL) {
+        fprintf(stderr, "FAIL: Test 4 circuit breaker did not cleanly halt DMA & free DMM!\n");
+        return 1;
+    }
+    /* Verify salvaged MOV00004.CRAW header on disk preserved exact 16 frames! */
+    FILE *salv_fp = fopen(rec.craw_path, "rb");
+    A7R3CrawHeaderV1 salv_hdr;
+    memset(&salv_hdr, 0, sizeof(salv_hdr));
+    if (!salv_fp || fread(&salv_hdr, 1U, sizeof(salv_hdr), salv_fp) != sizeof(salv_hdr)) {
+        if (salv_fp) fclose(salv_fp);
+        fprintf(stderr, "FAIL: Test 4 could not read salvaged clip header\n");
+        return 1;
+    }
+    fclose(salv_fp);
+    if (salv_hdr.total_frames != 16U) {
+        fprintf(stderr, "FAIL: Test 4 salvage expected total_frames=16, got %u\n", salv_hdr.total_frames);
+        return 1;
+    }
+    printf("  [PASS] Test 4: Mid-clip SD fault -> DMA halted, DMM freed, 16 recorded frames salvaged!\n");
+
+    /* --- Test 5: Split-OS Linux Consumer + exact `mcmn_buf_SetDirectFileArea` 6-arg ABI --- */
+    memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+    g_mock_fsys.ddr1_base_pa = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+    g_mock_fsys.ddr1_size    = 16U * A7R3_CRAW_FRAME_BYTES;
+    g_mock_fsys.ddr1_backing = (uint8_t *)calloc(1U, g_mock_fsys.ddr1_size);
+    g_mock_fsys.fd           = -1;
+
+    A7R3CrawRingCtrl shared_ctrl;
+    memset(&shared_ctrl, 0, sizeof(shared_ctrl));
+    shared_ctrl.magic          = A7R3_RING_CTRL_MAGIC;
+    shared_ctrl.state          = (uint32_t)A7R3_REC_RUNNING;
+    shared_ctrl.preset_id      = (uint32_t)A7R3_PRESET_26K_16_9_24P;
+    shared_ctrl.ring_phys_base = g_mock_fsys.ddr1_base_pa;
+    shared_ctrl.frame_bytes    = A7R3_CRAW_FRAME_BYTES;
+    shared_ctrl.ring_frames    = 16U;
+    shared_ctrl.clip_index     = 4U;
+
+    A7R3InfraFsysSymtab syms = {
+        .fsys_open         = mock_fsys_open,
+        .fsys_write        = mock_fsys_write,
+        .fsys_seek         = mock_fsys_seek,
+        .fsys_flush        = mock_fsys_flush,
+        .fsys_close        = mock_fsys_close,
+        .set_direct_area   = mock_mcmn_set_direct,
+        .clear_direct_area = mock_mcmn_clear_direct
+    };
+    A7R3LinuxConsumer cons;
+    if (a7r3_linux_consumer_init(&cons, &shared_ctrl, &syms, tmp_dir) != A7R3_OK ||
+        a7r3_linux_consumer_open_clip(&cons, NULL) != A7R3_OK) {
+        fprintf(stderr, "FAIL: Test 5 consumer init/open\n");
+        return 1;
+    }
+    for (uint32_t fn = 0; fn < 21U; ++fn) {
+        shared_ctrl.write_seq = fn + 1U;
+        if (a7r3_linux_consumer_step(&cons, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 5 consumer step\n");
+            return 1;
+        }
+    }
+    shared_ctrl.state = (uint32_t)A7R3_REC_STOPPING;
+    if (a7r3_linux_consumer_close_clip(&cons) != A7R3_OK ||
+        shared_ctrl.written_frames != 21U || g_mock_fsys.adma2_batches != 3U ||
+        g_mock_fsys.direct_active) {
+        fprintf(stderr, "FAIL: Test 5 Split-OS ADMA2 mismatch (written=%u batches=%u)\n",
+                shared_ctrl.written_frames, g_mock_fsys.adma2_batches);
+        return 1;
+    }
+    free(g_mock_fsys.ddr1_backing);
+    printf("  [PASS] Test 5: Split-OS Linux consumer + 6-arg SetDirectFileArea (0x20000001 token, 21f)\n");
+
     /* Clean up temporary self-test clips */
-    char pbuf[128];
-    snprintf(pbuf, sizeof(pbuf), "%s/MOV00001.CRAW", tmp_dir); unlink(pbuf);
-    snprintf(pbuf, sizeof(pbuf), "%s/MOV00001.WAV",  tmp_dir); unlink(pbuf);
-    snprintf(pbuf, sizeof(pbuf), "%s/MOV00002.CRAW", tmp_dir); unlink(pbuf);
-    snprintf(pbuf, sizeof(pbuf), "%s/MOV00002.WAV",  tmp_dir); unlink(pbuf);
+    char pbuf[256];
+    for (int ci = 1; ci <= 5; ++ci) {
+        snprintf(pbuf, sizeof(pbuf), "%s/MOV0000%d.CRAW", tmp_dir, ci); unlink(pbuf);
+        snprintf(pbuf, sizeof(pbuf), "%s/MOV0000%d.WAV",  tmp_dir, ci); unlink(pbuf);
+    }
     free(hw.lpcm_ring);
     printf("[HIL Self-Test] ALL C11 RECORDER TESTS PASSED!\n");
     return 0;
