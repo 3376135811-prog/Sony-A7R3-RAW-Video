@@ -66,12 +66,15 @@ typedef int32_t  (*a7r3_build_transfer_ring_fn)(void *camaif_this,
                                                 uint32_t ring_frames,
                                                 uint32_t y_off_lines);
 
-/* Verified AifSubDma::SetWindow (0x63CCF3AD @ 0x7093AC) & SetTrigger (0x63CCF2B1 @ 0x7092B0) */
+/* Verified AifSubDma::SetWindow (0x63CCF3AD), SetTrigger (0x63CCF2B1) & SetThresh (0x63CCF47F) */
 typedef void     (*a7r3_aif_subdma_set_window_fn)(void *subdma_this,
                                                   const A7R3AifRingWindow *win);
 typedef void     (*a7r3_aif_subdma_set_trig_fn)(void *subdma_this,
                                                 uint32_t mode_a,
                                                 uint32_t mode_b);
+typedef void     (*a7r3_aif_subdma_set_thresh_fn)(void *subdma_this,
+                                                  uint32_t thresh_a,
+                                                  uint32_t thresh_b);
 
 /* Verified DFECore::CamAif vtable methods (0x63CD0371 Start, 0x63CD031F StopTrig, 0x63CD02AF Stop) */
 typedef void     (*a7r3_camaif_method_void_fn)(void *camaif_this);
@@ -113,6 +116,7 @@ typedef struct A7R3R3V310TargetCtx {
     /* Active DMM block metadata (`dmm_allocated` handles valid `blk_handle == 0`!) */
     A7R3LiroDmmBlock    active_dmm_blk;
     bool                dmm_allocated;
+    uint16_t            active_pool_id;
     uint32_t            active_ring_pa;
     uint8_t            *active_ring_va;
     uint32_t            active_ring_bytes;

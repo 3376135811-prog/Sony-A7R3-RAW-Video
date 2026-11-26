@@ -313,14 +313,21 @@ def make_handler(engine: CameraStudioEngine):
                 self.send_error(404)
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = max(0, min(int(self.headers.get("Content-Length", "0")), 256 * 1024 * 1024))
+            except ValueError:
+                length = 0
             raw = self.rfile.read(length) if length > 0 else b"{}"
 
             if self.path == "/api/rec_toggle":
                 rc = engine.rec_toggle()
                 self._send_json({"ok": rc == 0, "rc": rc, "telemetry": engine.get_telemetry_dict()})
             elif self.path == "/api/configure":
-                cfg = json.loads(raw.decode("utf-8")) if raw else {}
+                try:
+                    cfg = json.loads(raw.decode("utf-8")) if raw else {}
+                except ValueError:
+                    self._send_json({"ok": False, "error": "Invalid JSON configuration payload"}, 400)
+                    return
                 engine.configure(cfg)
                 self._send_json({"ok": True, "telemetry": engine.get_telemetry_dict()})
             elif self.path == "/api/unpack":

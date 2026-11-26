@@ -154,13 +154,14 @@ static const A7R3CrawPresetDesc k_a7r3_presets[A7R3_PRESET_COUNT] = {
         .label       = "2.6K Scope 59.94p"
     },
     {
-        /* 3680 * 1536 = 5,652,480 B = 1380 * 4096 B (3.7K 2.40:1 CinemaScope, V90) */
+        /* 3680 * 1536 = 5,652,480 B = 1380 * 4096 B (3.7K 2.40:1 CinemaScope, V90)
+         * lcut_px = 192 (6*32) & rcut_px = 160 (5*32): exact 32-byte ARW2 block boundaries! */
         .preset_id   = (uint8_t)A7R3_PRESET_37K_SCOPE_24P,
         .drive_mode  = A7R3_DRIVEMODE_4K_FULL,
         .sensor_w    = 4032U,
         .sensor_h    = 2277U,
-        .lcut_px     = 176U,
-        .rcut_px     = 176U,
+        .lcut_px     = 192U,
+        .rcut_px     = 160U,
         .out_w       = 3680U,
         .out_h       = 1536U,
         .frame_bytes = 5652480UL,
@@ -495,7 +496,8 @@ static void emergency_salvage_and_abort(A7R3CrawRecorder *rec) {
     }
     rec->ops.camaif_stop(rec->ops.user_ctx);
 
-    if (CRAW_LOAD_ACQ(&rec->ctrl.written_frames) > 0U) {
+    if (CRAW_LOAD_ACQ(&rec->ctrl.written_frames) > 0U ||
+        CRAW_LOAD_ACQ(&rec->ctrl.wav_data_bytes) > 0U) {
         patch_clip_headers(rec);
     }
     cleanup_open_resources(rec);

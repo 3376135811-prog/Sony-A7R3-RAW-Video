@@ -269,7 +269,7 @@ static int load_donor_arw(const char *path, DonorArw *out) {
         return -1;
     }
     size_t nread = fread(hdr, 1U, HDR_CAP, fp);
-    if (nread < 64U || hdr[0] != 'I' || hdr[1] != 'I') {
+    if (nread < 64U || hdr[0] != 'I' || hdr[1] != 'I' || hdr[2] != 0x2AU || hdr[3] != 0x00U) {
         free(hdr);
         fclose(fp);
         fprintf(stderr, "Not a valid little-endian Sony .ARW file: %s\n", path);
@@ -277,51 +277,74 @@ static int load_donor_arw(const char *path, DonorArw *out) {
     }
 
     uint32_t ifd0_off = rd_u32le(hdr, 4U);
+    if (ifd0_off < 8U || (size_t)ifd0_off > nread - 2U) {
+        free(hdr);
+        fclose(fp);
+        return -1;
+    }
     uint16_t ifd0_cnt = rd_u16le(hdr, ifd0_off);
-    uint32_t sub_off  = 0U;
+    if ((size_t)ifd0_cnt * 12U > nread - 2U - (size_t)ifd0_off) {
+        free(hdr);
+        fclose(fp);
+        return -1;
+    }
+    uint32_t sub_off = 0U;
     for (uint16_t i = 0; i < ifd0_cnt; ++i) {
         size_t e = (size_t)ifd0_off + 2U + (size_t)i * 12U;
         if (rd_u16le(hdr, e) == 0x014AU) {
-            sub_off = rd_u32le(hdr, e + 8U);
+            uint32_t cnt_sub = rd_u32le(hdr, e + 4U);
+            uint32_t vraw    = rd_u32le(hdr, e + 8U);
+            if (cnt_sub == 1U) {
+                sub_off = vraw;
+            } else if (cnt_sub > 1U && (size_t)vraw <= nread - 4U) {
+                sub_off = rd_u32le(hdr, vraw);
+            }
             break;
         }
     }
-    if (sub_off == 0U || sub_off + 2U >= nread) {
+    if (sub_off < 8U || (size_t)sub_off > nread - 2U) {
         free(hdr);
         fclose(fp);
         return -1;
     }
 
     uint16_t sub_cnt = rd_u16le(hdr, sub_off);
+    if ((size_t)sub_cnt * 12U > nread - 2U - (size_t)sub_off) {
+        free(hdr);
+        fclose(fp);
+        return -1;
+    }
     for (uint16_t i = 0; i < sub_cnt; ++i) {
         size_t e     = (size_t)sub_off + 2U + (size_t)i * 12U;
         uint16_t tag = rd_u16le(hdr, e);
+        uint16_t typ = rd_u16le(hdr, e + 2U);
         uint32_t val = rd_u32le(hdr, e + 8U);
+        uint32_t sv  = (typ == 3U) ? (val & 0xFFFFU) : val;
         switch (tag) {
-            case 0x0100U: out->width       = val; break;
-            case 0x0101U: out->height      = val; break;
+            case 0x0100U: out->width       = sv; break;
+            case 0x0101U: out->height      = sv; break;
             case 0x0103U: out->compression = val & 0xFFFFU; break;
             case 0x0111U: out->strip_offset = val; break;
             case 0x0117U: out->strip_bytes  = val; break;
-            case 0xC61DU: out->meta.white_level = val & 0xFFFFU; break;
+            case 0xC61DU: out->meta.white_level = sv; break;
             case 0x7010U:
-                if (val + 8U <= nread) {
+                if ((size_t)val <= nread - 8U) {
                     for (int k = 0; k < 4; ++k) {
-                        out->meta.y_knots_7010[k] = rd_u16le(hdr, val + (size_t)k * 2U);
+                        out->meta.y_knots_7010[k] = rd_u16le(hdr, (size_t)val + (size_t)k * 2U);
                     }
                 }
                 break;
             case 0x7310U:
-                if (val + 8U <= nread) {
+                if ((size_t)val <= nread - 8U) {
                     for (int k = 0; k < 4; ++k) {
-                        out->meta.black_level[k] = rd_u16le(hdr, val + (size_t)k * 2U);
+                        out->meta.black_level[k] = rd_u16le(hdr, (size_t)val + (size_t)k * 2U);
                     }
                 }
                 break;
             case 0x7313U:
-                if (val + 8U <= nread) {
+                if ((size_t)val <= nread - 8U) {
                     for (int k = 0; k < 4; ++k) {
-                        out->meta.wb_rggb[k] = (int16_t)rd_u16le(hdr, val + (size_t)k * 2U);
+                        out->meta.wb_rggb[k] = (int16_t)rd_u16le(hdr, (size_t)val + (size_t)k * 2U);
                     }
                 }
                 break;
@@ -331,9 +354,12 @@ static int load_donor_arw(const char *path, DonorArw *out) {
     }
     free(hdr);
 
-    if (out->compression != 32767U || out->strip_bytes == 0U) {
+    if (out->compression != 32767U || out->width < 2656U || out->width > 16384U ||
+        (out->width % 32U) != 0U || out->height < 1536U || out->height > 16384U ||
+        (out->height % 2U) != 0U || out->strip_bytes < out->width * out->height ||
+        out->strip_bytes > (256UL * 1024UL * 1024UL)) {
         fclose(fp);
-        fprintf(stderr, "Donor ARW must be Sony compressed RAW (tag 0x0103 == 32767)\n");
+        fprintf(stderr, "Donor ARW must be valid Sony compressed RAW (tag 0x0103 == 32767)\n");
         return -1;
     }
 
@@ -533,7 +559,7 @@ static int run_self_tests(const char *tmp_dir) {
         fprintf(stderr, "FAIL: rec_start Test 2\n");
         return 1;
     }
-    if (hw.camrdc_hcrop != ((176UL << 16) | 176UL) ||
+    if (hw.camrdc_hcrop != ((160UL << 16) | 192UL) ||
         hw.camrdc_out_size != ((1536UL << 16) | 3680UL)) {
         fprintf(stderr, "FAIL: 3.7K CamRdc crop register mismatch\n");
         return 1;
@@ -704,13 +730,106 @@ static int run_self_tests(const char *tmp_dir) {
         return 1;
     }
     fclose(s6);
+    printf("  [PASS] Test 6: Pass-2 DmmBlock (+0x10/+0x14), DmmFree (0x63D2601B), IRQ polarity & Split-OS salvage\n");
+
+    /* --- Test 7: Pass-3 Real-Hardware VSYNC-Padded Slot Geometry, 3.75 GiB Ceiling & Corrupt ARW Fuzz --- */
+    if (A7R3_DMM_RAW_POOL_ID != 0x0321U ||
+        A7R3_VMA_PORT5_DESC_26K != 0x63E02DDCUL ||
+        A7R3_CRAW_HW_SLOT_26K_BYTES != 4096000UL ||
+        A7R3_CRAW_HW_SLOT_4K_BYTES  != 9183232UL ||
+        (a7r3_craw_get_preset(A7R3_PRESET_37K_SCOPE_24P)->lcut_px % 32U) != 0U ||
+        (a7r3_craw_get_preset(A7R3_PRESET_37K_SCOPE_24P)->rcut_px % 32U) != 0U) {
+        fprintf(stderr, "FAIL: Test 7 Pass-3 hardware constants/alignment check failed!\n");
+        return 1;
+    }
+
+    /* Verify Split-OS consumer writes exact v1.2 VSYNC slot-crop header (`4,096,000 B` slots -> `2656x1536`) */
+    free(g_mock_fsys.ddr1_backing);
+    g_mock_fsys.ddr1_size               = 16U * A7R3_CRAW_HW_SLOT_26K_BYTES;
+    g_mock_fsys.ddr1_backing            = (uint8_t *)calloc(1U, g_mock_fsys.ddr1_size);
+    g_mock_fsys.adma2_batches           = 0U;
+    g_mock_fsys.fail_after_adma2_batches = 0U;
+    shared_ctrl.state                   = (uint32_t)A7R3_REC_RUNNING;
+    shared_ctrl.preset_id               = (uint32_t)A7R3_PRESET_26K_16_9_24P;
+    shared_ctrl.frame_bytes             = A7R3_CRAW_HW_SLOT_26K_BYTES;
+    shared_ctrl.safe_max_frames         = 11U; /* Exercise 3.75 GiB safe_max_frames ceiling (8f + 3f = 11f)! */
+    shared_ctrl.write_seq               = 0U;
+    shared_ctrl.host_cmd                = (uint32_t)A7R3_CMD_NONE;
+
+    if (a7r3_linux_consumer_open_clip(&cons, NULL) != A7R3_OK) {
+        fprintf(stderr, "FAIL: Test 7 open_clip on VSYNC-padded slots\n");
+        return 1;
+    }
+    shared_ctrl.write_seq = 16U;
+    if (a7r3_linux_consumer_step(&cons, NULL) != A7R3_ERR_CLIP_LIMIT ||
+        shared_ctrl.auto_stopped_max != 1U ||
+        shared_ctrl.host_cmd != (uint32_t)A7R3_CMD_STOP_REC) {
+        fprintf(stderr, "FAIL: Test 7 safe_max_frames auto-stop did not trigger!\n");
+        return 1;
+    }
+    shared_ctrl.state = (uint32_t)A7R3_REC_STOPPING;
+    if (a7r3_linux_consumer_close_clip(&cons) != A7R3_OK || shared_ctrl.written_frames != 11U) {
+        fprintf(stderr, "FAIL: Test 7 expected 11 capped frames, got %u\n", shared_ctrl.written_frames);
+        return 1;
+    }
+    FILE *s7 = fopen(cons.craw_path, "rb");
+    A7R3CrawHeaderV1 h7;
+    memset(&h7, 0, sizeof(h7));
+    if (!s7 || fread(&h7, 1U, sizeof(h7), s7) != sizeof(h7) ||
+        h7.frame_bytes != 4096000UL || h7.pitch_bytes != 2656U ||
+        h7.raw_lines != 1542U || h7.crop_x_px != 0U || h7.crop_y_lines != 2U ||
+        h7.total_frames != 11U) {
+        if (s7) fclose(s7);
+        fprintf(stderr, "FAIL: Test 7 v1.2 VSYNC slot header mismatch!\n");
+        return 1;
+    }
+    fclose(s7);
     free(split_lpcm);
     free(g_mock_fsys.ddr1_backing);
-    printf("  [PASS] Test 6: Pass-2 DmmBlock (+0x10/+0x14), DmmFree (0x63D2601B), IRQ polarity & Split-OS salvage\n");
+
+    /* Fuzz `load_donor_arw` with crafted corrupt TIFF headers (OOB IFD & 0xFFFFFFFC u32 wrap!) */
+    char fuzz_path[256];
+    snprintf(fuzz_path, sizeof(fuzz_path), "%s/FUZZ_BAD.ARW", tmp_dir);
+    uint8_t bad_arw[128];
+    memset(bad_arw, 0, sizeof(bad_arw));
+    bad_arw[0] = 'I'; bad_arw[1] = 'I'; bad_arw[2] = 0x2A; bad_arw[3] = 0x00;
+    /* Case A: IFD0 offset points past EOF (0x00FFFFFF) */
+    uint32_t bad_off = 0x00FFFFFFUL;
+    memcpy(bad_arw + 4, &bad_off, 4U);
+    FILE *ffp = fopen(fuzz_path, "wb");
+    if (ffp) { fwrite(bad_arw, 1U, sizeof(bad_arw), ffp); fclose(ffp); }
+    DonorArw fz;
+    if (load_donor_arw(fuzz_path, &fz) == 0) {
+        fprintf(stderr, "FAIL: Test 7 accepted OOB IFD0 ARW!\n");
+        return 1;
+    }
+    /* Case B: Valid IFD0 -> SubIFD with tag 0x7010 offset = 0xFFFFFFFC (32-bit +8 wrap attack!) */
+    bad_off = 8U;
+    memcpy(bad_arw + 4, &bad_off, 4U);
+    uint16_t one = 1U, t_sub = 0x014AU, t_7010 = 0x7010U, typ_l = 4U, typ_s = 3U;
+    uint32_t cnt1 = 1U, cnt4 = 4U, sub_pos = 32U, wrap_val = 0xFFFFFFFCUL;
+    memcpy(bad_arw + 8,  &one,     2U);
+    memcpy(bad_arw + 10, &t_sub,   2U);
+    memcpy(bad_arw + 12, &typ_l,   2U);
+    memcpy(bad_arw + 14, &cnt1,    4U);
+    memcpy(bad_arw + 18, &sub_pos, 4U);
+    memcpy(bad_arw + 32, &one,     2U);
+    memcpy(bad_arw + 34, &t_7010,  2U);
+    memcpy(bad_arw + 36, &typ_s,   2U);
+    memcpy(bad_arw + 38, &cnt4,    4U);
+    memcpy(bad_arw + 42, &wrap_val, 4U);
+    ffp = fopen(fuzz_path, "wb");
+    if (ffp) { fwrite(bad_arw, 1U, sizeof(bad_arw), ffp); fclose(ffp); }
+    if (load_donor_arw(fuzz_path, &fz) == 0) {
+        fprintf(stderr, "FAIL: Test 7 accepted wrap-around SubIFD ARW!\n");
+        return 1;
+    }
+    unlink(fuzz_path);
+    printf("  [PASS] Test 7: Pass-3 VSYNC 4KB slot geometry (4,096,000B), 3.75GiB cap & corrupt ARW fuzz\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];
-    for (int ci = 1; ci <= 6; ++ci) {
+    for (int ci = 1; ci <= 8; ++ci) {
         snprintf(pbuf, sizeof(pbuf), "%s/MOV0000%d.CRAW", tmp_dir, ci); unlink(pbuf);
         snprintf(pbuf, sizeof(pbuf), "%s/MOV0000%d.WAV",  tmp_dir, ci); unlink(pbuf);
     }

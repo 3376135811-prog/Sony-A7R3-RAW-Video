@@ -22,13 +22,14 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 CRAW_MAGIC = b"A7R3CRAW"
 CRAW_HEADER_SIZE = 4096
-CRAW_HEADER_FMT = "<8sIIHHI4I4H4HI4hIHHI"  # 80 bytes packed inside 4096-byte page (v1/v1.1)
+CRAW_HEADER_FMT = "<8sIIHHI4I4H4HI4hIHHI4H"  # 88 bytes packed inside 4096-byte page (v1..v1.2)
 
 # Calibrated CIE XYZ -> Camera RGB matrices for Sony ILCE-7RM3 (IMX251)
 # Illuminant A (17) and D65 (21), scaled x10000
@@ -54,6 +55,9 @@ C_DECODER_SRC = r"""
 
 void decode_sony_arw2_frame(
     const uint8_t *src,
+    int src_stride,
+    int crop_x,
+    int crop_y,
     uint16_t *dst,
     int width,
     int height,
@@ -61,7 +65,7 @@ void decode_sony_arw2_frame(
 ) {
     const int blocks_per_row = width >> 5; /* width / 32 */
     for (int row = 0; row < height; ++row) {
-        const uint8_t *row_src = src + (size_t)row * (size_t)width;
+        const uint8_t *row_src = src + (size_t)(crop_y + row) * (size_t)src_stride + (size_t)crop_x;
         uint16_t *row_dst = dst + (size_t)row * (size_t)width;
         for (int blk = 0; blk < blocks_per_row; ++blk) {
             const uint8_t *b32 = row_src + (blk << 5);
@@ -132,8 +136,10 @@ def get_c_decoder():
     cc = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
     if not cc:
         return None
-    so_path = Path(__file__).resolve().parent / "lib_a7r3_arw2_dec.dylib"
-    if not so_path.exists():
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    script_path = Path(__file__).resolve()
+    so_path = script_path.parent / f"lib_a7r3_arw2_dec_v2{ext}"
+    if not so_path.exists() or so_path.stat().st_mtime < script_path.stat().st_mtime:
         c_path = so_path.with_suffix(".c")
         try:
             c_path.write_text(C_DECODER_SRC, encoding="utf-8")
@@ -151,6 +157,9 @@ def get_c_decoder():
         lib = ctypes.CDLL(str(so_path))
         lib.decode_sony_arw2_frame.argtypes = [
             ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
             ctypes.POINTER(ctypes.c_uint16),
             ctypes.c_int,
             ctypes.c_int,
@@ -162,13 +171,15 @@ def get_c_decoder():
         return None
 
 
-def decode_frame_python(raw_bytes: bytes, width: int, height: int, lut):
+def decode_frame_python(raw_bytes: bytes, width: int, height: int, lut,
+                        src_stride: int = 0, crop_x: int = 0, crop_y: int = 0):
     """Pure-Python fallback if no C compiler is installed."""
+    stride = src_stride if src_stride > 0 else width
     out = bytearray(width * height * 2)
     mv = memoryview(raw_bytes)
     blocks_per_row = width >> 5
     for row in range(height):
-        r_in = row * width
+        r_in = (crop_y + row) * stride + crop_x
         r_out = row * width * 2
         for blk in range(blocks_per_row):
             b_off = r_in + (blk << 5)
@@ -214,9 +225,15 @@ def pack_craw_header(
     audio_channels: int = 2,
     audio_bits: int = 16,
     total_frames: int = 0,
+    frame_bytes: int = None,
+    pitch_bytes: int = 0,
+    raw_lines: int = 0,
+    crop_x_px: int = 0,
+    crop_y_lines: int = 0,
 ) -> bytes:
-    """Build the 4096-byte sector-aligned `A7R3CRAW` v1 stream header."""
+    """Build the 4096-byte sector-aligned `A7R3CRAW` v1..v1.2 stream header."""
     hdr = bytearray(CRAW_HEADER_SIZE)
+    slot_sz = int(frame_bytes) if frame_bytes is not None else (width * height)
     struct.pack_into(
         CRAW_HEADER_FMT,
         hdr,
@@ -226,7 +243,7 @@ def pack_craw_header(
         2,  # enc_type = 2 (8 bit/px Sony cRAW)
         width,
         height,
-        width * height,
+        slot_sz,
         fps_num,
         fps_den,
         iso,
@@ -239,6 +256,10 @@ def pack_craw_header(
         audio_channels,
         audio_bits,
         total_frames,
+        pitch_bytes,
+        raw_lines,
+        crop_x_px,
+        crop_y_lines,
     )
     return bytes(hdr)
 
@@ -266,6 +287,10 @@ def unpack_craw_header(buf4096: bytes):
         "audio_channels": vals[24],
         "audio_bits": vals[25],
         "total_frames": vals[26],
+        "pitch_bytes": vals[27],
+        "raw_lines": vals[28],
+        "crop_x_px": vals[29],
+        "crop_y_lines": vals[30],
     }
 
 
@@ -326,12 +351,16 @@ def parse_arw_metadata(arw_path: Path):
     """Extract SubIFD[0] strip geometry, SonyToneCurve, BlackLevel, WhiteLevel, and WB from an ILCE-7RM3 .ARW."""
     with open(arw_path, "rb") as f:
         hdr = f.read(1024 * 1024)
-    if hdr[:2] != b"II":
-        raise ValueError("Expected little-endian TIFF/ARW ('II').")
+    if len(hdr) < 64 or hdr[:4] != b"II\x2a\x00":
+        raise ValueError("Expected valid little-endian TIFF/ARW ('II*\\x00').")
     ifd0_off = struct.unpack_from("<I", hdr, 4)[0]
 
     def read_ifd(off):
+        if off < 8 or off + 2 > len(hdr):
+            raise ValueError(f"Corrupt IFD offset 0x{off:X} in {arw_path}")
         cnt = struct.unpack_from("<H", hdr, off)[0]
+        if off + 2 + cnt * 12 > len(hdr):
+            raise ValueError(f"Truncated IFD entries (count={cnt}) at 0x{off:X} in {arw_path}")
         tags = {}
         for i in range(cnt):
             eoff = off + 2 + i * 12
@@ -339,20 +368,48 @@ def parse_arw_metadata(arw_path: Path):
             tags[tag] = (typ, count, vraw, eoff)
         return tags
 
+    def scalar_u32(entry):
+        typ, _cnt, vraw, _eoff = entry
+        return (vraw & 0xFFFF) if typ == 3 else vraw
+
     ifd0 = read_ifd(ifd0_off)
-    sub_off = ifd0[0x014A][2]
+    if 0x014A not in ifd0:
+        raise ValueError(f"Missing SubIFD tag 0x014A in {arw_path}")
+    _styp, scnt, svraw, _ = ifd0[0x014A]
+    if scnt == 1:
+        sub_off = svraw
+    else:
+        if svraw + 4 > len(hdr):
+            raise ValueError("Truncated SubIFD offset array")
+        sub_off = struct.unpack_from("<I", hdr, svraw)[0]
     sub = read_ifd(sub_off)
 
-    width = sub[0x0100][2]
-    height = sub[0x0101][2]
-    comp = sub[0x0103][2]
-    strip_off = sub[0x0111][2]
-    strip_len = sub[0x0117][2]
-    white = sub.get(0xC61D, (3, 1, DEFAULT_WHITE_LEVEL, 0))[2]
+    for req_tag in (0x0100, 0x0101, 0x0103, 0x0111, 0x0117):
+        if req_tag not in sub:
+            raise ValueError(f"Missing required SubIFD tag 0x{req_tag:04X} in {arw_path}")
 
-    y_knots = struct.unpack_from("<4H", hdr, sub[0x7010][2]) if 0x7010 in sub else DEFAULT_Y_KNOTS
-    black = struct.unpack_from("<4H", hdr, sub[0x7310][2]) if 0x7310 in sub else DEFAULT_BLACK_LEVEL
-    wb = struct.unpack_from("<4h", hdr, sub[0x7313][2]) if 0x7313 in sub else DEFAULT_WB_RGGB
+    width = scalar_u32(sub[0x0100])
+    height = scalar_u32(sub[0x0101])
+    comp = scalar_u32(sub[0x0103])
+    strip_off = scalar_u32(sub[0x0111])
+    strip_len = scalar_u32(sub[0x0117])
+    white = scalar_u32(sub[0xC61D]) if 0xC61D in sub else DEFAULT_WHITE_LEVEL
+
+    y_knots = (
+        struct.unpack_from("<4H", hdr, sub[0x7010][2])
+        if (0x7010 in sub and sub[0x7010][2] + 8 <= len(hdr))
+        else DEFAULT_Y_KNOTS
+    )
+    black = (
+        struct.unpack_from("<4H", hdr, sub[0x7310][2])
+        if (0x7310 in sub and sub[0x7310][2] + 8 <= len(hdr))
+        else DEFAULT_BLACK_LEVEL
+    )
+    wb = (
+        struct.unpack_from("<4h", hdr, sub[0x7313][2])
+        if (0x7313 in sub and sub[0x7313][2] + 8 <= len(hdr))
+        else DEFAULT_WB_RGGB
+    )
 
     return {
         "width": width,
@@ -556,13 +613,28 @@ def cmd_unpack(args):
         meta.setdefault("white_level", donor_meta["white_level"])
         meta.setdefault("wb_rggb", donor_meta["wb_rggb"])
 
-    width = args.width or meta.get("width", 2656)
-    height = args.height or meta.get("height", 1536)
-    fps_num = meta.get("fps_num", 24000)
-    fps_den = meta.get("fps_den", 1001)
-    frame_bytes = width * height
-    payload_bytes = craw_path.stat().st_size - data_offset
-    total_frames = payload_bytes // frame_bytes
+    width = int(args.width or meta.get("width", 2656))
+    height = int(args.height or meta.get("height", 1536))
+    if width <= 0 or (width % 32) != 0 or height <= 0 or (height % 2) != 0:
+        raise ValueError(f"Invalid ARW2 output dimensions {width}x{height} (require width%32==0, height%2==0).")
+
+    fps_num = int(meta.get("fps_num", 24000))
+    fps_den = int(meta.get("fps_den", 1001))
+    src_stride = int(meta.get("pitch_bytes", 0)) or width
+    crop_x = int(meta.get("crop_x_px", 0))
+    crop_y = int(meta.get("crop_y_lines", 0))
+    if (crop_x % 32) != 0 or (crop_y % 2) != 0:
+        raise ValueError(f"Invalid ARW2 crop offset ({crop_x}, {crop_y}): require crop_x%32==0, crop_y%2==0.")
+
+    slot_bytes = int(meta.get("frame_bytes", 0)) or (src_stride * max(height + crop_y, int(meta.get("raw_lines", 0))))
+    min_needed = (crop_y + height - 1) * src_stride + crop_x + width
+    if slot_bytes < min_needed:
+        raise ValueError(f"Frame slot size ({slot_bytes} B) smaller than active crop window ({min_needed} B).")
+
+    payload_bytes = max(0, craw_path.stat().st_size - data_offset)
+    avail_frames = payload_bytes // slot_bytes
+    hdr_total = int(meta.get("total_frames", 0))
+    total_frames = min(avail_frames, hdr_total) if hdr_total > 0 else avail_frames
     if args.max_frames:
         total_frames = min(total_frames, args.max_frames)
 
@@ -584,20 +656,29 @@ def cmd_unpack(args):
     out_buf = (ctypes.c_uint16 * (width * height))() if c_lib else None
 
     t0 = time.perf_counter()
+    unpacked_count = 0
     with open(craw_path, "rb") as f:
         f.seek(data_offset)
         for idx in range(total_frames):
-            raw_frame = f.read(frame_bytes)
+            raw_frame = f.read(slot_bytes)
+            if len(raw_frame) < slot_bytes:
+                break
             if c_lib:
-                c_lib.decode_sony_arw2_frame(raw_frame, out_buf, width, height, lut_arr)
+                c_lib.decode_sony_arw2_frame(
+                    raw_frame, src_stride, crop_x, crop_y, out_buf, width, height, lut_arr
+                )
                 u16_bytes = memoryview(out_buf)
             else:
-                u16_bytes = decode_frame_python(raw_frame, width, height, lut)
+                u16_bytes = decode_frame_python(
+                    raw_frame, width, height, lut, src_stride=src_stride, crop_x=crop_x, crop_y=crop_y
+                )
 
             out_file = out_dir / f"{stem_prefix}_{idx:06d}.dng"
             with open(out_file, "wb") as wf:
                 wf.write(dng_hdr)
                 wf.write(u16_bytes)
+            unpacked_count += 1
+    total_frames = unpacked_count
 
     bundled_wav = None
     if not args.no_audio:

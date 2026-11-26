@@ -37,4 +37,4 @@ test: $(HIL_BIN)
 	./$(HIL_BIN) --self-test --out-dir $(BUILD_DIR)/selftest_tmp
 
 clean:
-	rm -rf $(BUILD_DIR) tools/lib_a7r3_arw2_dec.dylib tools/__pycache__
+	rm -rf $(BUILD_DIR) tools/lib_a7r3_arw2_dec* tools/__pycache__

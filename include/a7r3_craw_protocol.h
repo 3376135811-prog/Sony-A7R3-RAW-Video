@@ -42,25 +42,38 @@ extern "C" {
 #define A7R3_AVCAM_PA_RING_CTRL        0x047EC040UL  /* Fixed PA of A7R3CrawRingCtrl  */
 #define A7R3_AVCAM_VMA_LIMIT           0x648C5FFCUL  /* PA: 0x048C5FFC (memrsv limit) */
 
-/* Uncached (:uc) DMA pools & hardware watchdog from `0800_appli/setting/kemco.txt` */
+/* Uncached (:uc) DMA pools & hardware watchdog from `0800_appli/setting/kemco.txt`
+ * and `0800_appli/setting/DmmConfig.bin` (`+0x0F190..+0x0F750` & `+0x10000` indirection):
+ *   CRITICAL: Logical ID `0x02B4` (`rec 0x3C2`) is only 12.00 MiB (`0x00C00000` B)!
+ *   The real 240.00 MiB (`0x0F000000` B) / 200.00 MiB (`0x0C800000` B) `:uc` logical IDs are
+ *   `0x0321`, `0x02BC`, `0x0342`, `0x0336`, `0x036E`, and `0x0372`! */
 #define A7R3_DDR0_UC_PA_BASE           0x18800000UL  /* 632 MiB uncached DDR0 (memrsv=632M@0x18800000:uc) */
 #define A7R3_DDR1_UC_PA_BASE           0x80000000UL  /* 256 MiB uncached DDR1 (14M + 242M@0x80e00000:uc)  */
 #define A7R3_DDR1_MAIN_UC_PA_BASE      0x80E00000UL  /* 242 MiB main DDR1 :uc pool                        */
-#define A7R3_DDR1_MAIN_UC_BYTES        0x0F200000UL  /* 253,755,392 B (why 64->32f step-down is vital!)   */
-#define A7R3_DMM_RAW_POOL_ID           0x02B4U       /* MemQue main RAW ring pool (`DmmConfig.bin`)       */
+#define A7R3_DDR1_MAIN_UC_BYTES        0x0F200000UL  /* 253,755,392 B (why 64->32->16f step-down is vital)*/
+#define A7R3_DMM_RAW_POOL_ID           0x0321U       /* 240.00 MiB primary :uc pool (`DmmConfig` rec 0x45C)*/
+#define A7R3_DMM_RAW_POOL_ALT_0        0x02BCU       /* 240.00 MiB fallback :uc pool (`DmmConfig` rec 0x3D1)*/
+#define A7R3_DMM_RAW_POOL_ALT_1        0x0342U       /* 240.00 MiB fallback :uc pool (`DmmConfig` rec 0x483)*/
+#define A7R3_DMM_RAW_POOL_ALT_2        0x0336U       /* 240.00 MiB fallback :uc pool (`DmmConfig` rec 0x474)*/
+#define A7R3_DMM_RAW_POOL_ALT_3        0x036EU       /* 200.00 MiB fallback :uc pool (`DmmConfig` rec 0x4B0)*/
+#define A7R3_DMM_RAW_POOL_ALT_4        0x0372U       /* 150.00 MiB fallback :uc pool (`DmmConfig` rec 0x4B4)*/
+#define A7R3_DMM_LEGACY_SMALL_POOL_ID  0x02B4U       /* 12.00 MiB fixed MemQue pool (`DmmConfig` rec 0x3C2)*/
 #define A7R3_DMM_TMO_POLL_NONBLOCK     0             /* Non-blocking poll (safe under 500ms hardware WDT) */
 #define A7R3_HW_WDT_TIMEOUT_MS         500U          /* `kemco.txt`: wdt.timeout=500, wdt.mode=1          */
 
 /* Safe single-clip byte ceiling (3.75 GiB) preventing 32-bit RIFF WAV / FAT32 wrap */
-#define A7R3_SAFE_MAX_CLIP_BYTES       0xF0000000UL  /* 4,026,531,840 B (~986f @ 2.6K, ~695f @ 3.7K) */
+#define A7R3_SAFE_MAX_CLIP_BYTES       0xF0000000UL  /* 4,026,531,840 B (~983f @ 2.6K, ~438f @ 4K slot) */
 
-/* Front-end Sensor (IMX251) & DFE / CamRdc / CamAif VMA & MMIO addresses */
+/* Front-end Sensor (IMX251) & Port 5 mode descriptors verified in `static-view.o` */
 #define A7R3_DRIVEMODE_4K_FULL         0x00U         /* 4032x2277 @ 23.976/25/29.97p */
 #define A7R3_DRIVEMODE_26K_NTSC        0x17U         /* 2656x1542 @ 23.976/29.97/59.94p */
 #define A7R3_DRIVEMODE_26K_PAL         0x18U         /* 2656x1542 @ 25.00/50.00p */
 #define A7R3_DRIVEMODE_26K_HFR         0x26U         /* 2656x1022 @ 59.94/119.88p */
 #define A7R3_VMA_SGCPARAM_26K          0x646C5FF4UL  /* text_off 0x10FFFF4 */
-#define A7R3_VMA_PORT5_DESC_26K        0x63DF2DDCUL  /* text_off 0x082CDDC (encType=2) */
+#define A7R3_VMA_PORT5_DESC_26K        0x63E02DDCUL  /* 0x17 NTSC: 2656x1542, encType=2 */
+#define A7R3_VMA_PORT5_DESC_26K_PAL    0x63E0569CUL  /* 0x18 PAL : 2656x1542, encType=2 */
+#define A7R3_VMA_PORT5_DESC_26K_HFR    0x63E07C78UL  /* 0x26 HFR : 2656x1022, encType=2 */
+#define A7R3_VMA_PORT5_DESC_4K_FULL    0x63E0C518UL  /* 0x00 4K  : 4032x2277, encType=2 */
 
 /* Hardware MMIO bases verified by disassembly (`0x1D5A54..0x1D5B64` & `0x7090B6..0x709268`):
  *   - 0xFC080000: CamRdc hardware block (programmed via CamRdc0::Setup @ 0x6379B5E5)
@@ -110,6 +123,7 @@ extern "C" {
 #define A7R3_VMA_BUILD_TRANSFER_RING   0x63CD042BUL  /* 0x70A42A: 10-arg 40B A7R3AifRingWindow calculator          */
 #define A7R3_VMA_AIF_SUBDMA_SET_WINDOW 0x63CCF3ADUL  /* 0x7093AC: Programs [camaif+0x0C] 3D ring registers         */
 #define A7R3_VMA_AIF_SUBDMA_SET_TRIG   0x63CCF2B1UL  /* 0x7092B0: Programs [camaif+0x0C] trigger mode (0, 1)       */
+#define A7R3_VMA_AIF_SUBDMA_SET_THRESH 0x63CCF47FUL  /* 0x70947E: Programs [camaif+0x0C] FIFO thresholds (0, 0)    */
 #define A7R3_VMA_CAMRDC0_SETUP         0x6379B5E5UL  /* 0x1D55E4: [camrdc_vtbl+0x28] Setup(rdc0, A7R3CamRdcSetup*) */
 #define A7R3_DFE_IRQ_PORT5_RDCW0       0x0FU         /* Fired once per completed RAW frame */
 #define A7R3_CAMAIF_OUTER_REPEAT_INF   0xFFFFU       /* Autonomous 65,535-loop 3D DMA (emitted by 0x70A460) */
@@ -152,10 +166,13 @@ extern "C" {
  * ============================================================================ */
 
 #define A7R3_PAGE_ALIGN_BYTES          4096U
+#define A7R3_HW_SLOT_BYTES(sw, sh)     ((((uint32_t)(sw) * (uint32_t)(sh)) + 4095U) & ~4095U)
 #define A7R3_CRAW_WIDTH                2656U
 #define A7R3_CRAW_HEIGHT               1536U         /* 996 * 4096 B exact page alignment */
 #define A7R3_CRAW_ENC_TYPE             2U            /* 8 bit/px (1 Byte/px) Sony ARW2 */
 #define A7R3_CRAW_FRAME_BYTES          (A7R3_CRAW_WIDTH * A7R3_CRAW_HEIGHT) /* 4,079,616 B */
+#define A7R3_CRAW_HW_SLOT_26K_BYTES    A7R3_HW_SLOT_BYTES(2656U, 1542U)     /* 4,096,000 B (1000*4KB) */
+#define A7R3_CRAW_HW_SLOT_4K_BYTES     A7R3_HW_SLOT_BYTES(4032U, 2277U)     /* 9,183,232 B (2242*4KB) */
 #define A7R3_CRAW_RING_FRAMES_MAX      64U           /* Upper cap preventing uint32_t overflow */
 #define A7R3_CRAW_RING_FRAMES_DEFAULT  64U           /* 249.0 MiB (auto-steps down to 32f on 242M DDR1) */
 #define A7R3_CRAW_RING_FRAMES_COMPACT  32U           /* 124.5 MiB ring (~1.33s @ 23.976p, fits 242M DDR1) */
@@ -219,7 +236,15 @@ typedef struct A7R3CrawHeaderV1 {
     uint16_t audio_channels;       /* +0x48: 2 */
     uint16_t audio_bits;           /* +0x4A: 16 */
     uint32_t total_frames;         /* +0x4C: Recorded frame count (patched at stop) */
-    uint8_t  reserved[4016];       /* +0x50..0xFFF: Pad to exact 4096B sector */
+    /* v1.2 backwards-compatible VSYNC hardware slot geometry (+0x50..+0x57):
+     *   - pitch_bytes == 0: tightly-packed `width x height` frames (Host HIL / Studio)
+     *   - pitch_bytes  > 0: 4KB-padded Port 5 VSYNC slots (`frame_bytes` per slot);
+     *     unpacker crops `width x height` at `(crop_x_px, crop_y_lines)` with stride `pitch_bytes` */
+    uint16_t pitch_bytes;          /* +0x50: Row stride in bytes (0 => tightly packed `width`) */
+    uint16_t raw_lines;            /* +0x52: Full VSYNC lines per slot (0 => `height`)         */
+    uint16_t crop_x_px;            /* +0x54: Horizontal ARW2 crop offset (multiple of 32)      */
+    uint16_t crop_y_lines;         /* +0x56: Vertical crop offset (even Bayer RGGB row)        */
+    uint8_t  reserved[4008];       /* +0x58..0xFFF: Pad to exact 4096B sector                  */
 } A7R3CrawHeaderV1;
 
 /* Standard 44-byte RIFF WAVE header for companion MOVxxxxx.WAV */
@@ -336,7 +361,8 @@ typedef struct A7R3CrawRingCtrl {
     uint32_t          safe_max_frames;  /* +0x28: 3.75 GiB safe auto-stop frame ceiling */
     volatile int32_t  last_hw_err;      /* +0x2C: Last LIRO DMM/CamAif status code */
     volatile uint32_t isr_heartbeat;    /* +0x30: Monotonic ISR alive counter */
-    uint32_t          reserved_cl0[3];  /* +0x34..+0x3F: Pad Producer line to exact 64B */
+    uint32_t          active_pool_id;   /* +0x34: Winning DmmConfig pool ID (e.g. 0x0321) */
+    uint32_t          reserved_cl0[2];  /* +0x38..+0x3F: Pad Producer line to exact 64B */
 
     /* --- Cache Line 1 (+0x40..+0x7F, 64 Bytes): Consumer (`Linux`) Owned --- */
     volatile uint32_t host_cmd;         /* +0x40: A7R3HostCmd request from Tab 7 / im.elf */
@@ -354,6 +380,7 @@ typedef struct A7R3CrawRingCtrl {
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(A7R3CrawHeaderV1)     == 4096, "A7R3CrawHeaderV1 must be 4096 bytes");
+_Static_assert(offsetof(A7R3CrawHeaderV1, pitch_bytes) == 0x50, "pitch_bytes must be at +0x50");
 _Static_assert(sizeof(A7R3WavHeader44)      == 44,   "A7R3WavHeader44 must be 44 bytes");
 _Static_assert(sizeof(A7R3FsysDirectArea)   == 8,    "A7R3FsysDirectArea must be 8 bytes");
 _Static_assert(sizeof(A7R3LiroDmmBlock)     == 112,  "A7R3LiroDmmBlock must be 0x70 bytes");

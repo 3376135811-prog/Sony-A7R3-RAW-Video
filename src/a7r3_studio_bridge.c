@@ -589,18 +589,33 @@ int a7r3_studio_load_arw(const char *arw_path) {
     uint8_t *hdr = (uint8_t *)malloc(HCAP);
     if (!hdr) { fclose(fp); return -3; }
     size_t nr = fread(hdr, 1U, HCAP, fp);
-    if (nr < 64U || hdr[0] != 'I' || hdr[1] != 'I') {
+    if (nr < 64U || hdr[0] != 'I' || hdr[1] != 'I' || hdr[2] != 0x2AU || hdr[3] != 0x00U) {
         free(hdr); fclose(fp); return -4;
     }
 
     uint32_t ifd0 = rd32(hdr, 4U);
+    if (ifd0 < 8U || (size_t)ifd0 > nr - 2U) {
+        free(hdr); fclose(fp); return -4;
+    }
     uint16_t cnt0 = rd16(hdr, ifd0);
-    uint32_t sub  = 0U;
+    if ((size_t)cnt0 * 12U > nr - 2U - (size_t)ifd0) {
+        free(hdr); fclose(fp); return -4;
+    }
+    uint32_t sub = 0U;
     for (uint16_t i = 0; i < cnt0; ++i) {
         size_t e = (size_t)ifd0 + 2U + (size_t)i * 12U;
-        if (rd16(hdr, e) == 0x014AU) { sub = rd32(hdr, e + 8U); break; }
+        if (rd16(hdr, e) == 0x014AU) {
+            uint32_t cnt_sub = rd32(hdr, e + 4U);
+            uint32_t vraw    = rd32(hdr, e + 8U);
+            if (cnt_sub == 1U) {
+                sub = vraw;
+            } else if (cnt_sub > 1U && (size_t)vraw <= nr - 4U) {
+                sub = rd32(hdr, vraw);
+            }
+            break;
+        }
     }
-    if (sub == 0U || sub + 2U >= nr) {
+    if (sub < 8U || (size_t)sub > nr - 2U) {
         free(hdr); fclose(fp); return -5;
     }
 
@@ -609,35 +624,42 @@ int a7r3_studio_load_arw(const char *arw_path) {
     a7r3_craw_default_camera_meta(&meta);
 
     uint16_t scnt = rd16(hdr, sub);
+    if ((size_t)scnt * 12U > nr - 2U - (size_t)sub) {
+        free(hdr); fclose(fp); return -5;
+    }
     for (uint16_t i = 0; i < scnt; ++i) {
         size_t e     = (size_t)sub + 2U + (size_t)i * 12U;
         uint16_t tag = rd16(hdr, e);
+        uint16_t typ = rd16(hdr, e + 2U);
         uint32_t val = rd32(hdr, e + 8U);
+        uint32_t sv  = (typ == 3U) ? (val & 0xFFFFU) : val;
         switch (tag) {
-            case 0x0100U: w    = val; break;
-            case 0x0101U: h    = val; break;
+            case 0x0100U: w    = sv; break;
+            case 0x0101U: h    = sv; break;
             case 0x0103U: comp = val & 0xFFFFU; break;
             case 0x0111U: soff = val; break;
             case 0x0117U: slen = val; break;
-            case 0xC61DU: meta.white_level = val & 0xFFFFU; break;
+            case 0xC61DU: meta.white_level = sv; break;
             case 0x7010U:
-                if (val + 8U <= nr)
-                    for (int k = 0; k < 4; ++k) meta.y_knots_7010[k] = rd16(hdr, val + (size_t)k * 2U);
+                if ((size_t)val <= nr - 8U)
+                    for (int k = 0; k < 4; ++k) meta.y_knots_7010[k] = rd16(hdr, (size_t)val + (size_t)k * 2U);
                 break;
             case 0x7310U:
-                if (val + 8U <= nr)
-                    for (int k = 0; k < 4; ++k) meta.black_level[k] = rd16(hdr, val + (size_t)k * 2U);
+                if ((size_t)val <= nr - 8U)
+                    for (int k = 0; k < 4; ++k) meta.black_level[k] = rd16(hdr, (size_t)val + (size_t)k * 2U);
                 break;
             case 0x7313U:
-                if (val + 8U <= nr)
-                    for (int k = 0; k < 4; ++k) meta.wb_rggb[k] = (int16_t)rd16(hdr, val + (size_t)k * 2U);
+                if ((size_t)val <= nr - 8U)
+                    for (int k = 0; k < 4; ++k) meta.wb_rggb[k] = (int16_t)rd16(hdr, (size_t)val + (size_t)k * 2U);
                 break;
             default: break;
         }
     }
     free(hdr);
 
-    if (comp != 32767U || w < 2656U || h < 1536U || slen < w * h) {
+    if (comp != 32767U || w < 2656U || w > 16384U || (w % 32U) != 0U ||
+        h < 1536U || h > 16384U || (h % 2U) != 0U ||
+        slen < w * h || slen > (256UL * 1024UL * 1024UL)) {
         fclose(fp);
         return -6;
     }
@@ -689,7 +711,7 @@ int a7r3_studio_configure(int enabled, int preset_id, uint32_t ring_frames,
         if (preset_id >= 0 && preset_id < (int)A7R3_PRESET_COUNT) {
             a7r3_menu_select_preset(&g_studio.rec, (A7R3CrawPresetId)preset_id);
         }
-        if (ring_frames == 32U || ring_frames == 64U) {
+        if (ring_frames == 16U || ring_frames == 32U || ring_frames == 64U) {
             a7r3_menu_set_ring_frames(&g_studio.rec, ring_frames);
         }
         a7r3_menu_set_enabled(&g_studio.rec, enabled != 0);
@@ -707,7 +729,7 @@ int a7r3_studio_rec_toggle(void) {
                  g_studio.rec.cam_meta.record_wav_sync ? g_studio.rec.wav_path : "");
         return rc;
     }
-    if (st == (uint32_t)A7R3_REC_IDLE) {
+    if (st == (uint32_t)A7R3_REC_IDLE || st == (uint32_t)A7R3_REC_ERROR) {
         /* Auto-arm if user hits red MOVIE button in Studio */
         a7r3_menu_set_enabled(&g_studio.rec, true);
     }
@@ -718,7 +740,13 @@ int a7r3_studio_rec_toggle(void) {
     g_studio.sd_credit_bytes           = 0.0;
     g_studio.last_flushed_slot_mask_lo = 0U;
     g_studio.last_flushed_slot_mask_hi = 0U;
-    return (int)a7r3_craw_on_rec_start(&g_studio.rec, &g_studio.scene_meta);
+    int rc = (int)a7r3_craw_on_rec_start(&g_studio.rec, &g_studio.scene_meta);
+    if (rc == 0) {
+        snprintf(g_studio.last_craw_path, sizeof(g_studio.last_craw_path), "%s", g_studio.rec.craw_path);
+        snprintf(g_studio.last_wav_path,  sizeof(g_studio.last_wav_path),  "%s",
+                 g_studio.rec.cam_meta.record_wav_sync ? g_studio.rec.wav_path : "");
+    }
+    return rc;
 }
 
 /* Advance simulated camera by 1 sensor frame interval (called by Python ticker or test) */
