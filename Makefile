@@ -8,9 +8,12 @@ BUILD_DIR := build
 HIL_BIN   := $(BUILD_DIR)/hil_camera_bench
 ARM_OBJ   := $(BUILD_DIR)/a7r3_craw_recorder_armv7.o
 
-.PHONY: all test armv7-check clean
+.PHONY: all test studio armv7-check clean
 
 all: $(HIL_BIN) armv7-check
+
+studio:
+	python3 tools/a7r3_virtual_camera_studio.py
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)

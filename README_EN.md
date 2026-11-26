@@ -43,6 +43,10 @@
 Zero external Python packages required (`clang`/`gcc -O3` compiles the native C ARW2 decoder on the fly):
 
 ```bash
+# 🔥 Interactive Web UI: Launch the 1:1 Sony α7R III Virtual Camera Studio (http://127.0.0.1:8773)
+#    (Drag & drop any Sony .ARW photo for live EVF, 64-slot DMA ring X-ray, SD throttle & 1-click CinemaDNG!)
+python3 tools/a7r3_virtual_camera_studio.py
+
 # 1A. Build & run the freestanding C11 in-camera recorder engine + HIL hardware simulator
 #     (Also cross-checks bare-metal ARMv7 Thumb-2 codegen: ~7.3 KiB total footprint!)
 make all test
@@ -62,6 +66,7 @@ Drag the **`MOV00001.cinemadng` folder** straight into DaVinci Resolve's Media P
 
 ## Repository Structure
 
+- **[`tools/a7r3_virtual_camera_studio.py`](tools/a7r3_virtual_camera_studio.py), [`tools/studio_ui.html`](tools/studio_ui.html) & [`src/a7r3_studio_bridge.c`](src/a7r3_studio_bridge.c)** — Interactive 1:1 Sony α7R III Virtual Camera Studio with real-time `.ARW` Bayer demosaic EVF, Tab 7 menu, live 64-slot `DDR1` ring-buffer X-ray, virtual SD speed throttle, and 1-click CinemaDNG export.
 - **[`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) & [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h)** — Freestanding C11 (`-ffreestanding -fno-builtin`, zero libc dependencies) in-camera recorder state machine, HAL (`A7R3PlatformOps`), and Tab 7 menu controller API. Compiles cleanly to **`~7.3 KiB` of ARMv7 Thumb-2 code** (`< 1%` of the `875.7 KiB` `LIRO` RAM cave).
 - **[`tests/hil_camera_bench.c`](tests/hil_camera_bench.c) & [`Makefile`](Makefile)** — Hardware-in-the-Loop (HIL) simulator testing `CamRdc` MMIO setup, `CamAif` 3D ring DMA, `DFE_INT 0x0f` ISR, `ProISP` circular 48kHz LPCM wrap-around, strict 4096B `ADMA2` alignment, and SD stall overflow recovery.
 - **[`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h)** — Clean-Room C11 hardware addresses, `A7R3CrawHeaderV1` (4096B), `A7R3WavHeader44` (44B), and lock-free `A7R3CrawRingCtrl` ABI (`_Static_assert` verified).

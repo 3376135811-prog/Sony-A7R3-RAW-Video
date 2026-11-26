@@ -5,7 +5,7 @@
 > **三句话看懂本项目（二期完整版）**：
 > 1. **做什么？** 绕过索尼 A7R3 原厂锁死的 8-bit 视频处理器，直接将传感器原始 **2.6K 12-bit 压缩 RAW 视频（`2656×1536` 全画幅宽、`97.81 MB/s`）+ `48kHz` 立体声同步录音** 写入普通 UHS-II V60/V90 SD 卡，同时保留屏幕取景与眼控自动对焦。
 > 2. **安全吗？（和刷机破解有什么区别？）** **100% 零刷机、零变砖风险**。利用我们新发现的单内核共享内存机制，所有功能仅在相机运行内存中临时加载，不改写任何机身闪存——**关机拔一下电池，100% 恢复原厂出厂状态**。
-> 3. **现在能体验什么？** 仓库内已包含 **机内 C11 核心录制器源码（ARMv7 裸机编译仅 `7.3 KiB`）与原生菜单 API**、**硬件中断级仿真测试台（HIL Simulator）**、**全套 8 份芯片级逆向图纸** 以及 **`100+ fps` 极速达芬奇转换工具**——现在就能在电脑上跑通机内 C 引擎模拟录制并拖进达芬奇调色！
+> 3. **现在能体验什么？** 仓库内已附带 **1:1 可交互《A7R3 2.6K RAW 虚拟相机桌面工作台》**、**机内 C11 核心录制器源码（ARMv7 裸机编译仅 `7.3 KiB`）**、**全套 8 份芯片级逆向图纸** 与 **`100+ fps` 极速达芬奇转换工具**——一行命令即可在电脑浏览器里按相机 `MENU` 菜单、看实时取景、观察 64 槽环形 DMA 动画并一键录出达芬奇 `.cinemadng` 有声视频！
 
 ---
 
@@ -111,7 +111,11 @@ sequenceDiagram
 无需安装任何第三方 Python 库（macOS / Linux 自动调用系统 `clang`/`gcc -O3` 编译原生 C 解码核，Apple Silicon 实测 **`100+ fps`**）。准备任意一张你自己的 A7R3 **“已压缩 RAW (`.ARW`)”** 照片即可立刻体验：
 
 ```bash
-# 方式 A：直接编译运行“机内 C11 录制器核心引擎 + 硬件中断仿真台”（同时自动校验 ARMv7 裸机目标码）
+# 🔥 最爽体验方式：一键启动《1:1 索尼 A7R3 可视化虚拟相机工作台》（支持直接拖入你的 .ARW 照片实时取景录制！）
+python3 tools/a7r3_virtual_camera_studio.py
+# 启动后浏览器打开 http://127.0.0.1:8773 ，点击相机右上角红色 MOVIE 键即可录制并一键导出达芬奇 .cinemadng！
+
+# 方式 A：命令行编译运行“机内 C11 录制器核心引擎 + 硬件中断仿真台”（同时自动校验 ARMv7 裸机目标码）
 make all test
 ./build/hil_camera_bench \
   --donor-arw /path/to/your/DSC00001.ARW \
@@ -139,6 +143,7 @@ python3 tools/a7r3_26k_craw_unpacker.py unpack \
 ### 核心代码与协议层（Gen-2 SDK）
 | 路径 | 说明 |
 | :--- | :--- |
+| [`tools/a7r3_virtual_camera_studio.py`](tools/a7r3_virtual_camera_studio.py) & [`src/a7r3_studio_bridge.c`](src/a7r3_studio_bridge.c) | **1:1 索尼 α7R III 可视化虚拟相机工作台**：支持机背 `MENU`/`Tab 7` 操控、`.ARW` 实时彩色冲印取景、`DDR1` 64 槽环形 DMA 透视、SD 慢卡掉速压测滑块与一键达芬奇合包 |
 | [`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) | **机内 C11 录制器核心引擎源码**：零标准库依赖（`-ffreestanding`），实现 `CamRdc` 四档 4KB 对齐裁切、`64/32` 帧无锁零折断 SPSC 消费、掉帧保护与 `48kHz .WAV` 循环池落盘；编译为 ARMv7 Thumb-2 机器码仅 **`~7.3 KiB`**（不到 `LIRO` `875.7 KiB` 空闲区的 `1%`） |
 | [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h) | **平台抽象层 (`A7R3PlatformOps`) 与原生第 7 菜单页 (`Tab 7`) 控制 API**：提供待命开关、档位切换与实时 OSD 状态栏格式化 |
 | [`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h) | **跨端共享 C11 硬件协议头文件**：含 `v3.10` 全部核实物理/虚拟地址、`A7R3CrawHeaderV1` (4096B)、`A7R3WavHeader44` (44B) 与无锁 `A7R3CrawRingCtrl` |
