@@ -198,6 +198,7 @@ def verify_built_artifacts(build_dir: Path) -> None:
         "a7r3_craw_addon_tab7_label",
         "a7r3_craw_addon_tab7_value_label",
         "a7r3_craw_addon_tab7_item_spec",
+        "a7r3_craw_addon_sony_cmn_root",
         "a7r3_craw_addon_on_rec_key",
         "a7r3_craw_addon_on_standby",
         "a7r3_craw_addon_run_stage0",
@@ -328,10 +329,27 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
         f"CamRdc0 0x7010 silicon regs, 4 GOT singletons, 4 Port 5 modes & {len(verified_fn_vmas)} kernel VMAs exact!"
     )
 
-    # 2. Read-only `libObj.so` (`im.elf` userland) dynamic symbol & SONAME verification
-    obj_info = parse_elf32_dynamic_info(libobj.read_bytes())
+    # 2. Read-only `libObj.so` (`im.elf` userland) dynamic symbol, SONAME & CmnViewMenuItemStruct verification
+    libobj_raw = libobj.read_bytes()
+    obj_info = parse_elf32_dynamic_info(libobj_raw)
     obj_syms = obj_info["all_syms"]
     obj_needed = set(obj_info["needed"])
+
+    # Verify exact Thumb-2 instructions in `CmnViewMenuData` proving `sizeof(CmnViewMenuItemStruct) == 0x28`!
+    obj_defs = obj_info["defined_syms"]
+    cmn_checks = [
+        ("_ZN15CmnViewMenuData5getIdEPK21CmnViewMenuItemStruct",           6,  0x6888),  # ldr r0, [r1, #0x8]
+        ("_ZN15CmnViewMenuData11getExecTypeEPK21CmnViewMenuItemStruct",    6,  0x7F48),  # ldrb r0, [r1, #0x1d]
+        ("_ZN15CmnViewMenuData12getOptionNumEPK21CmnViewMenuItemStruct",   6,  0x6A08),  # ldr r0, [r1, #0x20]
+        ("_ZN15CmnViewMenuData15getOptionStringEPK21CmnViewMenuItemStructPPKc", 6, 0x6A4B),  # ldr r3, [r1, #0x24]
+        ("_ZN15CmnViewMenuData10getSubItemEPK21CmnViewMenuItemStructiPPS0_", 18, 0x2228),  # movs r2, #0x28
+    ]
+    for cmn_sym, rel_off, exp_hw in cmn_checks:
+        assert cmn_sym in obj_defs, f"Missing {cmn_sym} in libObj.so!"
+        cmn_vma = (obj_defs[cmn_sym] & ~1) + rel_off
+        foff = obj_info["vma_to_foff"](cmn_vma)
+        got_hw = struct.unpack_from("<H", libobj_raw, foff)[0]
+        assert got_hw == exp_hw, f"{cmn_sym}+{rel_off} @ {hex(cmn_vma)} mismatch: {hex(got_hw)} != {hex(exp_hw)}"
 
     required_dlsyms = [
         "Fsys_Open",

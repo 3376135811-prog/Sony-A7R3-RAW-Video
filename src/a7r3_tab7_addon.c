@@ -85,6 +85,8 @@ A7R3Status a7r3_tab7_addon_init(A7R3Tab7Addon *addon,
     if (st != A7R3_OK) {
         return st;
     }
+    /* Enable seamless `.CRW -> .C01..C99` multi-segment spanning for unlimited-duration takes! */
+    a7r3_linux_consumer_set_spanning(&addon->consumer, true);
     if (lpcm_user_va != NULL) {
         (void)a7r3_linux_consumer_attach_lpcm(&addon->consumer, lpcm_user_va);
     }
@@ -902,8 +904,55 @@ const char *a7r3_craw_addon_tab7_value_label(uint32_t proc_id) {
     return a7r3_tab7_get_current_value_label(&g_a7r3_tab7_singleton, proc_id);
 }
 
+static const A7R3SonyCmnMenuItem k_cmn_opts_off_on[2] = {
+    { NULL, 0U, {0,0,0}, 0x7F0700U, 0U, A7R3_TAB7_RES_GUIDE_ENABLE, A7R3_TAB7_RES_OPT_OFF, 0U, 1U, 1U, 0U, 0U, "OFF" },
+    { NULL, 0U, {0,0,0}, 0x7F0701U, 0U, A7R3_TAB7_RES_GUIDE_ENABLE, A7R3_TAB7_RES_OPT_ON,  0U, 1U, 1U, 0U, 1U, "ON"  }
+};
+
+static const A7R3SonyCmnMenuItem k_cmn_opts_preset[6] = {
+    { NULL, 0U, {0,0,0}, 0x7F0800U, 0U, A7R3_TAB7_RES_GUIDE_PRESET, A7R3_TAB7_RES_OPT_26K_24P,  0U, 1U, 1U, 0U, 0U, "2.6K 16:9 23.98p" },
+    { NULL, 0U, {0,0,0}, 0x7F0801U, 0U, A7R3_TAB7_RES_GUIDE_PRESET, A7R3_TAB7_RES_OPT_26K_25P,  0U, 1U, 1U, 0U, 1U, "2.6K 16:9 25.00p" },
+    { NULL, 0U, {0,0,0}, 0x7F0802U, 0U, A7R3_TAB7_RES_GUIDE_PRESET, A7R3_TAB7_RES_OPT_26K_60P,  0U, 1U, 1U, 0U, 2U, "2.6K Scope 59.94p" },
+    { NULL, 0U, {0,0,0}, 0x7F0803U, 0U, A7R3_TAB7_RES_GUIDE_PRESET, A7R3_TAB7_RES_OPT_37K_24P,  0U, 1U, 1U, 0U, 3U, "3.7K Scope 23.98p" },
+    { NULL, 0U, {0,0,0}, 0x7F0804U, 0U, A7R3_TAB7_RES_GUIDE_PRESET, A7R3_TAB7_RES_OPT_32K_24P,  0U, 1U, 1U, 0U, 4U, "3.2K 16:9 23.98p" },
+    { NULL, 0U, {0,0,0}, 0x7F0805U, 0U, A7R3_TAB7_RES_GUIDE_PRESET, A7R3_TAB7_RES_OPT_25K_120P, 0U, 1U, 1U, 0U, 5U, "2.5K HFR 119.88p" }
+};
+
+static const A7R3SonyCmnMenuItem k_cmn_opts_ring[3] = {
+    { NULL, 0U, {0,0,0}, 0x7F0900U, 0U, A7R3_TAB7_RES_GUIDE_RING, A7R3_TAB7_RES_OPT_RING_64, 0U, 1U, 1U, 0U, 0U, "64f (249 MiB)" },
+    { NULL, 0U, {0,0,0}, 0x7F0901U, 0U, A7R3_TAB7_RES_GUIDE_RING, A7R3_TAB7_RES_OPT_RING_32, 0U, 1U, 1U, 0U, 1U, "32f (125 MiB)" },
+    { NULL, 0U, {0,0,0}, 0x7F0902U, 0U, A7R3_TAB7_RES_GUIDE_RING, A7R3_TAB7_RES_OPT_RING_16, 0U, 1U, 1U, 0U, 2U, "16f (62 MiB)"  }
+};
+
+static const A7R3SonyCmnMenuItem k_cmn_page2_rows[A7R3_TAB7_PAGE2_ITEM_COUNT] = {
+    { k_cmn_opts_off_on, 2U, {0,0,0}, A7R3_TAB7_PROC_ENABLE,      A7R3_TAB7_RES_ITEM_ENABLE, A7R3_TAB7_RES_GUIDE_ENABLE, A7R3_TAB7_RES_ITEM_ENABLE, 0U, 2U, 2U, 0U, 2U, "cRAW Enable" },
+    { k_cmn_opts_preset, 6U, {0,0,0}, A7R3_TAB7_PROC_PRESET,      A7R3_TAB7_RES_ITEM_PRESET, A7R3_TAB7_RES_GUIDE_PRESET, A7R3_TAB7_RES_ITEM_PRESET, 0U, 2U, 2U, 0U, 6U, "cRAW Preset" },
+    { k_cmn_opts_ring,   3U, {0,0,0}, A7R3_TAB7_PROC_RING_FRAMES, A7R3_TAB7_RES_ITEM_RING,   A7R3_TAB7_RES_GUIDE_RING,   A7R3_TAB7_RES_ITEM_RING,   0U, 2U, 2U, 0U, 3U, "DMM Ring"    },
+    { k_cmn_opts_off_on, 2U, {0,0,0}, A7R3_TAB7_PROC_WAV_SYNC,    A7R3_TAB7_RES_ITEM_WAV,    A7R3_TAB7_RES_GUIDE_WAV,    A7R3_TAB7_RES_ITEM_WAV,    0U, 2U, 2U, 0U, 2U, "48kHz WAV"   }
+};
+
+static const A7R3SonyCmnMenuItem k_cmn_page2_root = {
+    k_cmn_page2_rows,
+    A7R3_TAB7_PAGE2_ITEM_COUNT,
+    { 0, 0, 0 },
+    0x7F00U,
+    A7R3_TAB7_RES_PAGE2_TITLE,
+    A7R3_TAB7_RES_GUIDE_ENABLE,
+    A7R3_TAB7_RES_PAGE2_TITLE,
+    0U,
+    0U,
+    0U,
+    0U,
+    A7R3_TAB7_PAGE2_ITEM_COUNT,
+    "Pure-RAM RAW Video"
+};
+
 const A7R3Tab7ItemSpec *a7r3_craw_addon_tab7_item_spec(uint32_t row_index) {
     return a7r3_tab7_get_item_spec(row_index);
+}
+
+const A7R3SonyCmnMenuItem *a7r3_craw_addon_sony_cmn_root(void) {
+    return &k_cmn_page2_root;
 }
 
 A7R3Status a7r3_craw_addon_on_rec_key(const A7R3ClipCameraMeta *meta) {

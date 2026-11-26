@@ -393,6 +393,9 @@ typedef struct MockInfraFsysState {
     bool     direct_active;
     uint32_t direct_pa;
     uint32_t direct_bytes;
+    A7R3FsysDirectArea direct_areas[8];
+    uint32_t direct_area_cnt;
+    uint32_t sg_multi_calls;
     uint32_t adma2_batches;
     uint32_t fail_after_adma2_batches;
     bool     fail_open;
@@ -473,16 +476,33 @@ static int32_t mock_fsys_open(const char *path, void **out_hndl, uint32_t mode) 
 static int32_t mock_mcmn_set_direct(uint32_t total_bytes, uint32_t align_bytes,
                                     const A7R3FsysDirectArea *area_list, uint32_t area_count,
                                     void **out_direct_buf, uint32_t *out_direct_len) {
-    /* Replicate exact `libInfraMediaCommon.so @ 0xA0E8` checks! */
+    /* Replicate exact `libInfraMediaCommon.so @ 0xA0EC..0xA2FC` (`cmp.w r9, #0x8`) checks! */
     if (total_bytes == 0U || total_bytes > A7R3_MCMN_MAX_DIRECT_BYTES ||
         align_bytes != A7R3_PAGE_ALIGN_BYTES || !area_list ||
-        area_count == 0U || area_count > 8U || !out_direct_buf || !out_direct_len ||
-        g_mock_fsys.direct_active || area_list[0].size != total_bytes) {
+        area_count == 0U || area_count > A7R3_MCMN_MAX_DIRECT_AREAS ||
+        !out_direct_buf || !out_direct_len || g_mock_fsys.direct_active) {
         return -0x7FFFFFFB; /* 0x80000005 error returned by real 0xA13C */
     }
-    g_mock_fsys.direct_active = true;
-    g_mock_fsys.direct_pa     = area_list[0].phys_addr;
-    g_mock_fsys.direct_bytes  = total_bytes;
+    uint32_t sum_bytes = 0U;
+    for (uint32_t i = 0U; i < area_count; ++i) {
+        if (area_list[i].size == 0U ||
+            (area_list[i].phys_addr & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
+            (area_list[i].size & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
+            return -0x7FFFFFFB;
+        }
+        sum_bytes += area_list[i].size;
+        g_mock_fsys.direct_areas[i] = area_list[i];
+    }
+    if (sum_bytes != total_bytes) {
+        return -0x7FFFFFFB;
+    }
+    g_mock_fsys.direct_active   = true;
+    g_mock_fsys.direct_pa       = area_list[0].phys_addr;
+    g_mock_fsys.direct_bytes    = total_bytes;
+    g_mock_fsys.direct_area_cnt = area_count;
+    if (area_count > 1U) {
+        g_mock_fsys.sg_multi_calls++;
+    }
     /* Return real firmware synthetic non-pointer token `0x20000001` (`0xA17E..0xA186`)! */
     *out_direct_buf = (void *)(uintptr_t)0x20000001UL;
     *out_direct_len = total_bytes;
@@ -510,11 +530,19 @@ static int32_t mock_fsys_write(void *hndl, const void *buf, uint32_t bytes) {
             g_mock_fsys.adma2_batches >= g_mock_fsys.fail_after_adma2_batches) {
             return -1;
         }
-        if (g_mock_fsys.direct_pa < g_mock_fsys.ddr1_base_pa) return -1;
-        uint32_t off = g_mock_fsys.direct_pa - g_mock_fsys.ddr1_base_pa;
-        if (off + bytes > g_mock_fsys.ddr1_size) return -1;
+        int32_t total_w = 0;
+        for (uint32_t i = 0U; i < g_mock_fsys.direct_area_cnt; ++i) {
+            uint32_t pa = g_mock_fsys.direct_areas[i].phys_addr;
+            uint32_t sz = g_mock_fsys.direct_areas[i].size;
+            if (pa < g_mock_fsys.ddr1_base_pa) return -1;
+            uint32_t off = pa - g_mock_fsys.ddr1_base_pa;
+            if (off + sz > g_mock_fsys.ddr1_size) return -1;
+            ssize_t nw = write(fd, g_mock_fsys.ddr1_backing + off, sz);
+            if (nw != (ssize_t)sz) return -1;
+            total_w += (int32_t)nw;
+        }
         g_mock_fsys.adma2_batches++;
-        return (int32_t)write(fd, g_mock_fsys.ddr1_backing + off, bytes);
+        return total_w;
     }
     return (int32_t)write(fd, buf, bytes);
 }
@@ -2131,7 +2159,8 @@ static int run_self_tests(const char *tmp_dir) {
             fclose(f16);
         }
         if (!f16 || h16.width != 3680U || h16.height != 1536U ||
-            h16.pitch_bytes != 4032U || h16.raw_lines != 2277U ||
+            h16.frame_bytes != 6193152UL || h16.pitch_bytes != 4032U ||
+            h16.raw_lines != 1536U || h16.crop_x_px != 192U || h16.crop_y_lines != 0U ||
             h16.iso != 3200U || h16.shutter_den != 96U ||
             h16.wb_rggb[0] != 2680 || h16.wb_rggb[3] != 1592 || h16.total_frames != 1U) {
             fprintf(stderr, "FAIL: Test 17 MOV00016.CRW live metadata/geometry mismatch!\n");
@@ -2152,6 +2181,135 @@ static int run_self_tests(const char *tmp_dir) {
         free(g_mock_liro.pool_backing);
     }
     printf("  [PASS] Test 17: 6 presets (3.2K + 2.5K 120p) + CamRdc0 0x7010 silicon proof + DFECore/WriteLpcm0 live sync\n");
+
+    /* --- Test 18: 8-Area Scatter-Gather ADMA2 Vertical Crop + Gapless `.CRW/.C01/.C02` Spanning + 40B Sony Menu --- */
+    {
+        /* 1. Verify zero-copy scatter-gather `ADMA2` vertical crop math (`-32.6%` @ 3.7K, `-21.3%` @ 3.2K) */
+        uint32_t off37 = 0U, dsk37 = 0U, off32 = 0U, dsk32 = 0U, off26 = 0U, dsk26 = 0U;
+        uint16_t rl37 = 0U, cy37 = 0U, rl32 = 0U, cy32 = 0U;
+        a7r3_calc_preset_sg_crop(a7r3_craw_get_preset(A7R3_PRESET_37K_SCOPE_24P),
+                                 A7R3_CRAW_HW_SLOT_4K_BYTES, &off37, &dsk37, &rl37, &cy37);
+        a7r3_calc_preset_sg_crop(a7r3_craw_get_preset(A7R3_PRESET_32K_16_9_24P),
+                                 A7R3_CRAW_HW_SLOT_4K_BYTES, &off32, &dsk32, &rl32, &cy32);
+        a7r3_calc_preset_sg_crop(a7r3_craw_get_preset(A7R3_PRESET_26K_16_9_24P),
+                                 A7R3_CRAW_HW_SLOT_26K_BYTES, &off26, &dsk26, NULL, NULL);
+        if (off37 != 384U * 4032U || dsk37 != 6193152UL || rl37 != 1536U || cy37 != 0U ||
+            off32 != 256U * 4032U || dsk32 != 7225344UL || rl32 != 1792U || cy32 != 0U ||
+            off26 != 0U || dsk26 != 4096000UL) {
+            fprintf(stderr, "FAIL: Test 18 scatter-gather ADMA2 vertical crop geometry mismatch!\n");
+            return 1;
+        }
+
+        /* 2. Verify native `libObj.so` `CmnViewMenuItemStruct` (`a7r3_craw_addon_sony_cmn_root`) */
+        const A7R3SonyCmnMenuItem *cmn_root = a7r3_craw_addon_sony_cmn_root();
+        if (!cmn_root || cmn_root->sub_count != 4U || !cmn_root->sub_items ||
+            cmn_root->sub_items[0].item_id != A7R3_TAB7_PROC_ENABLE || cmn_root->sub_items[0].option_num != 2U ||
+            cmn_root->sub_items[1].item_id != A7R3_TAB7_PROC_PRESET || cmn_root->sub_items[1].option_num != 6U ||
+            cmn_root->sub_items[2].item_id != A7R3_TAB7_PROC_RING_FRAMES || cmn_root->sub_items[2].option_num != 3U ||
+            cmn_root->sub_items[3].item_id != A7R3_TAB7_PROC_WAV_SYNC || cmn_root->sub_items[3].option_num != 2U ||
+            cmn_root->sub_items[1].sub_items[5].option_str == NULL) {
+            fprintf(stderr, "FAIL: Test 18 Sony CmnViewMenuItemStruct tree check failed!\n");
+            return 1;
+        }
+
+        /* 3. Verify seamless multi-segment `.CRW -> .C01 -> .C02` spanning + 8-area scatter-gather ADMA2!
+         *    Set `safe_max_frames = 10` on a 16-frame 3.7K ring and stream 25 continuous frames
+         *    (including ring wrap-around & unaligned segment split `10 + 10 + 5 = 25` frames)! */
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C'; /* Simulated 128 GiB SDXC card in mock_fsys_get_free_space */
+
+        const uint32_t kPool160M_18  = 160U * 1024U * 1024U;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_18;
+        g_mock_liro.pool_backing     = (uint8_t *)calloc(1U, kPool160M_18);
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_18;
+        g_mock_fsys.ddr1_backing     = g_mock_liro.pool_backing;
+
+        A7R3R3V310TargetCtx ctx18;
+        memset(&ctx18, 0, sizeof(ctx18));
+        (void)a7r3_liro_producer_bind_symtab(&ctx18, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx18, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index      = 17U;
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+
+        uint8_t *lpcm18 = (uint8_t *)calloc(1U, 32768U);
+        if (a7r3_liro_producer_start(&ctx18, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_37K_SCOPE_24P, 16U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 18 producer_start failed!\n");
+            return 1;
+        }
+        /* Override per-segment ceiling to 10 frames so 25 frames span `.CRW (10f) + .C01 (10f) + .C02 (5f)`! */
+        g_a7r3_shared_ring_ctrl.safe_max_frames = 10U;
+
+        A7R3LinuxConsumer cons18;
+        if (a7r3_linux_consumer_init(&cons18, &g_a7r3_shared_ring_ctrl, &fsys_t13, A7R3_FSYS_SLOT1_MOUNT) != A7R3_OK ||
+            a7r3_linux_consumer_attach_lpcm(&cons18, lpcm18) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 18 consumer init failed!\n");
+            return 1;
+        }
+        a7r3_linux_consumer_set_spanning(&cons18, true);
+        if (a7r3_linux_consumer_open_clip(&cons18, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 18 open_clip failed!\n");
+            return 1;
+        }
+
+        for (uint32_t fn = 0U; fn < 25U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, kPool160M_18);
+            (void)a7r3_liro_producer_sync_dma(&ctx18, &g_a7r3_shared_ring_ctrl);
+            g_a7r3_shared_ring_ctrl.lpcm_write_off = (g_a7r3_shared_ring_ctrl.lpcm_write_off + 2000U) % 32768U;
+            if (a7r3_linux_consumer_step(&cons18, NULL) != A7R3_OK) {
+                fprintf(stderr, "FAIL: Test 18 consumer_step failed at frame %u!\n", fn);
+                return 1;
+            }
+        }
+        a7r3_liro_producer_stop_dma(&ctx18, &g_a7r3_shared_ring_ctrl);
+        if (a7r3_linux_consumer_close_clip(&cons18) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 18 close_clip failed!\n");
+            return 1;
+        }
+        a7r3_liro_producer_release_ring(&ctx18, &g_a7r3_shared_ring_ctrl);
+
+        if (g_a7r3_shared_ring_ctrl.written_frames != 25U ||
+            g_a7r3_shared_ring_ctrl.dropped_frames != 0U ||
+            g_a7r3_shared_ring_ctrl.wav_data_bytes != 25U * 2000U ||
+            g_mock_fsys.sg_multi_calls == 0U || cons18.seg_index != 2U) {
+            fprintf(stderr, "FAIL: Test 18 spanning/scatter-gather telemetry mismatch (wf=%u seg=%u sg=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.written_frames, cons18.seg_index, g_mock_fsys.sg_multi_calls);
+            return 1;
+        }
+
+        const char *const k_exts[3] = { ".CRW", ".C01", ".C02" };
+        const uint32_t k_exp_f[3]   = { 10U, 10U, 5U };
+        const uint32_t k_exp_idx[3] = { 0U, 10U, 20U };
+        for (uint32_t si = 0U; si < 3U; ++si) {
+            char spath[256];
+            snprintf(spath, sizeof(spath), "%s/MOV00018%s", tmp_dir, k_exts[si]);
+            FILE *sf = fopen(spath, "rb");
+            A7R3CrawHeaderV1 sh;
+            long ssz = 0L;
+            memset(&sh, 0, sizeof(sh));
+            if (sf) {
+                (void)fread(&sh, 1U, sizeof(sh), sf);
+                (void)fseek(sf, 0L, SEEK_END);
+                ssz = ftell(sf);
+                fclose(sf);
+            }
+            unlink(spath);
+            long exp_sz = 4096L + (long)k_exp_f[si] * 6193152L;
+            if (!sf || ssz != exp_sz || sh.total_frames != k_exp_f[si] ||
+                sh.segment_index != si || sh.first_frame_idx != k_exp_idx[si]) {
+                fprintf(stderr, "FAIL: Test 18 segment %u (%s) header/size mismatch (sz=%ld exp=%ld tf=%u)!\n",
+                        si, k_exts[si], ssz, exp_sz, sh.total_frames);
+                return 1;
+            }
+        }
+        free(lpcm18);
+        free(g_mock_liro.pool_backing);
+    }
+    printf("  [PASS] Test 18: 8-area scatter-gather ADMA2 (-32.6%% 3.7K BW) + .CRW/.C01/.C02 spanning + 40B Sony Menu\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

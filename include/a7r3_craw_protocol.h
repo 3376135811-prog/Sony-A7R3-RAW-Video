@@ -207,6 +207,9 @@ extern "C" {
 #define A7R3_WAV_FILE_EXT              ".WAV"        /* Strict 8.3 companion 48kHz audio         */
 #define A7R3_FSYS_OPEN_MODE_CREATE_RW  0x00000006UL  /* Verified in Fsys_WriteDirectFile @ 0x1CD38 */
 #define A7R3_MCMN_MAX_DIRECT_BYTES     0x20000000UL  /* 512 MiB cap enforced @ libInfraMediaCommon 0xA0F8 */
+#define A7R3_MCMN_MAX_DIRECT_AREAS     8U            /* Max scatter-gather extents @ 0xA152 (`cmp.w r9,#8`) */
+#define A7R3_MAX_SPANNED_SEGMENTS      100U          /* `.CRW` (0) + `.C01`..`.C99` (1..99) = 375 GiB max take */
+#define A7R3_SD_MIN_FREE_RESERVE_BYTES (64ULL * 1024ULL * 1024ULL) /* 64 MiB free-space guard on rollover */
 
 /* ============================================================================
  * 2. Plan-A 2.6K / 3.7K 4KB-Sector-Aligned Stream Geometry & Presets
@@ -298,7 +301,12 @@ typedef struct A7R3CrawHeaderV1 {
     uint16_t raw_lines;            /* +0x52: Full VSYNC lines per slot (0 => `height`)         */
     uint16_t crop_x_px;            /* +0x54: Horizontal ARW2 crop offset (multiple of 32)      */
     uint16_t crop_y_lines;         /* +0x56: Vertical crop offset (even Bayer RGGB row)        */
-    uint8_t  reserved[4008];       /* +0x58..0xFFF: Pad to exact 4096B sector                  */
+    /* v1.3 backwards-compatible multi-segment spanning metadata (+0x58..+0x5F):
+     *   - segment_index: 0 for `MOVxxxxx.CRW`, 1..99 for seamless `MOVxxxxx.C01`..`.C99`
+     *   - first_frame_idx: 0-based global take frame index at start of this segment */
+    uint32_t segment_index;        /* +0x58: 0 = `.CRW`, 1..99 = `.C01`..`.C99`                */
+    uint32_t first_frame_idx;      /* +0x5C: Global take frame offset for SMPTE Timecode       */
+    uint8_t  reserved[4000];       /* +0x60..0xFFF: Pad to exact 4096B sector                  */
 } A7R3CrawHeaderV1;
 
 /* Standard 44-byte RIFF WAVE header for companion MOVxxxxx.WAV */
@@ -444,7 +452,8 @@ typedef struct A7R3CrawRingCtrl {
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(A7R3CrawHeaderV1)     == 4096, "A7R3CrawHeaderV1 must be 4096 bytes");
 _Static_assert(_Alignof(A7R3CrawHeaderV1)   >= 4,    "A7R3CrawHeaderV1 must be >=4B aligned");
-_Static_assert(offsetof(A7R3CrawHeaderV1, pitch_bytes) == 0x50, "pitch_bytes must be at +0x50");
+_Static_assert(offsetof(A7R3CrawHeaderV1, pitch_bytes)   == 0x50, "pitch_bytes must be at +0x50");
+_Static_assert(offsetof(A7R3CrawHeaderV1, segment_index) == 0x58, "segment_index must be at +0x58");
 _Static_assert(sizeof(A7R3WavHeader44)      == 44,   "A7R3WavHeader44 must be 44 bytes");
 _Static_assert(_Alignof(A7R3WavHeader44)    >= 4,    "A7R3WavHeader44 must be >=4B aligned");
 _Static_assert(offsetof(A7R3WavHeader44, data_bytes) == 0x28, "WAV data_bytes must be at +0x28");

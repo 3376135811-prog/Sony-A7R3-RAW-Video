@@ -29,7 +29,7 @@ from pathlib import Path
 
 CRAW_MAGIC = b"A7R3CRAW"
 CRAW_HEADER_SIZE = 4096
-CRAW_HEADER_FMT = "<8sIIHHI4I4H4HI4hIHHI4H"  # 88 bytes packed inside 4096-byte page (v1..v1.2)
+CRAW_HEADER_FMT = "<8sIIHHI4I4H4HI4hIHHI4H2I"  # 96 bytes packed inside 4096-byte page (v1..v1.3)
 
 # Calibrated CIE XYZ -> Camera RGB matrices for Sony ILCE-7RM3 (IMX251)
 # Illuminant A (17) and D65 (21), scaled x10000
@@ -43,6 +43,71 @@ ILCE_7RM3_COLOR_MATRIX_2 = [
     (-4764, 10000), (12485, 10000), (2533, 10000),
     (-707, 10000), (1405, 10000), (6701, 10000),
 ]
+
+
+def _mat3_mul(a, b):
+    return [
+        [sum(a[r][k] * b[k][c] for k in range(3)) for c in range(3)]
+        for r in range(3)
+    ]
+
+
+def _mat3_inv(m):
+    det = (
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    )
+    inv_d = 1.0 / det
+    return [
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_d,
+            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_d,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_d,
+        ],
+        [
+            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv_d,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_d,
+            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_d,
+        ],
+        [
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_d,
+            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_d,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_d,
+        ],
+    ]
+
+
+def _compute_dng_forward_matrix(cm_pairs, src_xyz):
+    """Compute DNG 1.4 white-balanced Camera -> XYZ_D50 ForwardMatrix via Bradford CAT."""
+    cm = [[cm_pairs[r * 3 + c][0] / cm_pairs[r * 3 + c][1] for c in range(3)] for r in range(3)]
+    d50_xyz = (0.9642, 1.0000, 0.8249)
+    m_brad = [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ]
+    lms_s = [sum(m_brad[r][k] * src_xyz[k] for k in range(3)) for r in range(3)]
+    lms_d = [sum(m_brad[r][k] * d50_xyz[k] for k in range(3)) for r in range(3)]
+    scale_diag = [[(lms_d[r] / lms_s[r]) if r == c else 0.0 for c in range(3)] for r in range(3)]
+    cat_to_d50 = _mat3_mul(_mat3_inv(m_brad), _mat3_mul(scale_diag, m_brad))
+    cam_neutral = [sum(cm[r][k] * src_xyz[k] for k in range(3)) for r in range(3)]
+    wb_to_cam = [[cam_neutral[r] if r == c else 0.0 for c in range(3)] for r in range(3)]
+    fm = _mat3_mul(cat_to_d50, _mat3_mul(_mat3_inv(cm), wb_to_cam))
+    # Normalize each row so FM * [1,1,1]^T == exact D50 white (9642, 10000, 8249)/10000
+    d50_int = (9642, 10000, 8249)
+    out = []
+    for r in range(3):
+        rsum = sum(fm[r])
+        vals = [int(round((fm[r][c] / rsum) * d50_int[r])) for c in range(3)]
+        vals[1] += d50_int[r] - sum(vals)
+        for v in vals:
+            out.append((v, 10000))
+    return out
+
+
+ILCE_7RM3_FORWARD_MATRIX_1 = _compute_dng_forward_matrix(ILCE_7RM3_COLOR_MATRIX_1, (1.09850, 1.00000, 0.35585))
+ILCE_7RM3_FORWARD_MATRIX_2 = _compute_dng_forward_matrix(ILCE_7RM3_COLOR_MATRIX_2, (0.95047, 1.00000, 1.08883))
 
 DEFAULT_Y_KNOTS = (8000, 10400, 12900, 14100)  # SubIFD tag 0x7010
 DEFAULT_BLACK_LEVEL = (512, 512, 512, 512)    # SubIFD tag 0x7310
@@ -61,7 +126,8 @@ void decode_sony_arw2_frame(
     uint16_t *dst,
     int width,
     int height,
-    const uint16_t *curve_lut2048
+    const uint16_t *curve_lut2048,
+    int fix_hot_pixels
 ) {
     const int blocks_per_row = width >> 5; /* width / 32 */
     for (int row = 0; row < height; ++row) {
@@ -112,6 +178,32 @@ void decode_sony_arw2_frame(
             }
         }
     }
+
+    /* Zero-blur same-CFA-channel isolated hot/dead/PDAF spike suppression */
+    if (fix_hot_pixels && width >= 8 && height >= 8) {
+        for (int row = 2; row < height - 2; ++row) {
+            uint16_t *r_cur = dst + (size_t)row * (size_t)width;
+            const uint16_t *r_m2 = r_cur - ((size_t)width << 1);
+            const uint16_t *r_p2 = r_cur + ((size_t)width << 1);
+            for (int col = 2; col < width - 2; ++col) {
+                int p  = (int)r_cur[col];
+                int n0 = (int)r_m2[col];
+                int n1 = (int)r_p2[col];
+                int n2 = (int)r_cur[col - 2];
+                int n3 = (int)r_cur[col + 2];
+                int mx0 = (n0 > n1) ? n0 : n1;
+                int mx1 = (n2 > n3) ? n2 : n3;
+                int nmax = (mx0 > mx1) ? mx0 : mx1;
+                int mn0 = (n0 < n1) ? n0 : n1;
+                int mn1 = (n2 < n3) ? n2 : n3;
+                int nmin = (mn0 < mn1) ? mn0 : mn1;
+                int thr  = ((nmax - nmin) >> 1) + 384;
+                if (p > nmax + thr || p + thr < nmin) {
+                    r_cur[col] = (uint16_t)((n0 + n1 + n2 + n3 - nmax - nmin) >> 1);
+                }
+            }
+        }
+    }
 }
 """
 
@@ -138,7 +230,7 @@ def get_c_decoder():
         return None
     ext = ".dylib" if sys.platform == "darwin" else ".so"
     script_path = Path(__file__).resolve()
-    so_path = script_path.parent / f"lib_a7r3_arw2_dec_v2{ext}"
+    so_path = script_path.parent / f"lib_a7r3_arw2_dec_v3{ext}"
     if not so_path.exists() or so_path.stat().st_mtime < script_path.stat().st_mtime:
         c_path = so_path.with_suffix(".c")
         try:
@@ -164,6 +256,7 @@ def get_c_decoder():
             ctypes.c_int,
             ctypes.c_int,
             ctypes.POINTER(ctypes.c_uint16),
+            ctypes.c_int,
         ]
         lib.decode_sony_arw2_frame.restype = None
         return lib
@@ -172,18 +265,19 @@ def get_c_decoder():
 
 
 def decode_frame_python(raw_bytes: bytes, width: int, height: int, lut,
-                        src_stride: int = 0, crop_x: int = 0, crop_y: int = 0):
+                        src_stride: int = 0, crop_x: int = 0, crop_y: int = 0,
+                        fix_hot_pixels: bool = True):
     """Pure-Python fallback if no C compiler is installed."""
     stride = src_stride if src_stride > 0 else width
-    out = bytearray(width * height * 2)
+    pix = [0] * (width * height)
     mv = memoryview(raw_bytes)
     blocks_per_row = width >> 5
     for row in range(height):
         r_in = (crop_y + row) * stride + crop_x
-        r_out = row * width * 2
+        r_out = row * width
         for blk in range(blocks_per_row):
             b_off = r_in + (blk << 5)
-            o_off = r_out + (blk << 6)
+            o_off = r_out + (blk << 5)
             for sub in range(2):
                 bits = int.from_bytes(mv[b_off + (sub << 4) : b_off + ((sub + 1) << 4)], "little")
                 pmax = bits & 0x7FF
@@ -206,8 +300,20 @@ def decode_frame_python(raw_bytes: bytes, width: int, height: int, lut,
                         v11 = pmin + (d << shl)
                         if v11 > 2047:
                             v11 = 2047
-                    struct.pack_into("<H", out, o_off + (((i << 1) + sub) << 1), lut[v11])
-    return bytes(out)
+                    pix[o_off + (i << 1) + sub] = lut[v11]
+    if fix_hot_pixels and width >= 8 and height >= 8:
+        for row in range(2, height - 2):
+            base = row * width
+            for col in range(2, width - 2):
+                p = pix[base + col]
+                n0, n1 = pix[base - 2 * width + col], pix[base + 2 * width + col]
+                n2, n3 = pix[base + col - 2], pix[base + col + 2]
+                nmax = max(n0, n1, n2, n3)
+                nmin = min(n0, n1, n2, n3)
+                thr = ((nmax - nmin) >> 1) + 384
+                if p > nmax + thr or p + thr < nmin:
+                    pix[base + col] = (n0 + n1 + n2 + n3 - nmax - nmin) >> 1
+    return struct.pack(f"<{len(pix)}H", *pix)
 
 
 def pack_craw_header(
@@ -230,8 +336,10 @@ def pack_craw_header(
     raw_lines: int = 0,
     crop_x_px: int = 0,
     crop_y_lines: int = 0,
+    segment_index: int = 0,
+    first_frame_idx: int = 0,
 ) -> bytes:
-    """Build the 4096-byte sector-aligned `A7R3CRAW` v1..v1.2 stream header."""
+    """Build the 4096-byte sector-aligned `A7R3CRAW` v1..v1.3 stream header."""
     hdr = bytearray(CRAW_HEADER_SIZE)
     slot_sz = int(frame_bytes) if frame_bytes is not None else (width * height)
     struct.pack_into(
@@ -260,6 +368,8 @@ def pack_craw_header(
         raw_lines,
         crop_x_px,
         crop_y_lines,
+        segment_index,
+        first_frame_idx,
     )
     return bytes(hdr)
 
@@ -291,6 +401,8 @@ def unpack_craw_header(buf4096: bytes):
         "raw_lines": vals[28],
         "crop_x_px": vals[29],
         "crop_y_lines": vals[30],
+        "segment_index": vals[31],
+        "first_frame_idx": vals[32],
     }
 
 
@@ -426,6 +538,23 @@ def parse_arw_metadata(arw_path: Path):
     }
 
 
+def pack_smpte_timecode8(frame_number: int, fps_num: int = 24000, fps_den: int = 1001) -> bytes:
+    """Pack an 8-byte DNG 1.4 SMPTE 12M BCD TimeCodes entry (tag 0xC763)."""
+    nom_fps = max(1, min(120, int(round(fps_num / max(1, fps_den)))))
+    ff = frame_number % nom_fps
+    tot_s = frame_number // nom_fps
+    ss = tot_s % 60
+    mm = (tot_s // 60) % 60
+    hh = (tot_s // 3600) % 24
+    # SMPTE 12M-2 super-30 frame pair mapping keeps BCD frame digits strictly in 0..29
+    ff_disp = ff // max(1, (nom_fps + 29) // 30) if nom_fps > 30 else ff
+    b0 = ((ff_disp // 10) << 4) | (ff_disp % 10)
+    b1 = ((ss // 10) << 4) | (ss % 10)
+    b2 = ((mm // 10) << 4) | (mm % 10)
+    b3 = ((hh // 10) << 4) | (hh % 10)
+    return bytes((b0, b1, b2, b3, 0, 0, 0, 0))
+
+
 def build_cinemadng_header(
     width: int,
     height: int,
@@ -436,7 +565,10 @@ def build_cinemadng_header(
     fps_den: int = 1001,
     iso: int = 800,
     shutter_den: int = 48,
-) -> bytes:
+    reel_name: str = "A7R3_00001",
+    frame_number: int = 0,
+    return_tc_offset: bool = False,
+):
     """Construct a DNG 1.4 / CinemaDNG header (pixel payload aligned at offset 4096)."""
     PIXEL_OFFSET = 4096
     strip_bytes = width * height * 2
@@ -467,7 +599,7 @@ def build_cinemadng_header(
         entries.append((tag, typ, len(bvals), bytes(bvals)))
 
     def add_str(tag, s):
-        b = s.encode("ascii") + b"\x00"
+        b = s.encode("ascii", errors="replace") + b"\x00"
         entries.append((tag, 2, len(b), b))
 
     def add_urationals(tag, pairs):
@@ -518,13 +650,19 @@ def build_cinemadng_header(
     add_srationals(0xC62A, [(0, 100)])
     add_u16(0xC65A, 17)
     add_u16(0xC65B, 21)
+    add_srationals(0xC714, ILCE_7RM3_FORWARD_MATRIX_1)
+    add_srationals(0xC715, ILCE_7RM3_FORWARD_MATRIX_2)
+    add_bytes(0xC763, 1, pack_smpte_timecode8(frame_number, fps_num, fps_den))
     add_srationals(0xC764, [(fps_num, fps_den)])
+    if reel_name:
+        add_str(0xC789, reel_name)
 
     entries.sort(key=lambda x: x[0])
 
     ifd_off = 8
     extra_base = ifd_off + 2 + len(entries) * 12 + 4
     ifd_buf = bytearray(struct.pack("<H", len(entries)))
+    tc_val_off = 0
     for tag, typ, count, payload in entries:
         if len(payload) <= 4:
             ifd_buf += struct.pack("<HHI4s", tag, typ, count, payload.ljust(4, b"\x00"))
@@ -532,12 +670,16 @@ def build_cinemadng_header(
             if len(extra) & 1:
                 extra += b"\x00"
             val_off = extra_base + len(extra)
+            if tag == 0xC763:
+                tc_val_off = val_off
             extra += payload
             ifd_buf += struct.pack("<HHII", tag, typ, count, val_off)
     ifd_buf += struct.pack("<I", 0)
 
     header = bytearray(b"II\x2a\x00" + struct.pack("<I", ifd_off)) + ifd_buf + extra
     header += b"\x00" * (PIXEL_OFFSET - len(header))
+    if return_tc_offset:
+        return header, tc_val_off
     return bytes(header)
 
 
@@ -632,9 +774,26 @@ def bundle_or_salvage_sync_wav(wav_src: Path, dst_wav: Path) -> tuple[bool, bool
     return True, False
 
 
+def find_spanned_segments(craw_path: Path) -> list[Path]:
+    """Auto-discover seamless multi-segment `.CRW -> .C01..C99` spanned files."""
+    segs = [craw_path]
+    if craw_path.suffix.upper() == ".CRW":
+        for idx in range(1, 100):
+            cand_up = craw_path.with_suffix(f".C{idx:02d}")
+            cand_lo = craw_path.with_suffix(f".c{idx:02d}")
+            if cand_up.is_file():
+                segs.append(cand_up)
+            elif cand_lo.is_file():
+                segs.append(cand_lo)
+            else:
+                break
+    return segs
+
+
 def cmd_unpack(args):
     craw_path = Path(args.input)
-    with open(craw_path, "rb") as f:
+    segments = find_spanned_segments(craw_path)
+    with open(segments[0], "rb") as f:
         probe = f.read(CRAW_HEADER_SIZE)
 
     hdr_meta = unpack_craw_header(probe)
@@ -672,19 +831,14 @@ def cmd_unpack(args):
     if slot_bytes < min_needed:
         raise ValueError(f"Frame slot size ({slot_bytes} B) smaller than active crop window ({min_needed} B).")
 
-    payload_bytes = max(0, craw_path.stat().st_size - data_offset)
-    avail_frames = payload_bytes // slot_bytes
-    hdr_total = int(meta.get("total_frames", 0))
-    total_frames = min(avail_frames, hdr_total) if hdr_total > 0 else avail_frames
-    if args.max_frames:
-        total_frames = min(total_frames, args.max_frames)
-
     iso = int(meta.get("iso", 800))
     shutter_den = int(meta.get("shutter_den", 48))
+    start_tc_frame = int(meta.get("first_frame_idx", 0))
     y_knots = meta.get("y_knots_7010", DEFAULT_Y_KNOTS)
     black_level = meta.get("black_level", DEFAULT_BLACK_LEVEL)
     white_level = meta.get("white_level", DEFAULT_WHITE_LEVEL)
     wb_rggb = meta.get("wb_rggb", DEFAULT_WB_RGGB)
+    fix_hot = 0 if getattr(args, "no_hotpixel_fix", False) else 1
 
     out_dir = Path(args.output_dir)
     if out_dir.suffix.lower() != ".cinemadng":
@@ -693,8 +847,19 @@ def cmd_unpack(args):
     stem_prefix = out_dir.stem
 
     lut = build_11_to_14bit_lut(y_knots)
-    dng_hdr = build_cinemadng_header(
-        width, height, wb_rggb, black_level, white_level, fps_num, fps_den, iso=iso, shutter_den=shutter_den
+    dng_hdr_mut, tc_off = build_cinemadng_header(
+        width,
+        height,
+        wb_rggb,
+        black_level,
+        white_level,
+        fps_num,
+        fps_den,
+        iso=iso,
+        shutter_den=shutter_den,
+        reel_name=f"A7R3_{stem_prefix}",
+        frame_number=start_tc_frame,
+        return_tc_offset=True,
     )
     c_lib = get_c_decoder()
     lut_arr = (ctypes.c_uint16 * 2048)(*lut) if c_lib else None
@@ -702,27 +867,55 @@ def cmd_unpack(args):
 
     t0 = time.perf_counter()
     unpacked_count = 0
-    with open(craw_path, "rb") as f:
-        f.seek(data_offset)
-        for idx in range(total_frames):
-            raw_frame = f.read(slot_bytes)
-            if len(raw_frame) < slot_bytes:
-                break
-            if c_lib:
-                c_lib.decode_sony_arw2_frame(
-                    raw_frame, src_stride, crop_x, crop_y, out_buf, width, height, lut_arr
-                )
-                u16_bytes = memoryview(out_buf)
-            else:
-                u16_bytes = decode_frame_python(
-                    raw_frame, width, height, lut, src_stride=src_stride, crop_x=crop_x, crop_y=crop_y
-                )
+    max_total = args.max_frames if args.max_frames else None
 
-            out_file = out_dir / f"{stem_prefix}_{idx:06d}.dng"
-            with open(out_file, "wb") as wf:
-                wf.write(dng_hdr)
-                wf.write(u16_bytes)
-            unpacked_count += 1
+    for seg_path in segments:
+        if max_total is not None and unpacked_count >= max_total:
+            break
+        seg_sz = seg_path.stat().st_size
+        with open(seg_path, "rb") as f:
+            if data_offset > 0:
+                seg_probe = f.read(CRAW_HEADER_SIZE)
+                seg_hdr = unpack_craw_header(seg_probe) or {}
+                seg_decl = int(seg_hdr.get("total_frames", 0))
+            else:
+                seg_decl = 0
+            seg_avail = max(0, seg_sz - data_offset) // slot_bytes
+            seg_frames = min(seg_avail, seg_decl) if seg_decl > 0 else seg_avail
+            if max_total is not None:
+                seg_frames = min(seg_frames, max_total - unpacked_count)
+
+            f.seek(data_offset)
+            for _ in range(seg_frames):
+                raw_frame = f.read(slot_bytes)
+                if len(raw_frame) < slot_bytes:
+                    break
+                if c_lib:
+                    c_lib.decode_sony_arw2_frame(
+                        raw_frame, src_stride, crop_x, crop_y, out_buf, width, height, lut_arr, fix_hot
+                    )
+                    u16_bytes = memoryview(out_buf)
+                else:
+                    u16_bytes = decode_frame_python(
+                        raw_frame,
+                        width,
+                        height,
+                        lut,
+                        src_stride=src_stride,
+                        crop_x=crop_x,
+                        crop_y=crop_y,
+                        fix_hot_pixels=bool(fix_hot),
+                    )
+
+                if tc_off > 0:
+                    dng_hdr_mut[tc_off : tc_off + 8] = pack_smpte_timecode8(
+                        start_tc_frame + unpacked_count, fps_num, fps_den
+                    )
+                out_file = out_dir / f"{stem_prefix}_{unpacked_count:06d}.dng"
+                with open(out_file, "wb") as wf:
+                    wf.write(dng_hdr_mut)
+                    wf.write(u16_bytes)
+                unpacked_count += 1
     total_frames = unpacked_count
 
     bundled_wav = None
@@ -738,7 +931,8 @@ def cmd_unpack(args):
 
     dt = time.perf_counter() - t0
     accel = "Apple clang -O3 native C" if c_lib else "pure Python fallback"
-    print(f"[unpack:PlanA] {total_frames} frames ({width}x{height}) -> {out_dir}")
+    seg_note = f" across {len(segments)} spanned segments" if len(segments) > 1 else ""
+    print(f"[unpack:PlanA] {total_frames} frames ({width}x{height}){seg_note} -> {out_dir}")
     if bundled_wav:
         salv_note = " [auto-repaired power-loss RIFF/data header!]" if salvaged_wav else ""
         print(f"               Audio: Bundled sync {bundled_wav.name}{salv_note} (DaVinci Resolve auto-marries WAV)")
@@ -767,6 +961,7 @@ def main():
     sp_unp.add_argument("--width", type=int, help="Width override for headerless streams")
     sp_unp.add_argument("--height", type=int, help="Height override for headerless streams")
     sp_unp.add_argument("--max-frames", type=int, help="Max frames to unpack")
+    sp_unp.add_argument("--no-hotpixel-fix", action="store_true", help="Disable same-CFA isolated hot/PDAF spike filter")
     sp_unp.set_defaults(func=cmd_unpack)
 
     args = ap.parse_args()

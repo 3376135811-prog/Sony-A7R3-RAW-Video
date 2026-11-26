@@ -67,6 +67,44 @@ typedef struct A7R3Tab7ItemSpec {
     uint32_t option_res_ids[6];       /* Option label resource IDs for values 0..5 */
 } A7R3Tab7ItemSpec;
 
+/* Instruction-verified `40`-byte (`0x28`) Sony `CmnViewMenuItemStruct` (`libObj.so @ 0x3F95B4..0x3F9A48`):
+ *   - +0x00: `sub_items` (`ldr r3,[r4]; mla r5, #0x28, idx, r3`)
+ *   - +0x04: `sub_count` (`ldrb r0,[r4,#0x4]` in `CmnViewMenuData::getCountAll`)
+ *   - +0x08: `item_id`   (`ldr r0,[r1,#0x8]` in `CmnViewMenuData::getId`)
+ *   - +0x0C: `line2_res` (`ldr r4,[r1,#0xc]` in `CmnViewMenuData::getTextLine2`)
+ *   - +0x10: `guide_res` (`ldr r4,[r1,#0x10]`)
+ *   - +0x14: `label_res` (`ldr r4,[r1,#0x14]`)
+ *   - +0x1D: `exec_type` (`ldrb r0,[r1,#0x1d]` in `CmnViewMenuData::getExecType`)
+ *   - +0x20: `option_num`(`ldr r0,[r1,#0x20]` in `CmnViewMenuData::getOptionNum`)
+ *   - +0x24: `option_str`(`ldr r3,[r1,#0x24]` in `CmnViewMenuData::getOptionString`) */
+typedef struct A7R3SonyCmnMenuItem {
+    const struct A7R3SonyCmnMenuItem *sub_items;  /* +0x00 (ARM32) */
+    uint8_t                           sub_count;  /* +0x04 (ARM32) */
+    uint8_t                           flags_pad[3];
+    uint32_t                          item_id;    /* +0x08 (ARM32) */
+    uint32_t                          line2_res;  /* +0x0C (ARM32) */
+    uint32_t                          guide_res;  /* +0x10 (ARM32) */
+    uint32_t                          label_res;  /* +0x14 (ARM32) */
+    uint32_t                          icon_res;   /* +0x18 (ARM32) */
+    uint8_t                           item_kind;  /* +0x1C (ARM32) */
+    uint8_t                           exec_type;  /* +0x1D (ARM32) */
+    uint16_t                          attr_pad;   /* +0x1E (ARM32) */
+    uint32_t                          option_num; /* +0x20 (ARM32) */
+    const char                       *option_str; /* +0x24 (ARM32) */
+} A7R3SonyCmnMenuItem;
+
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L) && (UINTPTR_MAX == 0xFFFFFFFFUL)
+_Static_assert(sizeof(A7R3SonyCmnMenuItem)                 == 0x28U, "Sony CmnViewMenuItemStruct must be 0x28 (40) bytes on ARM32");
+_Static_assert(offsetof(A7R3SonyCmnMenuItem, sub_count)    == 0x04U, "sub_count must be at +0x04");
+_Static_assert(offsetof(A7R3SonyCmnMenuItem, item_id)      == 0x08U, "item_id must be at +0x08");
+_Static_assert(offsetof(A7R3SonyCmnMenuItem, line2_res)    == 0x0CU, "line2_res must be at +0x0C");
+_Static_assert(offsetof(A7R3SonyCmnMenuItem, guide_res)    == 0x10U, "guide_res must be at +0x10");
+_Static_assert(offsetof(A7R3SonyCmnMenuItem, label_res)    == 0x14U, "label_res must be at +0x14");
+_Static_assert(offsetof(A7R3SonyCmnMenuItem, exec_type)    == 0x1DU, "exec_type must be at +0x1D");
+_Static_assert(offsetof(A7R3SonyCmnMenuItem, option_num)   == 0x20U, "option_num must be at +0x20");
+_Static_assert(offsetof(A7R3SonyCmnMenuItem, option_str)   == 0x24U, "option_str must be at +0x24");
+#endif
+
 /* ============================================================================
  * 2. Pure-RAM Host Addon Instance (Zero Heap Allocations)
  * ============================================================================ */
@@ -195,6 +233,7 @@ int32_t        a7r3_craw_addon_tab7_gray(uint32_t proc_id);
 const char    *a7r3_craw_addon_tab7_label(uint32_t synth_res_id);
 const char    *a7r3_craw_addon_tab7_value_label(uint32_t proc_id);
 const A7R3Tab7ItemSpec *a7r3_craw_addon_tab7_item_spec(uint32_t row_index);
+const A7R3SonyCmnMenuItem *a7r3_craw_addon_sony_cmn_root(void);
 A7R3Status     a7r3_craw_addon_on_rec_key(const A7R3ClipCameraMeta *meta);
 void           a7r3_craw_addon_on_standby(void);
 A7R3Status     a7r3_craw_addon_run_stage0(A7R3BringupStageReport *out_report);

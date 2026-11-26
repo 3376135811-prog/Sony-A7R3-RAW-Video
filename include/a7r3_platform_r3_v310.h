@@ -322,14 +322,29 @@ bool         a7r3_liro_producer_is_consumer_busy(A7R3CrawRingCtrl *ctrl);
 /* Hardware ISR entry point for Port 5 `DFE_INT 0x0F` (clears 0xFC0A0018 & bumps write_seq) */
 void a7r3_r3v310_dfe_irq0f_isr(void);
 
+/* Computes zero-copy scatter-gather `ADMA2` vertical crop parameters for a hardware VSYNC slot.
+ * On `4032x2277` 4K slots (`9,183,232 B`), trims unused top/bottom sensor lines at a 64-line
+ * (`4096B` page-aligned, even `RGGB`!) offset so `3.7K Scope` writes `6,193,152 B/f` (`148.5 MB/s`,
+ * `-32.6%`) and `3.2K 16:9` writes `7,225,344 B/f` (`173.2 MB/s`, `-21.3%`) with ZERO CPU copy! */
+void a7r3_calc_preset_sg_crop(const A7R3CrawPresetDesc *preset,
+                              uint32_t hw_slot_bytes,
+                              uint32_t *out_slot_off_bytes,
+                              uint32_t *out_disk_frame_bytes,
+                              uint16_t *out_hdr_raw_lines,
+                              uint16_t *out_hdr_crop_y);
+
 /* --- Domain B: `Linux im.elf` Userland Consumer (`libInfraFsys.so` ADMA2 Writer) --- */
 typedef struct A7R3LinuxConsumer {
     A7R3CrawRingCtrl   *shared_ctrl;      /* Mapped pointer to PA 0x047EC040 */
     A7R3InfraFsysSymtab fsys;             /* Resolved via dlsym(RTLD_DEFAULT, ...) */
     A7R3ClipCameraMeta  cam_meta;         /* Clip ISO/WB/7010 metadata */
     const uint8_t      *lpcm_user_va;     /* Optional userland VA of ProISP LPCM ring */
-    void               *craw_hndl;        /* Active Fsys_Open handle for .CRW (8.3) */
+    void               *craw_hndl;        /* Active Fsys_Open handle for .CRW/.Cxx (8.3) */
     void               *wav_hndl;         /* Active Fsys_Open handle for .WAV (8.3) */
+    bool                enable_spanning;  /* True => roll `.CRW -> .C01..C99` at `safe_max_frames` */
+    uint32_t            seg_index;        /* Current segment index (`0` = `.CRW`, `1..99` = `.Cxx`) */
+    uint32_t            seg_first_frame;  /* Global clip frame index at start of active segment */
+    uint32_t            seg_written_frames;/* Frames written into active `.CRW/.Cxx` segment */
     char                media_dir[224];   /* Dynamic PrFILE2 drive ("A:".."Z:") or host dir */
     char                craw_path[256];
     char                wav_path[256];
@@ -353,6 +368,9 @@ A7R3Status a7r3_linux_consumer_resolve_sd_drive(A7R3LinuxConsumer *cons,
 /* Optional: attach userland-mapped CODEC A 48kHz stereo circular LPCM buffer for `.WAV` sync */
 A7R3Status a7r3_linux_consumer_attach_lpcm(A7R3LinuxConsumer *cons,
                                            const void *lpcm_user_va);
+
+/* Enable/disable gapless multi-segment `.CRW -> .C01..C99` spanning past 3.75 GiB */
+void a7r3_linux_consumer_set_spanning(A7R3LinuxConsumer *cons, bool enable);
 
 A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
                                          const A7R3ClipCameraMeta *meta);

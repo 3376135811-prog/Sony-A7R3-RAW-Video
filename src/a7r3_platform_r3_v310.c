@@ -933,6 +933,9 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     liro_ctx->active_raw_bytes = raw_bytes;
     liro_ctx->last_hw_slot     = 0U;
 
+    uint32_t disk_fbytes = slot_bytes;
+    a7r3_calc_preset_sg_crop(preset, slot_bytes, NULL, &disk_fbytes, NULL, NULL);
+
     V310_STORE_REL(&ctrl->preset_id,      (uint32_t)preset_id);
     V310_STORE_REL(&ctrl->ring_phys_base, pa);
     V310_STORE_REL(&ctrl->frame_bytes,    slot_bytes);
@@ -940,7 +943,7 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     V310_STORE_REL(&ctrl->active_pool_id, (uint32_t)liro_ctx->active_pool_id);
     V310_STORE_REL(&ctrl->safe_max_frames,
                    v310_udivmod32((uint32_t)(A7R3_SAFE_MAX_CLIP_BYTES - A7R3_CRAW_HEADER_BYTES),
-                                  slot_bytes, NULL));
+                                  disk_fbytes, NULL));
     uint32_t cur_lpcm_wp = V310_LOAD_ACQ(&ctrl->lpcm_write_off) & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
     V310_STORE_REL(&ctrl->lpcm_start_off, cur_lpcm_wp | 1U);
     V310_STORE_REL(&ctrl->write_seq,      0U);
@@ -1333,30 +1336,76 @@ void a7r3_r3v310_dfe_irq0f_isr(void) {
  *    Writes directly from `ctrl->ring_phys_base` using `mcmn_buf_SetDirectFileArea`!
  * ============================================================================ */
 
-static int32_t v310_write_phys_adma2(const A7R3InfraFsysSymtab *fsys,
-                                     void *hndl,
-                                     uint32_t phys_addr,
-                                     uint32_t bytes) {
-    if (!fsys || !hndl || !fsys->fsys_write || !fsys->set_direct_area || !fsys->clear_direct_area) {
-        return -1;
-    }
-    if (phys_addr == 0U || bytes == 0U || bytes > A7R3_MCMN_MAX_DIRECT_BYTES ||
-        (phys_addr & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
-        (bytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
-        return -1;
+void a7r3_calc_preset_sg_crop(const A7R3CrawPresetDesc *preset,
+                              uint32_t hw_slot_bytes,
+                              uint32_t *out_slot_off_bytes,
+                              uint32_t *out_disk_frame_bytes,
+                              uint16_t *out_hdr_raw_lines,
+                              uint16_t *out_hdr_crop_y) {
+    uint32_t slot_off   = 0U;
+    uint32_t disk_bytes = preset ? preset->frame_bytes : hw_slot_bytes;
+    uint16_t raw_lines  = 0U;
+    uint16_t crop_y     = 0U;
+
+    if (preset) {
+        uint32_t eff_slot = (hw_slot_bytes != 0U) ? hw_slot_bytes : preset->frame_bytes;
+        uint32_t full_slot = A7R3_HW_SLOT_BYTES(preset->sensor_w, preset->sensor_h);
+        if (eff_slot >= full_slot && eff_slot > preset->frame_bytes) {
+            /* Check if `4032x2277` 4K VSYNC slot can be zero-copy scatter-gather vertically
+             * cropped to an exact `4096B`-aligned band (`4032 == 63 * 64`, so any `sg_y`
+             * multiple of `64` lines lands on an exact `4096B` physical page & even `RGGB` row!):
+             *   - `3.7K Scope (3680x1536)`: `sg_y = 384`, `disk_bytes = 6,193,152` (`-32.6%` SD BW!)
+             *   - `3.2K 16:9  (3200x1792)`: `sg_y = 256`, `disk_bytes = 7,225,344` (`-21.3%` SD BW!) */
+            uint32_t band_bytes = (uint32_t)preset->sensor_w * (uint32_t)preset->out_h;
+            uint32_t center_y   = (uint32_t)(preset->sensor_h - preset->out_h) >> 1U;
+            uint32_t sg_y       = (center_y + 32U) & ~63U;
+            if (preset->sensor_w == 4032U &&
+                (sg_y + (uint32_t)preset->out_h) <= (uint32_t)preset->sensor_h &&
+                (band_bytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) == 0U) {
+                slot_off   = sg_y * 4032U;
+                disk_bytes = band_bytes;
+                raw_lines  = preset->out_h;
+                crop_y     = 0U;
+            } else {
+                slot_off   = 0U;
+                disk_bytes = eff_slot;
+                raw_lines  = preset->sensor_h;
+                crop_y     = (uint16_t)(((preset->sensor_h > preset->out_h)
+                                             ? ((preset->sensor_h - preset->out_h) >> 1U)
+                                             : 0U) & ~1U);
+            }
+        } else {
+            disk_bytes = eff_slot;
+        }
     }
 
-    A7R3FsysDirectArea area;
-    area.phys_addr = phys_addr;
-    area.size      = bytes;
+    if (out_slot_off_bytes)   *out_slot_off_bytes   = slot_off;
+    if (out_disk_frame_bytes) *out_disk_frame_bytes = disk_bytes;
+    if (out_hdr_raw_lines)    *out_hdr_raw_lines    = raw_lines;
+    if (out_hdr_crop_y)       *out_hdr_crop_y       = crop_y;
+}
+
+static int32_t v310_write_phys_adma2_areas(const A7R3InfraFsysSymtab *fsys,
+                                           void *hndl,
+                                           const A7R3FsysDirectArea *areas,
+                                           uint32_t area_cnt,
+                                           uint32_t total_bytes) {
+    if (!fsys || !hndl || !areas || area_cnt == 0U || area_cnt > A7R3_MCMN_MAX_DIRECT_AREAS ||
+        !fsys->fsys_write || !fsys->set_direct_area || !fsys->clear_direct_area) {
+        return -1;
+    }
+    if (total_bytes == 0U || total_bytes > A7R3_MCMN_MAX_DIRECT_BYTES ||
+        (total_bytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
+        return -1;
+    }
 
     void    *direct_va  = NULL;
     uint32_t direct_len = 0U;
-    /* Verified `libInfraMediaCommon.so @ 0xA0E8` exact register order:
-     * r0 = total_bytes, r1 = align_bytes (4096), r2 = &area, r3 = area_count (1) */
-    int32_t rc = fsys->set_direct_area(bytes, A7R3_PAGE_ALIGN_BYTES,
-                                       &area, 1U, &direct_va, &direct_len);
-    if (rc != 0 || direct_va == NULL || direct_len != bytes) {
+    /* Verified `libInfraMediaCommon.so @ 0xA0EC..0xA2FC` (`cmp.w r9, #0x8`):
+     * r0 = total_bytes, r1 = align_bytes (4096), r2 = areas, r3 = area_cnt (1..8) */
+    int32_t rc = fsys->set_direct_area(total_bytes, A7R3_PAGE_ALIGN_BYTES,
+                                       areas, area_cnt, &direct_va, &direct_len);
+    if (rc != 0 || direct_va == NULL || direct_len != total_bytes) {
         return -1;
     }
     int32_t nw = fsys->fsys_write(hndl, direct_va, direct_len);
@@ -1364,19 +1413,78 @@ static int32_t v310_write_phys_adma2(const A7R3InfraFsysSymtab *fsys,
     return nw;
 }
 
+static int32_t v310_write_phys_adma2(const A7R3InfraFsysSymtab *fsys,
+                                     void *hndl,
+                                     uint32_t phys_addr,
+                                     uint32_t bytes) {
+    if ((phys_addr & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
+        return -1;
+    }
+    A7R3FsysDirectArea area;
+    area.phys_addr = phys_addr;
+    area.size      = bytes;
+    return v310_write_phys_adma2_areas(fsys, hndl, &area, 1U, bytes);
+}
+
+/* Build 1..8 coalesced `A7R3FsysDirectArea` scatter-gather extents for `frame_cnt` (`<= 8`)
+ * ring frames (handling BOTH 4K vertical band crop AND ring wrap-around in ONE `Fsys_Write`!) */
+static int32_t v310_write_slots_adma2_sg(const A7R3InfraFsysSymtab *fsys,
+                                         void *hndl,
+                                         uint32_t ring_pa,
+                                         uint32_t ring_mask,
+                                         uint32_t hw_slot_bytes,
+                                         uint32_t slot_off_bytes,
+                                         uint32_t disk_frame_bytes,
+                                         uint32_t start_seq,
+                                         uint32_t frame_cnt) {
+    if (frame_cnt == 0U || frame_cnt > A7R3_MCMN_MAX_DIRECT_AREAS ||
+        (slot_off_bytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
+        (disk_frame_bytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
+        return -1;
+    }
+    A7R3FsysDirectArea areas[A7R3_MCMN_MAX_DIRECT_AREAS];
+    uint32_t area_cnt    = 0U;
+    uint32_t total_bytes = 0U;
+
+    for (uint32_t i = 0U; i < frame_cnt; ++i) {
+        uint32_t slot  = (start_seq + i) & ring_mask;
+        uint32_t slice = ring_pa + (slot * hw_slot_bytes) + slot_off_bytes;
+        if ((slice & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
+            return -1;
+        }
+        if (area_cnt > 0U &&
+            (areas[area_cnt - 1U].phys_addr + areas[area_cnt - 1U].size) == slice) {
+            areas[area_cnt - 1U].size += disk_frame_bytes;
+        } else {
+            areas[area_cnt].phys_addr = slice;
+            areas[area_cnt].size      = disk_frame_bytes;
+            area_cnt++;
+        }
+        total_bytes += disk_frame_bytes;
+    }
+    return v310_write_phys_adma2_areas(fsys, hndl, areas, area_cnt, total_bytes);
+}
+
 static void v310_fill_craw_hdr(A7R3CrawHeaderV1 *hdr,
                                const A7R3CrawPresetDesc *preset,
-                               uint32_t slot_bytes,
+                               uint32_t hw_slot_bytes,
                                const A7R3ClipCameraMeta *meta,
                                bool has_wav,
-                               uint32_t total_frames) {
+                               uint32_t total_frames,
+                               uint32_t seg_idx,
+                               uint32_t first_frame_idx) {
+    uint32_t disk_fbytes = 0U;
+    uint16_t raw_lines   = 0U;
+    uint16_t crop_y      = 0U;
+    a7r3_calc_preset_sg_crop(preset, hw_slot_bytes, NULL, &disk_fbytes, &raw_lines, &crop_y);
+
     v310_memzero(hdr, sizeof(*hdr));
     v310_memcpy(hdr->magic, "A7R3CRAW", 8U);
     hdr->version        = 1U;
     hdr->enc_type       = A7R3_CRAW_ENC_TYPE;
     hdr->width          = preset->out_w;
     hdr->height         = preset->out_h;
-    hdr->frame_bytes    = (slot_bytes != 0U) ? slot_bytes : preset->frame_bytes;
+    hdr->frame_bytes    = disk_fbytes;
     hdr->fps_num        = preset->fps_num;
     hdr->fps_den        = preset->fps_den;
     hdr->iso            = meta->iso;
@@ -1386,21 +1494,19 @@ static void v310_fill_craw_hdr(A7R3CrawHeaderV1 *hdr,
         hdr->black_level[i]  = meta->black_level[i];
         hdr->wb_rggb[i]      = meta->wb_rggb[i];
     }
-    hdr->white_level    = meta->white_level;
-    hdr->audio_rate_hz  = has_wav ? A7R3_AUDIO_SAMPLE_RATE : 0U;
-    hdr->audio_channels = has_wav ? A7R3_AUDIO_CHANNELS    : 0U;
-    hdr->audio_bits     = has_wav ? A7R3_AUDIO_BITS        : 0U;
-    hdr->total_frames   = total_frames;
+    hdr->white_level     = meta->white_level;
+    hdr->audio_rate_hz   = has_wav ? A7R3_AUDIO_SAMPLE_RATE : 0U;
+    hdr->audio_channels  = has_wav ? A7R3_AUDIO_CHANNELS    : 0U;
+    hdr->audio_bits      = has_wav ? A7R3_AUDIO_BITS        : 0U;
+    hdr->total_frames    = total_frames;
+    hdr->segment_index   = seg_idx;
+    hdr->first_frame_idx = first_frame_idx;
 
-    /* Populate v1.2 VSYNC slot-crop fields whenever slots carry full Port 5 sensor frames */
-    if (hdr->frame_bytes >= A7R3_HW_SLOT_BYTES(preset->sensor_w, preset->sensor_h) &&
-        hdr->frame_bytes > preset->frame_bytes) {
+    if (raw_lines > 0U && disk_fbytes > preset->frame_bytes) {
         hdr->pitch_bytes  = preset->sensor_w;
-        hdr->raw_lines    = preset->sensor_h;
+        hdr->raw_lines    = raw_lines;
         hdr->crop_x_px    = preset->lcut_px;
-        hdr->crop_y_lines = (uint16_t)(((preset->sensor_h > preset->out_h)
-                                            ? ((preset->sensor_h - preset->out_h) >> 1U)
-                                            : 0U) & ~1U);
+        hdr->crop_y_lines = crop_y;
     }
 }
 
@@ -1456,27 +1562,68 @@ static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
     return A7R3_OK;
 }
 
+static void v310_build_seg_craw_path(char *out, size_t cap,
+                                     const char *media_dir,
+                                     uint32_t clip_idx,
+                                     uint32_t seg_idx) {
+    size_t p = v310_append_str(out, cap, 0U, media_dir);
+    if (p > 0U && out[p - 1U] != '/') {
+        p = v310_append_str(out, cap, p, "/");
+    }
+    p = v310_append_str(out, cap, p, "MOV");
+    p = v310_append_u32_pad(out, cap, p, clip_idx, 5U);
+    if (seg_idx == 0U) {
+        (void)v310_append_str(out, cap, p, A7R3_CRAW_FILE_EXT);
+    } else {
+        /* Strict `8.3` spanned extension: `.C01` .. `.C99` (`fsys_CreatePathInfo` compliant!) */
+        p = v310_append_str(out, cap, p, ".C");
+        (void)v310_append_u32_pad(out, cap, p, seg_idx, 2U);
+    }
+}
+
+static bool v310_has_sd_free_reserve(const A7R3LinuxConsumer *cons) {
+    if (!cons->fsys.get_free_space || cons->media_dir[0] < 'A' ||
+        cons->media_dir[0] > 'Z' || cons->media_dir[1] != ':') {
+        return true;
+    }
+    _Alignas(8) uint32_t info[10];
+    v310_memzero(info, sizeof(info));
+    if (cons->fsys.get_free_space((int32_t)cons->media_dir[0], info) != 0) {
+        return true;
+    }
+    uint64_t free_b = ((uint64_t)info[1] << 32) | (uint64_t)info[0];
+    return (free_b == 0ULL) || (free_b >= A7R3_SD_MIN_FREE_RESERVE_BYTES);
+}
+
+static void v310_consumer_patch_and_close_craw_seg(A7R3LinuxConsumer *cons,
+                                                   const A7R3CrawPresetDesc *preset,
+                                                   uint32_t hw_slot_bytes) {
+    if (!cons->craw_hndl) {
+        return;
+    }
+    if (preset && cons->fsys.fsys_seek && cons->seg_written_frames > 0U) {
+        int64_t new_pos = 0;
+        v310_fill_craw_hdr(&cons->hdr_page, preset, hw_slot_bytes,
+                           &cons->cam_meta, (cons->wav_hndl != NULL),
+                           cons->seg_written_frames, cons->seg_index, cons->seg_first_frame);
+        if (cons->fsys.fsys_seek(cons->craw_hndl, 0, 0, &new_pos) == 0) {
+            (void)cons->fsys.fsys_write(cons->craw_hndl, &cons->hdr_page, A7R3_CRAW_HEADER_BYTES);
+        }
+    }
+    if (cons->fsys.fsys_flush) {
+        (void)cons->fsys.fsys_flush(cons->craw_hndl);
+    }
+    (void)cons->fsys.fsys_close(cons->craw_hndl);
+    cons->craw_hndl = NULL;
+}
+
 static void v310_consumer_patch_and_close_files(A7R3LinuxConsumer *cons) {
     A7R3CrawRingCtrl *ctrl = cons->shared_ctrl;
     const A7R3CrawPresetDesc *preset =
         ctrl ? a7r3_craw_get_preset((A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->preset_id)) : NULL;
-    const bool has_wav = (cons->wav_hndl != NULL);
+    uint32_t hw_slot = ctrl ? V310_LOAD_ACQ(&ctrl->frame_bytes) : 0U;
 
-    if (cons->craw_hndl) {
-        if (preset && cons->fsys.fsys_seek && V310_LOAD_ACQ(&ctrl->written_frames) > 0U) {
-            int64_t new_pos = 0;
-            v310_fill_craw_hdr(&cons->hdr_page, preset, V310_LOAD_ACQ(&ctrl->frame_bytes),
-                               &cons->cam_meta, has_wav, V310_LOAD_ACQ(&ctrl->written_frames));
-            if (cons->fsys.fsys_seek(cons->craw_hndl, 0, 0, &new_pos) == 0) {
-                (void)cons->fsys.fsys_write(cons->craw_hndl, &cons->hdr_page, A7R3_CRAW_HEADER_BYTES);
-            }
-        }
-        if (cons->fsys.fsys_flush) {
-            (void)cons->fsys.fsys_flush(cons->craw_hndl);
-        }
-        (void)cons->fsys.fsys_close(cons->craw_hndl);
-        cons->craw_hndl = NULL;
-    }
+    v310_consumer_patch_and_close_craw_seg(cons, preset, hw_slot);
 
     if (cons->wav_hndl) {
         if (cons->fsys.fsys_seek) {
@@ -1493,6 +1640,39 @@ static void v310_consumer_patch_and_close_files(A7R3LinuxConsumer *cons) {
         (void)cons->fsys.fsys_close(cons->wav_hndl);
         cons->wav_hndl = NULL;
     }
+}
+
+static A7R3Status v310_consumer_rollover_segment(A7R3LinuxConsumer *cons,
+                                                 const A7R3CrawPresetDesc *preset,
+                                                 uint32_t hw_slot_bytes) {
+    A7R3CrawRingCtrl *ctrl = cons->shared_ctrl;
+    v310_consumer_patch_and_close_craw_seg(cons, preset, hw_slot_bytes);
+
+    uint32_t next_seg   = cons->seg_index + 1U;
+    uint32_t next_first = V310_LOAD_ACQ(&ctrl->written_frames);
+    uint32_t clip_idx   = V310_LOAD_ACQ(&ctrl->clip_index);
+
+    v310_build_seg_craw_path(cons->craw_path, sizeof(cons->craw_path),
+                             cons->media_dir, clip_idx, next_seg);
+    if (cons->fsys.fsys_open(cons->craw_path, &cons->craw_hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW) != 0 ||
+        !cons->craw_hndl) {
+        cons->craw_hndl = NULL;
+        return A7R3_ERR_IO_OPEN;
+    }
+    cons->seg_index          = next_seg;
+    cons->seg_first_frame    = next_first;
+    cons->seg_written_frames = 0U;
+
+    v310_fill_craw_hdr(&cons->hdr_page, preset, hw_slot_bytes,
+                       &cons->cam_meta, (cons->wav_hndl != NULL),
+                       0U, next_seg, next_first);
+    if (cons->fsys.fsys_write(cons->craw_hndl, &cons->hdr_page, A7R3_CRAW_HEADER_BYTES) !=
+        (int32_t)A7R3_CRAW_HEADER_BYTES) {
+        (void)cons->fsys.fsys_close(cons->craw_hndl);
+        cons->craw_hndl = NULL;
+        return A7R3_ERR_IO_WRITE;
+    }
+    return A7R3_OK;
 }
 
 static bool v310_starts_with(const char *s, const char *pfx) {
@@ -1628,6 +1808,12 @@ A7R3Status a7r3_linux_consumer_attach_lpcm(A7R3LinuxConsumer *cons,
     return A7R3_OK;
 }
 
+void a7r3_linux_consumer_set_spanning(A7R3LinuxConsumer *cons, bool enable) {
+    if (cons) {
+        cons->enable_spanning = enable;
+    }
+}
+
 A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
                                          const A7R3ClipCameraMeta *meta) {
     if (!cons || !cons->shared_ctrl) {
@@ -1689,13 +1875,11 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     }
 
     uint32_t next_clip = V310_LOAD_ACQ(&ctrl->clip_index) + 1U;
-    size_t p = v310_append_str(cons->craw_path, sizeof(cons->craw_path), 0U, cons->media_dir);
-    if (p > 0U && cons->craw_path[p - 1U] != '/') {
-        p = v310_append_str(cons->craw_path, sizeof(cons->craw_path), p, "/");
-    }
-    p = v310_append_str(cons->craw_path, sizeof(cons->craw_path), p, "MOV");
-    p = v310_append_u32_pad(cons->craw_path, sizeof(cons->craw_path), p, next_clip, 5U);
-    (void)v310_append_str(cons->craw_path, sizeof(cons->craw_path), p, A7R3_CRAW_FILE_EXT);
+    cons->seg_index          = 0U;
+    cons->seg_first_frame    = 0U;
+    cons->seg_written_frames = 0U;
+    v310_build_seg_craw_path(cons->craw_path, sizeof(cons->craw_path),
+                             cons->media_dir, next_clip, 0U);
 
     size_t pw = v310_append_str(cons->wav_path, sizeof(cons->wav_path), 0U, cons->media_dir);
     if (pw > 0U && cons->wav_path[pw - 1U] != '/') {
@@ -1720,7 +1904,7 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         return A7R3_ERR_IO_OPEN;
     }
 
-    v310_fill_craw_hdr(&cons->hdr_page, preset, fbytes, &cons->cam_meta, want_wav, 0U);
+    v310_fill_craw_hdr(&cons->hdr_page, preset, fbytes, &cons->cam_meta, want_wav, 0U, 0U, 0U);
     if (cons->fsys.fsys_write(cons->craw_hndl, &cons->hdr_page, A7R3_CRAW_HEADER_BYTES) !=
         (int32_t)A7R3_CRAW_HEADER_BYTES) {
         (void)cons->fsys.fsys_close(cons->craw_hndl);
@@ -1793,15 +1977,19 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
     const uint32_t fbytes    = V310_LOAD_ACQ(&ctrl->frame_bytes);
     const uint32_t ring_pa   = V310_LOAD_ACQ(&ctrl->ring_phys_base);
     const uint32_t batch_n   = A7R3_CRAW_BATCH_FRAMES;
-    if (ring_pa == 0U || ring_n < A7R3_CRAW_RING_FRAMES_MIN ||
+    const A7R3CrawPresetDesc *preset =
+        a7r3_craw_get_preset((A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->preset_id));
+    if (!preset || ring_pa == 0U || ring_n < A7R3_CRAW_RING_FRAMES_MIN ||
         ring_n > A7R3_CRAW_RING_FRAMES_MAX || (ring_n & ring_mask) != 0U ||
         fbytes == 0U || fbytes > 0x01000000UL ||
         (fbytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
         ring_pa > (0xFFFFFFFFUL - (ring_n * fbytes))) {
         return A7R3_ERR_BAD_STATE;
     }
-    const uint32_t batch_sz  = fbytes * batch_n;
-    const uint32_t max_f     = V310_LOAD_ACQ(&ctrl->safe_max_frames);
+    uint32_t slot_off    = 0U;
+    uint32_t disk_fbytes = fbytes;
+    a7r3_calc_preset_sg_crop(preset, fbytes, &slot_off, &disk_fbytes, NULL, NULL);
+    const uint32_t max_f = V310_LOAD_ACQ(&ctrl->safe_max_frames);
 
     uint32_t w = V310_LOAD_ACQ(&ctrl->write_seq);
     uint32_t r = V310_LOAD_ACQ(&ctrl->read_seq);
@@ -1817,20 +2005,37 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
 
     while ((w - r) >= batch_n) {
         uint32_t cur_wf = V310_LOAD_ACQ(&ctrl->written_frames);
-        if (max_f > 0U && (cur_wf + batch_n) > max_f) {
-            V310_STORE_REL(&ctrl->auto_stopped_max, 1U);
-            V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
-            if (out_flushed) *out_flushed = flushed;
-            return A7R3_ERR_CLIP_LIMIT;
+        uint32_t chunk_n = batch_n;
+
+        if (max_f > 0U && (cons->seg_written_frames + chunk_n) > max_f) {
+            if (!cons->enable_spanning ||
+                (cons->seg_index + 1U) >= A7R3_MAX_SPANNED_SEGMENTS ||
+                !v310_has_sd_free_reserve(cons)) {
+                V310_STORE_REL(&ctrl->auto_stopped_max, 1U);
+                V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+                if (out_flushed) *out_flushed = flushed;
+                return A7R3_ERR_CLIP_LIMIT;
+            }
+            /* Seamless `.CRW -> .C01..C99` rollover: fill active segment to exact `max_f` first! */
+            if (cons->seg_written_frames < max_f) {
+                chunk_n = max_f - cons->seg_written_frames;
+            } else {
+                A7R3Status rrc = v310_consumer_rollover_segment(cons, preset, fbytes);
+                if (rrc != A7R3_OK) {
+                    V310_STORE_REL(&ctrl->io_error_count, V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
+                    V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+                    v310_consumer_patch_and_close_files(cons);
+                    V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
+                    return rrc;
+                }
+                continue;
+            }
         }
 
-        uint32_t slot = r & ring_mask;
-        if (slot + batch_n > ring_n) {
-            return A7R3_ERR_ALIGNMENT;
-        }
-        uint32_t batch_pa = ring_pa + (slot * fbytes);
-        if (v310_write_phys_adma2(&cons->fsys, cons->craw_hndl, batch_pa, batch_sz) !=
-            (int32_t)batch_sz) {
+        uint32_t exp_bytes = chunk_n * disk_fbytes;
+        if (v310_write_slots_adma2_sg(&cons->fsys, cons->craw_hndl,
+                                      ring_pa, ring_mask, fbytes,
+                                      slot_off, disk_fbytes, r, chunk_n) != (int32_t)exp_bytes) {
             /* Mid-clip SD fault salvage: patch recorded frame count & close cleanly! */
             V310_STORE_REL(&ctrl->io_error_count, V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
             V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
@@ -1839,10 +2044,25 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
             return A7R3_ERR_IO_WRITE;
         }
 
-        r += batch_n;
-        flushed += batch_n;
+        r += chunk_n;
+        flushed += chunk_n;
+        cons->seg_written_frames += chunk_n;
         V310_STORE_REL(&ctrl->read_seq, r);
-        V310_STORE_REL(&ctrl->written_frames, cur_wf + batch_n);
+        V310_STORE_REL(&ctrl->written_frames, cur_wf + chunk_n);
+
+        /* If active segment just hit exact `max_f` and spanning is enabled, roll immediately! */
+        if (max_f > 0U && cons->seg_written_frames >= max_f && cons->enable_spanning &&
+            (cons->seg_index + 1U) < A7R3_MAX_SPANNED_SEGMENTS &&
+            v310_has_sd_free_reserve(cons)) {
+            A7R3Status rrc = v310_consumer_rollover_segment(cons, preset, fbytes);
+            if (rrc != A7R3_OK) {
+                V310_STORE_REL(&ctrl->io_error_count, V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
+                V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+                v310_consumer_patch_and_close_files(cons);
+                V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
+                return rrc;
+            }
+        }
 
         w = V310_LOAD_ACQ(&ctrl->write_seq);
         if ((w - r) > ring_n) {
@@ -1901,36 +2121,44 @@ A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons) {
         V310_STORE_REL(&ctrl->dropped_frames, V310_LOAD_ACQ(&ctrl->dropped_frames) + drop);
         rem = ring_n;
     }
+    const A7R3CrawPresetDesc *preset =
+        a7r3_craw_get_preset((A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->preset_id));
+    uint32_t slot_off    = 0U;
+    uint32_t disk_fbytes = fbytes;
+    a7r3_calc_preset_sg_crop(preset, fbytes, &slot_off, &disk_fbytes, NULL, NULL);
+
     uint32_t wf = V310_LOAD_ACQ(&ctrl->written_frames);
-    if (max_f > 0U && (wf + rem) > max_f) {
-        rem = (max_f > wf) ? (max_f - wf) : 0U;
+    if (max_f > 0U && (cons->seg_written_frames + rem) > max_f && !cons->enable_spanning) {
+        rem = (max_f > cons->seg_written_frames) ? (max_f - cons->seg_written_frames) : 0U;
     }
 
     bool tail_io_err = false;
-    if (rem > 0U && ring_pa != 0U) {
-        uint32_t slot    = r & ring_mask;
-        uint32_t first_n = (slot + rem <= ring_n) ? rem : (ring_n - slot);
-        if (v310_write_phys_adma2(&cons->fsys, cons->craw_hndl,
-                                  ring_pa + (slot * fbytes), first_n * fbytes) ==
-            (int32_t)(first_n * fbytes)) {
-            wf += first_n;
-            uint32_t done_n = first_n;
-            if (rem > first_n) {
-                uint32_t wrap_n = rem - first_n;
-                if (v310_write_phys_adma2(&cons->fsys, cons->craw_hndl,
-                                          ring_pa, wrap_n * fbytes) ==
-                    (int32_t)(wrap_n * fbytes)) {
-                    wf     += wrap_n;
-                    done_n += wrap_n;
-                } else {
-                    tail_io_err = true;
-                }
+    while (rem > 0U && ring_pa != 0U) {
+        uint32_t chunk_n = (rem > A7R3_MCMN_MAX_DIRECT_AREAS) ? A7R3_MCMN_MAX_DIRECT_AREAS : rem;
+        if (max_f > 0U && cons->enable_spanning && (cons->seg_written_frames + chunk_n) > max_f) {
+            if (cons->seg_written_frames < max_f) {
+                chunk_n = max_f - cons->seg_written_frames;
+            } else if ((cons->seg_index + 1U) < A7R3_MAX_SPANNED_SEGMENTS &&
+                       v310_has_sd_free_reserve(cons) &&
+                       v310_consumer_rollover_segment(cons, preset, fbytes) == A7R3_OK) {
+                continue;
+            } else {
+                break;
             }
-            V310_STORE_REL(&ctrl->written_frames, wf);
-            V310_STORE_REL(&ctrl->read_seq, r + done_n);
-        } else {
-            tail_io_err = true;
         }
+        uint32_t exp_bytes = chunk_n * disk_fbytes;
+        if (v310_write_slots_adma2_sg(&cons->fsys, cons->craw_hndl,
+                                      ring_pa, ring_mask, fbytes,
+                                      slot_off, disk_fbytes, r, chunk_n) != (int32_t)exp_bytes) {
+            tail_io_err = true;
+            break;
+        }
+        r   += chunk_n;
+        wf  += chunk_n;
+        rem -= chunk_n;
+        cons->seg_written_frames += chunk_n;
+        V310_STORE_REL(&ctrl->written_frames, wf);
+        V310_STORE_REL(&ctrl->read_seq, r);
     }
 
     if (v310_consumer_drain_lpcm(cons) != A7R3_OK) {
