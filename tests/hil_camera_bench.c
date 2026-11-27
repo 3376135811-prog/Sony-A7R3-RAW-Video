@@ -3700,6 +3700,110 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 29: Staged O_SYNC LPCM, wrapped WAV partial salvage & boot/DMM idempotency\n");
 
+    /* --- Test 30: Pre-open REC cancel unlock, Stage-3 stalled stop timeout & non-pow2 ring fallback --- */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const A7R3InfraFsysSymtab fsys_t30 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+
+        const uint32_t kPool160M_30  = 160U * 1024U * 1024U;
+        uint8_t *backing30           = (uint8_t *)calloc(1U, kPool160M_30);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_30;
+        g_mock_liro.pool_backing     = backing30;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_30;
+        g_mock_fsys.ddr1_backing     = backing30;
+
+        A7R3R3V310TargetCtx ctx30;
+        memset(&ctx30, 0, sizeof(ctx30));
+        (void)a7r3_liro_producer_bind_symtab(&ctx30, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx30, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index = 30U;
+
+        A7R3Tab7Addon addon30;
+        (void)a7r3_tab7_addon_init(&addon30, &g_a7r3_shared_ring_ctrl, &fsys_t30, NULL, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_tab7_set_value(&addon30, A7R3_TAB7_PROC_RING_FRAMES, 1 /* 32f */);
+
+        /* 30.1: Cancel REC AFTER `LIRO` enters `RUNNING`, BEFORE `worker_step` opens SD files (`clip_open == 0`) */
+        if (a7r3_tab7_on_movie_rec_button(&addon30, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 30.1 initial REC start failed!\n");
+            return 1;
+        }
+        a7r3_liro_producer_tick(&ctx30, &g_a7r3_shared_ring_ctrl); /* LIRO enters RUNNING + DMM allocated */
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_RUNNING || addon30.clip_open != 0U) {
+            fprintf(stderr, "FAIL: Test 30.1 expected RUNNING with clip_open=0!\n");
+            return 1;
+        }
+        if (a7r3_tab7_on_movie_rec_button(&addon30, NULL) != A7R3_OK ||
+            addon30.rec_requested != 0U ||
+            g_a7r3_shared_ring_ctrl.host_cmd != (uint32_t)A7R3_CMD_STOP_REC) {
+            fprintf(stderr, "FAIL: Test 30.1 pre-open REC cancel did not clear rec_requested!\n");
+            return 1;
+        }
+        /* Consumer steps while STOPPING & LIRO ticks back to ARMED + frees DMM */
+        a7r3_liro_producer_tick(&ctx30, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_addon_worker_step(&addon30, NULL);
+        a7r3_liro_producer_tick(&ctx30, &g_a7r3_shared_ring_ctrl);
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_ARMED ||
+            ctx30.dmm_allocated ||
+            addon30.rec_requested != 0U ||
+            a7r3_tab7_is_grayout(&addon30, A7R3_TAB7_PROC_PRESET) != 0) {
+            fprintf(stderr, "FAIL: Test 30.1 menu remained locked or DMM leaked after pre-open cancel!\n");
+            return 1;
+        }
+
+        /* 30.2: `Stage 3` with unresponsive `LIRO` (`ARMED`, no tick) returns cleanly with `rec_requested == 0` */
+        A7R3BringupStageReport rep30;
+        A7R3Status st30_2 = a7r3_bringup_stage3_short_clip(&addon30, 8U, 20U, &rep30);
+        if (st30_2 != A7R3_ERR_IO_WRITE || addon30.rec_requested != 0U ||
+            addon30.clip_open != 0U || a7r3_tab7_is_grayout(&addon30, A7R3_TAB7_PROC_PRESET) != 0) {
+            fprintf(stderr, "FAIL: Test 30.2 stalled Stage 3 left stale lock (st=%d req=%u)!\n",
+                    (int)st30_2, addon30.rec_requested);
+            return 1;
+        }
+
+        /* 30.3: Non-power-of-two `preferred_ring_frames = 24` in `a7r3_craw_recorder` falls back cleanly */
+        SimAstraHw hw30;
+        memset(&hw30, 0, sizeof(hw30));
+        hw30.lpcm_ring_bytes = 16384U;
+        hw30.lpcm_ring       = (uint8_t *)calloc(1U, hw30.lpcm_ring_bytes);
+        A7R3PlatformOps ops30;
+        bind_sim_ops(&ops30, &hw30);
+
+        A7R3CrawRecorder rec30;
+        (void)a7r3_craw_recorder_init(&rec30, &ops30, tmp_dir);
+        (void)a7r3_menu_set_enabled(&rec30, true);
+        rec30.preferred_ring_frames = 24U; /* Corrupt non-pow2 direct struct write */
+        rec30.ctrl.clip_index       = 30U;
+        if (a7r3_craw_on_rec_start(&rec30, NULL) != A7R3_OK ||
+            (rec30.ctrl.ring_frames != 64U && rec30.ctrl.ring_frames != 32U && rec30.ctrl.ring_frames != 16U) ||
+            a7r3_craw_on_rec_stop(&rec30) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 30.3 non-pow2 preferred_ring_frames did not fall back (rf=%u)!\n",
+                    rec30.ctrl.ring_frames);
+            return 1;
+        }
+        unlink(rec30.craw_path);
+        free(hw30.lpcm_ring);
+        free(backing30);
+    }
+    printf("  [PASS] Test 30: Pre-open REC cancel unlock, stalled Stage-3 timeout & non-pow2 ring fallback\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 18; ++ci) {

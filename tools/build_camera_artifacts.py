@@ -1255,7 +1255,7 @@ def check_zero_forbidden_insns(objdump: str, binary_paths: list[Path]) -> None:
                 mnem = parts[2].split()[0].lower()
                 if any(mnem.startswith(f) for f in forbidden):
                     raise AssertionError(f"Forbidden instruction '{mnem}' in {bpath}: {line}")
-                if bpath.suffix == ".so" and mnem.startswith(("ldrd", "strd")) and "sp" not in line.lower():
+                if bpath.suffix == ".so" and mnem.startswith(("ldrd", "strd")) and "[sp" not in parts[2].lower():
                     raise AssertionError(f"Forbidden non-stack LDRD/STRD in {bpath}: {line}")
                 if cur_fn is not None:
                     m_bl = re.search(r"\b(?:bl|b\.w)\s+0x[0-9a-f]+\s+<([^+>]+)>", line)

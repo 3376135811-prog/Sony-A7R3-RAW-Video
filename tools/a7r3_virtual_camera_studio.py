@@ -189,6 +189,7 @@ class CameraStudioEngine:
             "last_wav_path": t.last_wav_path.decode("utf-8", errors="replace"),
             "scene_name": t.scene_name.decode("utf-8", errors="replace"),
             "scene_version": self.scene_version,
+            "wav_sync": self.wav_sync,
             "out_dir": str(self.out_dir),
             "last_cinemadng_path": self.last_cinemadng_path,
             "last_unpack_summary": self.last_unpack_summary,
@@ -366,6 +367,7 @@ def run_self_test(donor_arw: Path = None) -> int:
         assert len(bmp) > 10000 and bmp[:2] == b"BM", "Invalid preview BMP"
         tel0 = eng.get_telemetry_dict()
         assert tel0["osd_line"].startswith("cRAW "), f"Unexpected OSD: {tel0['osd_line']}"
+        assert tel0["wav_sync"] == 1, f"Expected initial wav_sync=1: {tel0}"
 
         # Record 16 frames on V90 speed (zero drops) + verify mid-recording ARW hot-swap is rejected!
         assert eng.rec_toggle() == 0
@@ -390,6 +392,7 @@ def run_self_test(donor_arw: Path = None) -> int:
             eng.step_once()
         assert eng.rec_toggle() == 0
         tel_nowav = eng.get_telemetry_dict()
+        assert tel_nowav["wav_sync"] == 0, f"Expected telemetry wav_sync=0: {tel_nowav}"
         assert tel_nowav["last_wav_path"] == "" and tel_nowav["wav_samples"] == 0, (
             f"Expected wav_sync=0 to suppress WAV creation: {tel_nowav}"
         )

@@ -647,7 +647,9 @@ A7R3Status a7r3_craw_on_rec_start(A7R3CrawRecorder *rec, const A7R3ClipCameraMet
     /* 1. Allocate 4KB-aligned uncached ring buffer from DmmMemPool 0x02B4 with
      *    automatic graceful step-down (64 -> 32 -> 16 frames) for 242 MiB DDR1 :uc! */
     uint32_t try_frames = (rec->preferred_ring_frames >= A7R3_CRAW_RING_FRAMES_MIN &&
-                           rec->preferred_ring_frames <= A7R3_CRAW_RING_FRAMES_MAX)
+                           rec->preferred_ring_frames <= A7R3_CRAW_RING_FRAMES_MAX &&
+                           (rec->preferred_ring_frames & (rec->preferred_ring_frames - 1U)) == 0U &&
+                           (rec->preferred_ring_frames % A7R3_CRAW_BATCH_FRAMES) == 0U)
                               ? rec->preferred_ring_frames
                               : A7R3_CRAW_RING_FRAMES_DEFAULT;
     uint32_t phys       = 0U;
