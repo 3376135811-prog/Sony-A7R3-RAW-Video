@@ -1,11 +1,14 @@
-# 索尼 α7R III 零刷机（纯内存）`2.6K 12-bit RAW` 音画同步视频方案与开发套件
+# 索尼 α7R III 纯内存（`Pure-RAM`）`2.6K 12-bit RAW` 音画同步视频研发套件
 
-**[English Documentation -> README_EN.md](README_EN.md)**
+**[English Documentation -> README_EN.md](README_EN.md)** · **[免责声明 / Disclaimer -> DISCLAIMER.md](DISCLAIMER.md)**
 
-> **三句话看懂本项目（二期完整版）**：
-> 1. **做什么？** 绕过索尼 A7R3 原厂锁死的 8-bit 视频处理器，直接将传感器原始 **2.6K 12-bit 压缩 RAW 视频（`2656×1536` 全画幅宽、`97.81 MB/s`）+ `48kHz` 立体声同步录音** 写入普通 UHS-II V60/V90 SD 卡，同时保留屏幕取景与眼控自动对焦。
-> 2. **安全吗？（和刷机破解有什么区别？）** **100% 零刷机、零变砖风险**。利用我们新发现的单内核共享内存机制，所有功能仅在相机运行内存中临时加载，不改写任何机身闪存——**关机拔一下电池，100% 恢复原厂出厂状态**。
-> 3. **现在能体验什么？** 仓库内已附带 **1:1 可交互《A7R3 2.6K RAW 虚拟相机桌面工作台》**、**零外部依赖机内 C11 核心录制引擎 + `v3.10` 真机硬件绑定层与链接脚本**、**全套 9 份芯片级逆向报告** 与 **`100+ fps` 极速达芬奇转换工具**——一行命令即可在电脑浏览器里操控相机菜单、观察 64 槽环形 DMA 动画并一键录出达芬奇 `.cinemadng` 有声视频！
+> [!CAUTION]
+> **研究进度与硬件风险声明（使用前必读）**：本项目目前已完成主机 C11 仿真（`Test 1..33` + ASan/UBSan/TSan）、裸机 ARMv7 产物静态审计，以及在 **macOS 与 QEMU ARMv7 Linux（`armv7l`）** 上的原生双进程 Stage 2 协议环回与 `dlopen` 宿主验证；**尚未在物理索尼 A7R3（ILCE-7RM3 v3.10）真机上实测运行**，也不包含任何越狱漏洞利用、Service Mode 绕过或进程注入工具。**切勿在日常主力机上测试未验证的底层硬件写入代码**，详情请见 **[DISCLAIMER.md](DISCLAIMER.md)**。
+
+> **三句话看懂本项目（二期开发套件）**：
+> 1. **做什么？** 基于对 A7R3 (`v3.10`) 固件与传感器的逆向分析，设计并离线验证了一套通过传感器原始 **2.6K 12-bit 压缩 RAW 视频（`2656×1536` 全画幅宽、`97.81 MB/s`）+ `48kHz` 立体声同步录音** 写入 UHS-II V60/V90 SD 卡的 Clean-Room 架构与 C11 引擎，同时保持实时取景与自动对焦通道不受干扰的蓝图设计。
+> 2. **为什么采用纯内存路线？** 设计严格限制在运行内存（`/tmp_bt` 与预留空间假设）与 SD 卡内，**不改写任何 `/dev/nflash*`、`/etc`、`/usr` 闪存分区且零 `.text` 代码补丁**，期望断电拔电池后即可清空易失状态；但在真机核实 LIRO 内存归属与平台加载接口前，仍须严格在备用机验证恢复路径。
+> 3. **你现在就能直接运行和体验什么？** 仓库内置 **1:1 可交互《A7R3 2.6K RAW 虚拟相机桌面工作台》**、**`100+ fps` 批量 CinemaDNG 无损解包与 SD 卡巡检工具**、**主机 C11 硬件在环（HIL）仿真测试台**、**ARMv7 Linux QEMU 自动化测试套件** 与 **全套 9 份逆向工程报告**——一行命令即可在电脑上用你自己的 `.ARW` 照片模拟录制并导出达芬奇 `.cinemadng` 有声视频！
 
 ---
 
@@ -115,24 +118,29 @@ sequenceDiagram
 python3 tools/a7r3_virtual_camera_studio.py
 # 启动后浏览器打开 http://127.0.0.1:8773 ，点击相机右上角红色 MOVIE 键即可录制并一键导出达芬奇 .cinemadng！
 
-# 方式 A：一行命令编译全套 C11 仿真台 + 直接链接产出机内裸机 .bin / 纯内存 .so + 固件交叉校验
+# 方式 A：一行命令编译全套 C11 仿真台 + 双进程 Stage 2 环回 + 离线 dlopen 宿主 + ARMv7 产物审计
 make all test
 # 产物输出于 build/：
-#   - build/a7r3_liro_cave_v310.bin (31.8 KiB, LIRO VMA 0x647EC000 / PA 0x047EC000 驻留镜像)
-#   - build/a7r3_craw_tab7_ram.so   (45.1 KiB, im.elf /tmp_bt 纯内存模块, DT_RELCOUNT=0, 零 NEON)
+#   - build/a7r3_liro_cave_v310.bin (36,296 B / 36,864 B RAM, LIRO VMA 0x647EC000 / PA 0x047EC000)
+#   - build/a7r3_craw_tab7_ram.so   (59,116 B, 94 exports, DT_RELCOUNT=0, 零 NEON)
 ./build/hil_camera_bench \
   --donor-arw /path/to/your/DSC00001.ARW \
   --out-dir ./hil_out --frames 24
 
-# （或者方式 B：纯命令行快速模拟切片）
+# 方式 B：在 QEMU 32 位 ARMv7 Linux (Alpine armv7l + GCC 14.2) 中原生编译跑测（需先安装 qemu）
+make qemu-arm-test
+
+# （或者方式 C：纯命令行快速模拟切片、巡检 SD 卡片段并可断点续传批量导出 .cinemadng）
 python3 tools/a7r3_26k_craw_unpacker.py simulate \
   --donor-arw /path/to/your/DSC00001.ARW \
   --output ./hil_out/MOV00001.CRW
 
-# 2. 约 0.23 秒极速解包为达芬奇 .cinemadng 14-bit 线性视频包，并自动塞入同步音轨 MOV00001.wav
+# 2. 巡检 SD 卡目录与单/全量导出为达芬奇 .cinemadng 14-bit 线性视频包（自动塞入同步音轨 MOV00001.wav）
+python3 tools/a7r3_26k_craw_unpacker.py inspect --input ./hil_out
 python3 tools/a7r3_26k_craw_unpacker.py unpack \
   --input ./hil_out/MOV00001.CRW \
   --output-dir ./MOV00001.cinemadng
+python3 tools/a7r3_26k_craw_unpacker.py batch --input ./hil_out --output-root ./cinemadng_out
 ```
 
 **DaVinci Resolve 导入与调色技巧**：
@@ -149,11 +157,11 @@ python3 tools/a7r3_26k_craw_unpacker.py unpack \
 | [`tools/a7r3_virtual_camera_studio.py`](tools/a7r3_virtual_camera_studio.py) & [`src/a7r3_studio_bridge.c`](src/a7r3_studio_bridge.c) | **1:1 索尼 α7R III 可视化虚拟相机工作台**：支持机背 `MENU`/`Tab 7` 操控、`.ARW` 实时彩色冲印取景、`DDR1` 64 槽环形 DMA 透视、SD 慢卡掉速压测滑块与一键达芬奇合包 |
 | [`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) | **机内 C11 录制器核心引擎源码**：零标准库与零 `libgcc` 依赖（`-ffreestanding`），实现 `CamRdc` 四档 4KB 对齐裁切、`64/32` 帧无锁零折断 SPSC 消费、掉帧保护与 `48kHz .WAV` 循环池落盘 |
 | [`src/a7r3_platform_r3_v310.c`](src/a7r3_platform_r3_v310.c) & [`linker/a7r3_liro_cave.ld`](linker/a7r3_liro_cave.ld) | **`ILCE-7RM3 v3.10` 真机双域安全绑定层与页对齐链接脚本**：严格隔离 `LIRO` 内核生产者（单入口 `a7r3_liro_producer_tick`、非阻塞 `DmmAlloc`、`Fail-Closed` 停机隔离 `QUARANTINED`、休眠 `INACT` 复位）与 `im.elf` 用户态消费者（动态 `'A:'..'Z:'` `Fsys_GetDriveLetter` 探测 + `8.3` `MOVxxxxx.CRW` 物理零拷贝 `ADMA2` 直写 + `/tmp` 闪存禁写保护），锁死 `PA 0x047EC000`（`RingCtrl @ PA 0x047EC040`） |
-| [`src/a7r3_tab7_addon.c`](src/a7r3_tab7_addon.c), [`include/a7r3_tab7_addon.h`](include/a7r3_tab7_addon.h), [`tools/build_camera_artifacts.py`](tools/build_camera_artifacts.py) & [`tools/verify_v310_firmware.py`](tools/verify_v310_firmware.py) | **原生菜单第 7 大类第 2 页 (`0x7F07..0x7F0A` `A7R3Tab7ItemSpec`) 纯内存宿主模块、免外部链接器 ARMv7 ELF32 确定性构建器、`Stage 0–Stage 3` 分级自检与 `v3.10` 固件只读交叉校验器**：直接产出 `a7r3_liro_cave_v310.bin`（默认挂载 `ProcMsgSendYcPin::Execute` `0x6467B0D8 -> 0x63BFE933` 并带原指针熔断校验）与 `a7r3_craw_tab7_ram.so`（连续重定位表、`DT_RELCOUNT = 0`、零 `TEXTREL`、`/tmp_bt/craw_arm` 安全门控） |
+| [`src/a7r3_tab7_addon.c`](src/a7r3_tab7_addon.c), [`include/a7r3_tab7_addon.h`](include/a7r3_tab7_addon.h), [`tools/build_camera_artifacts.py`](tools/build_camera_artifacts.py) & [`tools/verify_v310_firmware.py`](tools/verify_v310_firmware.py) | **原生菜单第 7 大类独立 Page 3（`A7R3_TAB7_CRAW_PAGE_INDEX = 3`，`proc_id 0x7F07..0x7F0A` `A7R3Tab7ItemSpec`，保留既有第 2 页菜单便于单一 `.so` 合编）纯内存宿主模块、免外部链接器 ARMv7 ELF32 确定性构建器、`Stage 0–Stage 3` 分级自检与 `v3.10` 固件只读交叉校验器**：直接产出 `a7r3_liro_cave_v310.bin`（`36,296 B`，默认挂载 `ProcMsgSendYcPin::Execute` `0x6467B0D8 -> 0x63BFE933` 并带原指针熔断校验）与 `a7r3_craw_tab7_ram.so`（`59,116 B`，`94` 导出符号，连续重定位表、`DT_RELCOUNT = 0`、零 `TEXTREL`、`/tmp_bt/craw_arm` 安全门控） |
 | [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h) & [`include/a7r3_platform_r3_v310.h`](include/a7r3_platform_r3_v310.h) | **平台抽象层 (`A7R3PlatformOps`)、逐指令核实的真机 AAPCS 函数指针表与原生第 7 菜单页 (`Tab 7`) 控制 API** |
 | [`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h) | **跨端共享 C11 硬件协议头文件**：含 `v3.10` 全部核实地址、`A7R3CrawHeaderV1` (4096B)、`A7R3WavHeader44` (44B) 与 128B 双缓存行隔离控制块 (`PA 0x047EC040`) |
-| [`tests/hil_camera_bench.c`](tests/hil_camera_bench.c) & [`Makefile`](Makefile) | **硬件中断级仿真测试台（HIL Simulator）**：在 Mac/Linux 内存模拟 `CamAif` 3D DMA、`0x0f` 帧中断、`ProISP` 音频环回绕、`ADMA2` 4KB 对齐强校验与零 `__aeabi_` 裸机编译检查 |
-| [`tools/a7r3_26k_craw_unpacker.py`](tools/a7r3_26k_craw_unpacker.py) | **`100+ fps` 原生 C 加速转换套件**：支持 `A7R3CRAW` 流模拟、`48kHz WAV` 生成校验与达芬奇 `.cinemadng` 自动音画合包 |
+| [`tests/hil_camera_bench.c`](tests/hil_camera_bench.c), [`tests/stage2_shm_loopback.c`](tests/stage2_shm_loopback.c), [`tests/offline_tab7_host.c`](tests/offline_tab7_host.c), [`tools/run_qemu_arm_tests.py`](tools/run_qemu_arm_tests.py) & [`Makefile`](Makefile) | **全链路离线与 ARMv7 Linux 仿真测试套件**：包含主机 HIL `Test 1..33`、跨进程共享内存 Stage 2 协议环回（正常/旧包/错包/对端退出超时退回/重入）、离线 `dlopen` Page 3 宿主与安全退场验证，以及 macOS **QEMU ARMv7 Linux (`armv7l`, GCC 14.2.0)** 一键自动编译跑测脚本 |
+| [`tools/a7r3_26k_craw_unpacker.py`](tools/a7r3_26k_craw_unpacker.py) | **`100+ fps` 原生 C 加速转换与巡检套件**：支持 `simulate`、`inspect` SD 卡扫描、`unpack` 及支持跨段 `.C01..C99` 断点续传与断电残段抢救的 `batch` 批量 `.cinemadng` 导出 |
 
 ### 二期核心工程蓝图（Pure-RAM cRAW、跨核桥、音画同步与真机 ABI 闭环）
 | 报告路径 | 核心内容 |
@@ -174,11 +182,21 @@ python3 tools/a7r3_26k_craw_unpacker.py unpack \
 
 ---
 
-## 六、测试机纯内存联调招募与合规声明
+## 六、当前验证状态、联调招募与合规声明
 
-目前从传感器寄存器、内核 `LIRO` 内存映射、无锁环形 DMA 到电脑端达芬奇音画合包工具链已 **100% 完成离线闭环**。诚邀手头备有 **工程测试用 α7R III (`ILCE-7RM3` v3.10) 主板/测试机**、熟悉索尼第三代 `Astra` 平台纯内存插件开发的极客伙伴提交 Issue / PR，共同完成最后一步纯内存实机联调！
+### 当前验证边界
+- **✅ 已完成验证（离线 / 仿真 / QEMU ARMv7 Linux）**：
+  - 主机 C11 硬件在环测试 `Test 1..33`（含 ASan / UBSan / TSan 并发与内存检查）；
+  - 裸机 ARMv7 Thumb-2 编译审计及 `a7r3_liro_cave_v310.bin` / `a7r3_craw_tab7_ram.so` 与参考 `v3.10` 布局交叉核验；
+  - 双进程 POSIX 共享内存 Stage 2 协议环回（`tests/stage2_shm_loopback.c`，5 项场景）及离线 `dlopen` Page 3 宿主安全退场验证（`tests/offline_tab7_host.c`）已在 **macOS 与 QEMU 32 位 ARMv7 Linux (`armv7l`, GCC 14.2.0)** 原生跑通；
+  - 桌面端虚拟相机工作台与 SD 卡 `inspect` / 可断点续传 `batch` CinemaDNG 转换套件全链路自检。
+- **⏳ 尚待备用机验证（主力机请继续只读）**：
+  - 将 Linux 侧源码与菜单宿主（如单 `.so` 扩展菜单第 3 页）合编集成；
+  - 在同型号同固件 **备用 α7R III (`ILCE-7RM3 v3.10`)** 上验证恢复路径、核实 `LIRO` 物理内存归属与平台加载接口、真实硬件缓存维护、传感器 DMA 吞吐及长录时钟漂移。
 
-**安全与开源合规声明**：
-1. **Clean-Room 原创代码（MIT License）**：本仓库仅包含独立撰写的硬件架构逆向文档、Clean-Room C11 协议头与后期转换工具，**不包含任何索尼受版权保护的固件二进制、密钥或第三方非商业协议代码**。
-2. **严守零刷机安全红线**：本仓库不提供任何绕过固件签名、越狱注入脚本或闪存改写工具。切勿在日常主力相机上刷入任何非官方固件镜像。
+诚邀拥有 **备用工程测试用 α7R III (`ILCE-7RM3 v3.10`)**、熟悉嵌入式 ARM Linux 底层调试与 `Astra` 平台的开发者参与合作或提交 Issue / PR！
+
+**安全与开源合规声明**（完整条款见 **[DISCLAIMER.md](DISCLAIMER.md)**）：
+1. **Clean-Room 原创代码（MIT License）**：本仓库仅包含独立撰写的硬件架构逆向文档、Clean-Room C11/Python 代码与仿真工具，**不包含任何索尼受版权保护的固件二进制、密钥或第三方非商业协议代码**。
+2. **严守零刷机安全红线**：本仓库不提供任何绕过固件签名、Service Mode 越狱利用或进程注入脚本。切勿在日常主力相机上刷入任何非官方固件镜像或执行未验证的写入操作。
 3. 开源许可详见 [LICENSE](LICENSE)。

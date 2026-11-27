@@ -12,8 +12,12 @@ build/
 # Raw camera & generated video test files
 *.ARW
 *.arw
+*.CRW
+*.crw
 *.CRAW
 *.craw
+*.C[0-9][0-9]
+*.c[0-9][0-9]
 *.WAV
 *.wav
 *.dng
