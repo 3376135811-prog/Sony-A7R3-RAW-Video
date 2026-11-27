@@ -1193,7 +1193,10 @@ void a7r3_liro_producer_on_standby_inact(A7R3R3V310TargetCtx *liro_ctx, A7R3Craw
     if (liro_ctx->dmm_allocated && !a7r3_liro_producer_is_consumer_busy(ctrl)) {
         a7r3_liro_producer_release_ring(liro_ctx, ctrl);
     }
-    if (!liro_ctx->dma_quarantined && !liro_ctx->dmm_allocated) {
+    if (!liro_ctx->dma_quarantined && !liro_ctx->dmm_allocated &&
+        (V310_LOAD_ACQ(&ctrl->state) != (uint32_t)A7R3_REC_IDLE ||
+         V310_LOAD_ACQ(&ctrl->ring_phys_base) != 0U ||
+         V310_LOAD_ACQ(&ctrl->active_pool_id) != 0U)) {
         V310_STORE_REL(&ctrl->ring_phys_base, 0U);
         V310_STORE_REL(&ctrl->active_pool_id, 0U);
         V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_IDLE);

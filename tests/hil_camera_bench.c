@@ -3531,6 +3531,40 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 27: Pre-LIRO Stage 1, Pow2 ring guard, early open_clip stop, dual-slot swap & WAV flush\n");
 
+    /* --- Test 28: Double-Init /dev/mem Leak Guard & Idempotent STANDBY_INACT --- */
+    {
+        /* 28.1: `a7r3_tab7_addon_init_camera_ram` MUST reject double-init when already mapped
+         *       and preserve `mapped_page_base` / `devmem_fd`! */
+        A7R3Tab7Addon addon28;
+        memset(&addon28, 0, sizeof(addon28));
+        addon28.mapped_page_base = (void *)&g_a7r3_shared_ring_ctrl;
+        addon28.devmem_fd        = 42;
+        if (a7r3_tab7_addon_init_camera_ram(&addon28) != A7R3_ERR_BAD_STATE ||
+            addon28.mapped_page_base != (void *)&g_a7r3_shared_ring_ctrl ||
+            addon28.devmem_fd != 42) {
+            fprintf(stderr, "FAIL: Test 28.1 init_camera_ram double-init guard failed!\n");
+            return 1;
+        }
+
+        /* 28.2: Repeated `CMD_STANDBY_INACT` ticks in `IDLE` remain cleanly idempotent */
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        A7R3R3V310TargetCtx ctx28;
+        memset(&ctx28, 0, sizeof(ctx28));
+        (void)a7r3_liro_producer_bind_symtab(&ctx28, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx28, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.host_cmd = (uint32_t)A7R3_CMD_STANDBY_INACT;
+        a7r3_liro_producer_tick(&ctx28, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_tick(&ctx28, &g_a7r3_shared_ring_ctrl);
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_IDLE ||
+            g_a7r3_shared_ring_ctrl.ring_phys_base != 0U ||
+            g_a7r3_shared_ring_ctrl.active_pool_id != 0U) {
+            fprintf(stderr, "FAIL: Test 28.2 idempotent STANDBY_INACT failed (st=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.state);
+            return 1;
+        }
+    }
+    printf("  [PASS] Test 28: init_camera_ram double-init leak guard & idempotent STANDBY_INACT\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 18; ++ci) {

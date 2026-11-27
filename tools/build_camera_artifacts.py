@@ -484,8 +484,9 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
     assert ctrl_vma == 0x647EC040, f".a7r3_ring_ctrl drifted to {hex(ctrl_vma)}"
     assert cursor <= limit, f"Cave image end {hex(cursor)} exceeds {hex(limit)}!"
 
-    # Build global symbol table across objects
+    # Build global symbol table across objects (reject duplicate non-weak STB_GLOBAL definitions)
     global_syms: dict[str, tuple[int, int, int]] = {}  # name -> (vma_with_thumb, size, st_type)
+    global_binds: dict[str, int] = {}
     for o in objs:
         for sym in o.symbols:
             if sym.st_bind in (STB_GLOBAL, STB_WEAK) and sym.st_shndx != SHN_UNDEF:
@@ -494,8 +495,15 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
                 sec = o.sections[sym.st_shndx]
                 if not sec.kept:
                     continue
+                if sym.name in global_syms:
+                    prev_bind = global_binds[sym.name]
+                    if prev_bind == STB_GLOBAL and sym.st_bind == STB_GLOBAL:
+                        raise ValueError(f"Duplicate global symbol '{sym.name}' in {o.path.name}")
+                    if prev_bind == STB_GLOBAL and sym.st_bind == STB_WEAK:
+                        continue
                 vma = sec.out_vma + sym.st_value
                 global_syms[sym.name] = (vma, sym.st_size, sym.st_type)
+                global_binds[sym.name] = sym.st_bind
 
     def resolve_sym(o: ParsedObj, sym_idx: int) -> tuple[int, int]:
         sym = o.symbols[sym_idx]
@@ -844,6 +852,7 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
         sec.out_vma = cur_vma
         sec.kept = True
         cur_vma += sec.size
+    relro_end = cur_vma
 
     # Reserve `.dynamic` (up to 24 tags * 8B = 192B) & `.got` (`(3 + num_rel_plt + len(got_keys)) * 4`)
     dyn_entries_count = (
@@ -878,6 +887,7 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
 
     # Resolve all defined global & local symbols now that every section has its final `out_vma`
     def_globals: dict[str, tuple[int, int, int]] = {}
+    def_binds: dict[str, int] = {}
     local_defs: dict[str, int] = {}
     for o_i, o in enumerate(objs):
         for sym in o.symbols:
@@ -889,7 +899,14 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
             svma = sec.out_vma + sym.st_value
             local_defs[f"{o_i}:{sym.idx}"] = svma
             if sym.st_bind in (STB_GLOBAL, STB_WEAK):
+                if sym.name in def_globals:
+                    prev_bind = def_binds[sym.name]
+                    if prev_bind == STB_GLOBAL and sym.st_bind == STB_GLOBAL:
+                        raise ValueError(f"Duplicate global symbol '{sym.name}' in {o.path.name}")
+                    if prev_bind == STB_GLOBAL and sym.st_bind == STB_WEAK:
+                        continue
                 def_globals[sym.name] = (svma, sym.st_size, sym.st_type)
+                def_binds[sym.name] = sym.st_bind
 
     # Build `.got`, `.rel.dyn`, `.rel.plt`, and `.plt`
     got_buf = bytearray(got_words * 4)
@@ -1006,16 +1023,18 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
 
     # Helper to map `.so` VMA to exact diagnostic section index in `sh_specs` (1-based):
     #   1:.hash 2:.dynsym 3:.dynstr 4:.rel.dyn 5:.rel.plt 6:.plt 7:.text 8:.rodata
-    #   9:.init_array 10:.dynamic 11:.got 12:.data 13:.bss
+    #   9:.init_array 10:.data.rel.ro 11:.dynamic 12:.got 13:.data 14:.bss
     def vma_to_so_shndx(vma_with_t: int) -> int:
         addr = vma_with_t & ~1
         if addr < rostr_vma:
             return 7  # .text
         if addr < load0_filesz:
             return 8  # .rodata
+        if addr < dynamic_vma:
+            return 10  # .data.rel.ro
         if addr >= bss_vma:
-            return 13  # .bss
-        return 12  # .data
+            return 14  # .bss
+        return 13  # .data
 
     # Build `.dynsym` & SysV `.hash`
     dynsym_buf = bytearray(b"\x00" * 16)
@@ -1141,11 +1160,12 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
         (".dynsym", SHT_DYNSYM, SHF_ALLOC, dynsym_vma, dynsym_vma, dynsym_size, 3, 1, 4, 16),
         (".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr_vma, dynstr_vma, dynstr_size, 0, 0, 1, 0),
         (".rel.dyn", SHT_REL, SHF_ALLOC, reldyn_vma, reldyn_vma, reldyn_size, 2, 0, 4, 8),
-        (".rel.plt", SHT_REL, SHF_ALLOC, relplt_vma, relplt_vma, relplt_size, 2, 11, 4, 8),
+        (".rel.plt", SHT_REL, SHF_ALLOC, relplt_vma, relplt_vma, relplt_size, 2, 12, 4, 8),
         (".plt", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, plt_vma, plt_vma, plt_size, 0, 0, 4, 4),
         (".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_vma, text_vma, text_end - text_vma, 0, 0, 16, 0),
         (".rodata", SHT_PROGBITS, SHF_ALLOC, rostr_vma, rostr_vma, load0_filesz - rostr_vma, 0, 0, 4, 0),
         (".init_array", SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE, init_arr_vma, vma_to_foff1(init_arr_vma), init_arr_size, 0, 0, 4, 4),
+        (".data.rel.ro", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, relro_vma, vma_to_foff1(relro_vma), relro_end - relro_vma, 0, 0, 8, 0),
         (".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, dynamic_vma, dyn_foff, len(dyn_buf), 3, 0, 4, 8),
         (".got", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, got_vma, got_foff, len(got_buf), 0, 0, 4, 4),
         (".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data_vma, vma_to_foff1(data_vma), (load1_vma + load1_filesz) - data_vma, 0, 0, 16, 0),

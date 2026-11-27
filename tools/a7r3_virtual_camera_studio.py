@@ -403,6 +403,34 @@ def run_self_test(donor_arw: Path = None) -> int:
         tel2 = eng.get_telemetry_dict()
         assert tel2["dropped_frames"] > 0 and tel2["align_errors"] == 0, f"Expected clean drops: {tel2}"
         print(f"  [PASS] Slow-SD stall guard verified: written={tel2['written_frames']}f, dropped={tel2['dropped_frames']}f, align_errors=0")
+
+        # Verify unpacker safety guards: corrupt `imax==imin` ARW2 block (no hi>>64 UB),
+        # in-place WAV salvage without self-truncation, and 200-char reel_name header fit!
+        import importlib.util
+        import struct as _st
+        spec_u = importlib.util.spec_from_file_location("a7r3_unpacker", UNPACKER_SCRIPT)
+        unpacker_mod = importlib.util.module_from_spec(spec_u)
+        spec_u.loader.exec_module(unpacker_mod)
+
+        corrupt_blk = bytearray(32)
+        _st.pack_into("<I", corrupt_blk, 0, 100 | (500 << 11) | (0 << 22) | (0 << 26))  # imax==imin==0, pmax<pmin
+        lut_u = unpacker_mod.build_11_to_14bit_lut()
+        py_dec = unpacker_mod.decode_frame_python(bytes(corrupt_blk), 32, 1, lut_u, fix_hot_pixels=False)
+        assert len(py_dec) == 64
+        c_dec = unpacker_mod.get_c_decoder()
+        if c_dec is not None:
+            lut_c = (ctypes.c_uint16 * 2048)(*lut_u)
+            out_c = (ctypes.c_uint16 * 32)()
+            c_dec.decode_sony_arw2_frame(bytes(corrupt_blk), 32, 0, 0, out_c, 32, 1, lut_c, 0)
+
+        wav_inplace = Path(tmp) / "inplace.wav"
+        wav_hdr_bad = _st.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36, b"WAVE", b"fmt ", 16, 1, 2, 48000, 192000, 4, 16, b"data", 0)
+        wav_inplace.write_bytes(wav_hdr_bad + b"\x11\x22\x33\x44" * 16)
+        ok_w, salv_w = unpacker_mod.bundle_or_salvage_sync_wav(wav_inplace, wav_inplace)
+        assert ok_w and salv_w and wav_inplace.stat().st_size == 44 + 64, "In-place WAV salvage truncated file!"
+
+        hdr_long_reel = unpacker_mod.build_cinemadng_header(2656, 1536, reel_name="R" * 200)
+        assert len(hdr_long_reel) == 4096, f"Expected 4096B DNG header, got {len(hdr_long_reel)}"
     print("[Studio Self-Test] ALL CHECKS PASSED!")
     return 0
 

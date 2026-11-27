@@ -160,17 +160,18 @@ void decode_sony_arw2_frame(
                     } else if (i == imin) {
                         val11 = pmin;
                     } else {
-                        uint32_t d;
+                        uint32_t d = 0U;
                         if (bitpos <= 57) {
                             d = (uint32_t)((lo >> bitpos) & 0x7fULL);
-                        } else if (bitpos >= 64) {
+                        } else if (bitpos >= 64 && bitpos <= 121) {
                             d = (uint32_t)((hi >> (bitpos - 64)) & 0x7fULL);
-                        } else {
+                        } else if (bitpos > 57 && bitpos < 64) {
                             int low_bits = 64 - bitpos;
                             d = (uint32_t)((lo >> bitpos) | (hi << low_bits)) & 0x7fU;
                         }
                         bitpos += 7;
                         val11 = pmin + ((int)d << shl);
+                        if (val11 < 0) val11 = 0;
                         if (val11 > 2047) val11 = 2047;
                     }
                     out32[(i << 1) + sub] = curve_lut2048[val11];
@@ -303,11 +304,9 @@ def decode_frame_python(raw_bytes: bytes, width: int, height: int, lut,
                     elif i == imin:
                         v11 = pmin
                     else:
-                        d = (bits >> (30 + 7 * d_idx)) & 0x7F
+                        d = ((bits >> (30 + 7 * d_idx)) & 0x7F) if d_idx < 14 else 0
                         d_idx += 1
-                        v11 = pmin + (d << shl)
-                        if v11 > 2047:
-                            v11 = 2047
+                        v11 = max(0, min(2047, pmin + (d << shl)))
                     pix[o_off + (i << 1) + sub] = lut[v11]
     if fix_hot_pixels and width >= 8 and height >= 8:
         for row in range(2, height - 2):
@@ -667,7 +666,7 @@ def build_cinemadng_header(
     add_bytes(0xC763, 1, pack_smpte_timecode8(frame_number, fps_num, fps_den))
     add_srationals(0xC764, [(fps_num, fps_den)])
     if reel_name:
-        add_str(0xC789, reel_name)
+        add_str(0xC789, str(reel_name)[:64])
 
     entries.sort(key=lambda x: x[0])
 
@@ -689,6 +688,8 @@ def build_cinemadng_header(
     ifd_buf += struct.pack("<I", 0)
 
     header = bytearray(b"II\x2a\x00" + struct.pack("<I", ifd_off)) + ifd_buf + extra
+    if len(header) > PIXEL_OFFSET:
+        raise ValueError(f"CinemaDNG header ({len(header)} B) exceeds {PIXEL_OFFSET} B pixel offset")
     header += b"\x00" * (PIXEL_OFFSET - len(header))
     if return_tc_offset:
         return header, tc_val_off
@@ -780,23 +781,32 @@ def bundle_or_salvage_sync_wav(wav_src: Path, dst_wav: Path) -> tuple[bool, bool
     target_pcm = (decl_data & ~3) if (0 < decl_data <= actual_pcm) else actual_pcm
     if target_pcm < 4:
         return False, False
+    same_file = wav_src.resolve() == dst_wav.resolve()
     expected_riff = min(0xFFFFFFFF, 36 + target_pcm)
     if decl_data != target_pcm or riff_decl != expected_riff or raw_sz != 44 + target_pcm:
         struct.pack_into("<I", hdr44, 4, expected_riff)
         struct.pack_into("<I", hdr44, 40, target_pcm)
-        with open(wav_src, "rb") as rf, open(dst_wav, "wb") as wf:
-            wf.write(hdr44)
-            rf.seek(44)
-            rem = target_pcm
-            while rem > 0:
-                chunk = rf.read(min(1024 * 1024, rem))
-                if not chunk:
-                    break
-                wf.write(chunk)
-                rem -= len(chunk)
+        tmp_wav = dst_wav.with_name(f".{dst_wav.name}.{os.getpid()}.tmp")
+        try:
+            with open(wav_src, "rb") as rf, open(tmp_wav, "wb") as wf:
+                wf.write(hdr44)
+                rf.seek(44)
+                rem = target_pcm
+                while rem > 0:
+                    chunk = rf.read(min(1024 * 1024, rem))
+                    if not chunk:
+                        break
+                    wf.write(chunk)
+                    rem -= len(chunk)
+            os.replace(tmp_wav, dst_wav)
+        except Exception:
+            if tmp_wav.exists():
+                tmp_wav.unlink()
+            raise
         return True, True
 
-    shutil.copy2(wav_src, dst_wav)
+    if not same_file:
+        shutil.copy2(wav_src, dst_wav)
     return True, False
 
 
@@ -916,6 +926,7 @@ def cmd_unpack(args):
 
     t0 = time.perf_counter()
     unpacked_count = 0
+    used_segments = 0
     max_total = args.max_frames
 
     for seg_ord, seg_path in enumerate(segments):
@@ -955,6 +966,7 @@ def cmd_unpack(args):
                 seg_frames = min(seg_frames, max_total - unpacked_count)
 
             f.seek(data_offset)
+            seg_did_unpack = False
             for _ in range(seg_frames):
                 raw_frame = f.read(slot_bytes)
                 if len(raw_frame) < slot_bytes:
@@ -985,6 +997,9 @@ def cmd_unpack(args):
                     wf.write(dng_hdr_mut)
                     wf.write(u16_bytes)
                 unpacked_count += 1
+                seg_did_unpack = True
+            if seg_did_unpack:
+                used_segments += 1
     total_frames = unpacked_count
 
     bundled_wav = None
@@ -1000,7 +1015,7 @@ def cmd_unpack(args):
 
     dt = time.perf_counter() - t0
     accel = "Apple clang -O3 native C" if c_lib else "pure Python fallback"
-    seg_note = f" across {len(segments)} spanned segments" if len(segments) > 1 else ""
+    seg_note = f" across {used_segments} spanned segments" if used_segments > 1 else ""
     print(f"[unpack:PlanA] {total_frames} frames ({width}x{height}){seg_note} -> {out_dir}")
     if bundled_wav:
         salv_note = " [auto-repaired power-loss RIFF/data header!]" if salvaged_wav else ""

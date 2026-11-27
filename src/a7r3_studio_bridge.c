@@ -281,15 +281,16 @@ static void decode_arw2_row(const uint8_t *row_src, uint16_t *row_dst,
                 if (i == imax)      v11 = pmax;
                 else if (i == imin) v11 = pmin;
                 else {
-                    uint32_t d;
-                    if (bitpos <= 57)      d = (uint32_t)((lo >> bitpos) & 0x7FULL);
-                    else if (bitpos >= 64) d = (uint32_t)((hi >> (bitpos - 64)) & 0x7FULL);
-                    else {
+                    uint32_t d = 0U;
+                    if (bitpos <= 57)                     d = (uint32_t)((lo >> bitpos) & 0x7FULL);
+                    else if (bitpos >= 64 && bitpos <= 121) d = (uint32_t)((hi >> (bitpos - 64)) & 0x7FULL);
+                    else if (bitpos > 57 && bitpos < 64) {
                         int lb = 64 - bitpos;
                         d = (uint32_t)((lo >> bitpos) | (hi << lb)) & 0x7FU;
                     }
                     bitpos += 7;
                     v11 = pmin + ((int)d << shl);
+                    if (v11 < 0)    v11 = 0;
                     if (v11 > 2047) v11 = 2047;
                 }
                 out32[(i << 1) + sub] = lut2048[v11];
@@ -539,6 +540,9 @@ static uint32_t rd32(const uint8_t *p, size_t o) {
  * ============================================================================ */
 
 int a7r3_studio_init(const char *out_dir) {
+    if (!out_dir || out_dir[0] == '\0') {
+        return -1;
+    }
     if (g_initialized) {
         if (g_studio.rec.ctrl.state == (uint32_t)A7R3_REC_RUNNING) {
             (void)a7r3_craw_on_rec_stop(&g_studio.rec);

@@ -701,6 +701,10 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
     if (!addon) {
         return A7R3_ERR_INVALID_ARG;
     }
+    if (addon->mapped_page_base != NULL || addon->mapped_lpcm_base != NULL ||
+        TAB7_LOAD_ACQ(&addon->worker_running) != 0U) {
+        return A7R3_ERR_BAD_STATE;
+    }
     A7R3InfraFsysSymtab fsys_syms;
     A7R3Status st = a7r3_tab7_addon_resolve_camera_fsys(&fsys_syms);
     if (st != A7R3_OK) {
