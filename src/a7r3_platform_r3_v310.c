@@ -869,6 +869,9 @@ A7R3Status a7r3_liro_producer_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_p
     if (!liro_ctx) {
         return A7R3_ERR_INVALID_ARG;
     }
+    if (liro_ctx->dmm_allocated || liro_ctx->dma_quarantined) {
+        return A7R3_ERR_BAD_STATE;
+    }
 #if defined(__arm__) && !defined(__linux__)
     if (!camaif_port5_this) {
         camaif_port5_this = (void *)(uintptr_t)A7R3_VMA_CAMAIF_PORT5_INST;
@@ -1679,6 +1682,43 @@ static void v310_consumer_drop_prfile_cache(const A7R3LinuxConsumer *cons) {
     }
 }
 
+static A7R3Status v310_write_lpcm_staged(A7R3LinuxConsumer *cons,
+                                         uint32_t ring_off,
+                                         uint32_t bytes,
+                                         uint32_t *inout_wav_total,
+                                         uint32_t *inout_wrote_b) {
+    uint32_t rem = bytes;
+    uint32_t off = ring_off;
+    while (rem > 0U) {
+        uint32_t step = (rem > (uint32_t)sizeof(cons->lpcm_stage_buf))
+                            ? (uint32_t)sizeof(cons->lpcm_stage_buf)
+                            : rem;
+        const uint8_t *src_p = cons->lpcm_user_va + off;
+        if ((((uintptr_t)src_p) & 3U) == 0U && (step & 3U) == 0U) {
+            const volatile uint32_t *sv = (const volatile uint32_t *)src_p;
+            uint32_t *dv                = (uint32_t *)(void *)cons->lpcm_stage_buf;
+            uint32_t nw32               = step >> 2U;
+            for (uint32_t i = 0U; i < nw32; ++i) {
+                dv[i] = sv[i];
+            }
+        } else {
+            const volatile uint8_t *sb = (const volatile uint8_t *)src_p;
+            for (uint32_t i = 0U; i < step; ++i) {
+                cons->lpcm_stage_buf[i] = sb[i];
+            }
+        }
+        if (cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_stage_buf, step) != (int32_t)step) {
+            return A7R3_ERR_IO_WRITE;
+        }
+        off += step;
+        rem -= step;
+        *inout_wav_total += step;
+        *inout_wrote_b   += step;
+        V310_STORE_REL(&cons->shared_ctrl->wav_data_bytes, *inout_wav_total);
+    }
+    return A7R3_OK;
+}
+
 static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
     A7R3CrawRingCtrl *ctrl = cons->shared_ctrl;
     const uint32_t ring_sz = (ctrl ? V310_LOAD_ACQ(&ctrl->lpcm_ring_bytes) : 0U) &
@@ -1707,27 +1747,20 @@ static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
     if (wp > rp) {
         uint32_t chunk = wp - rp;
         if (chunk > max_add) chunk = max_add;
-        if (chunk > 0U &&
-            cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va + rp, chunk) != (int32_t)chunk) {
+        if (v310_write_lpcm_staged(cons, rp, chunk, &cur_wav, &wrote_b) != A7R3_OK) {
             return A7R3_ERR_IO_WRITE;
         }
-        wrote_b = chunk;
-        V310_STORE_REL(&ctrl->wav_data_bytes, cur_wav + chunk);
     } else {
         uint32_t tail_b = ring_sz - rp;
         uint32_t w1     = (tail_b > max_add) ? max_add : tail_b;
-        if (w1 > 0U &&
-            cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va + rp, w1) != (int32_t)w1) {
+        if (v310_write_lpcm_staged(cons, rp, w1, &cur_wav, &wrote_b) != A7R3_OK) {
             return A7R3_ERR_IO_WRITE;
         }
         uint32_t rem_add = max_add - w1;
         uint32_t w2      = (wp > rem_add) ? rem_add : wp;
-        if (w2 > 0U &&
-            cons->fsys.fsys_write(cons->wav_hndl, cons->lpcm_user_va, w2) != (int32_t)w2) {
+        if (v310_write_lpcm_staged(cons, 0U, w2, &cur_wav, &wrote_b) != A7R3_OK) {
             return A7R3_ERR_IO_WRITE;
         }
-        wrote_b = w1 + w2;
-        V310_STORE_REL(&ctrl->wav_data_bytes, cur_wav + wrote_b);
     }
     V310_STORE_REL(&ctrl->lpcm_read_off, wp);
     /* On small-cluster (`< 16 KiB`) FAT32 SD cards, a sub-sector `.WAV` write (`PFSEC_WriteData`)
@@ -2638,6 +2671,9 @@ A7R3Status a7r3_r3v310_cave_boot_init(void *camaif_port5_this,
 }
 
 A7R3Status a7r3_r3v310_cave_boot_and_hook_default(void) {
+    if (g_a7r3_hooked_slot_ptr != NULL) {
+        return A7R3_OK;
+    }
     /* Pass `NULL` so `a7r3_liro_producer_init` resolves `*(0x6472E928) -> 0x641FDC3C` on ARM
      * and runs the read-only `ILCE-7RM3 v3.10` preflight fuse BEFORE hooking `0x6467B0D8`! */
     A7R3Status st = a7r3_r3v310_cave_boot_init(NULL, NULL);

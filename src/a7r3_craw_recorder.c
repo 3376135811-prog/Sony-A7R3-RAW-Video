@@ -603,6 +603,7 @@ static A7R3Status drain_lpcm_ring(A7R3CrawRecorder *rec) {
             if (nw1 != (int32_t)w1) {
                 return A7R3_ERR_IO_WRITE;
             }
+            CRAW_STORE_REL(&rec->ctrl.wav_data_bytes, cur_wav + w1);
         }
         uint32_t rem_add = max_add - w1;
         uint32_t w2      = (wp > rem_add) ? rem_add : wp;
@@ -612,8 +613,8 @@ static A7R3Status drain_lpcm_ring(A7R3CrawRecorder *rec) {
             if (nw2 != (int32_t)w2) {
                 return A7R3_ERR_IO_WRITE;
             }
+            CRAW_STORE_REL(&rec->ctrl.wav_data_bytes, cur_wav + w1 + w2);
         }
-        CRAW_STORE_REL(&rec->ctrl.wav_data_bytes, cur_wav + w1 + w2);
     }
 
     CRAW_STORE_REL(&rec->ctrl.lpcm_read_off, wp);

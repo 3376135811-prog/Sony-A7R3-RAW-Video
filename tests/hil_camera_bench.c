@@ -412,6 +412,12 @@ typedef struct MockInfraFsysState {
     uint32_t direct_cache_hazard_hits;
     uint32_t seek_unaligned_errors;
     uint32_t flush_calls;
+    const void *forbidden_lpcm_lo;
+    const void *forbidden_lpcm_hi;
+    uint32_t raw_lpcm_ptr_hits;
+    uint32_t stream_write_calls;
+    uint32_t fail_stream_write_after_calls;
+    bool     fail_stream_write_once;
     char     prfile_drive_dir[224];
     int32_t  mock_slot1_drive;
     int32_t  mock_slot2_drive;
@@ -613,6 +619,20 @@ static int32_t mock_fsys_write(void *hndl, const void *buf, uint32_t bytes) {
     if ((bytes & 511U) != 0U) {
         g_mock_fsys.prfile_data_cache_dirty = true;
     }
+    if (g_mock_fsys.forbidden_lpcm_lo != NULL &&
+        (const uint8_t *)buf >= (const uint8_t *)g_mock_fsys.forbidden_lpcm_lo &&
+        (const uint8_t *)buf < (const uint8_t *)g_mock_fsys.forbidden_lpcm_hi) {
+        g_mock_fsys.raw_lpcm_ptr_hits++;
+    }
+    if (g_mock_fsys.fail_stream_write_after_calls > 0U &&
+        g_mock_fsys.stream_write_calls >= g_mock_fsys.fail_stream_write_after_calls) {
+        if (g_mock_fsys.fail_stream_write_once) {
+            g_mock_fsys.fail_stream_write_after_calls = 0U;
+            g_mock_fsys.fail_stream_write_once        = false;
+        }
+        return -1;
+    }
+    g_mock_fsys.stream_write_calls++;
     return (int32_t)write(fd, buf, bytes);
 }
 
@@ -3564,6 +3584,121 @@ static int run_self_tests(const char *tmp_dir) {
         }
     }
     printf("  [PASS] Test 28: init_camera_ram double-init leak guard & idempotent STANDBY_INACT\n");
+
+    /* --- Test 29: Staged O_SYNC Audio, Partial-Wrap WAV Salvage & Boot/DMM Idempotency --- */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const A7R3InfraFsysSymtab fsys_t29 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+
+        const uint32_t kPool160M_29  = 160U * 1024U * 1024U;
+        uint8_t *backing29           = (uint8_t *)calloc(1U, kPool160M_29);
+        uint8_t *lpcm29              = (uint8_t *)calloc(1U, 32768U);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_29;
+        g_mock_liro.pool_backing     = backing29;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_29;
+        g_mock_fsys.ddr1_backing     = backing29;
+        g_mock_fsys.forbidden_lpcm_lo = lpcm29;
+        g_mock_fsys.forbidden_lpcm_hi = lpcm29 + 32768U;
+
+        A7R3R3V310TargetCtx ctx29;
+        memset(&ctx29, 0, sizeof(ctx29));
+        (void)a7r3_liro_producer_bind_symtab(&ctx29, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx29, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index      = 29U;
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+        g_a7r3_shared_ring_ctrl.lpcm_write_off  = 0U;
+
+        A7R3LinuxConsumer cons29;
+        (void)a7r3_linux_consumer_init(&cons29, &g_a7r3_shared_ring_ctrl, &fsys_t29, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_linux_consumer_attach_lpcm(&cons29, lpcm29);
+
+        if (a7r3_liro_producer_start(&ctx29, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 29.1 producer_start failed!\n");
+            return 1;
+        }
+        /* 29.3: Guard against wiping live DMM context & idempotent hooked cave boot */
+        if (a7r3_liro_producer_init(&ctx29, &sim_camaif) != A7R3_ERR_BAD_STATE || !ctx29.dmm_allocated) {
+            fprintf(stderr, "FAIL: Test 29.3 producer_init wiped live DMM context!\n");
+            return 1;
+        }
+        volatile uintptr_t dummy_slot29 = (uintptr_t)&mock_liro_periodic_fn;
+        if (a7r3_liro_install_verified_tick_slot(&dummy_slot29, (uintptr_t)&mock_liro_periodic_fn) != A7R3_OK ||
+            a7r3_r3v310_cave_boot_and_hook_default() != A7R3_OK ||
+            !ctx29.dmm_allocated) {
+            fprintf(stderr, "FAIL: Test 29.3 cave_boot_and_hook_default was not idempotent!\n");
+            return 1;
+        }
+        (void)a7r3_liro_uninstall_tick_slot();
+
+        if (a7r3_linux_consumer_open_clip(&cons29, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 29.1 open_clip failed!\n");
+            return 1;
+        }
+        /* 29.1: Linear 6000B (> 4096B stage buf) write: ZERO raw `/dev/mem` pointers in `Fsys_Write`! */
+        g_a7r3_shared_ring_ctrl.lpcm_write_off = 30768U;
+        if (a7r3_linux_consumer_step(&cons29, NULL) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.wav_data_bytes != 30768U ||
+            g_mock_fsys.raw_lpcm_ptr_hits != 0U) {
+            fprintf(stderr, "FAIL: Test 29.1 staged LPCM write check failed (wav=%u raw_hits=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.wav_data_bytes, g_mock_fsys.raw_lpcm_ptr_hits);
+            return 1;
+        }
+        /* 29.2: Wrapped drain (`w1 = 2000` succeeds, `w2 = 1000` fails): salvaged `.WAV` MUST keep `w1`! */
+        g_mock_fsys.stream_write_calls            = 0U;
+        g_mock_fsys.fail_stream_write_after_calls = 1U;
+        g_mock_fsys.fail_stream_write_once        = true;
+        g_a7r3_shared_ring_ctrl.lpcm_write_off    = 1000U;
+        if (a7r3_linux_consumer_step(&cons29, NULL) != A7R3_ERR_IO_WRITE ||
+            g_a7r3_shared_ring_ctrl.wav_data_bytes != 32768U ||
+            g_mock_fsys.raw_lpcm_ptr_hits != 0U) {
+            fprintf(stderr, "FAIL: Test 29.2 wrapped w1/w2 partial salvage accounting failed (wav=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.wav_data_bytes);
+            return 1;
+        }
+        g_mock_fsys.fail_stream_write_after_calls = 0U;
+        a7r3_liro_producer_stop_dma(&ctx29, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_release_ring(&ctx29, &g_a7r3_shared_ring_ctrl);
+
+        char p30_crw[256], p30_wav[256];
+        snprintf(p30_crw, sizeof(p30_crw), "%s/MOV00030.CRW", tmp_dir);
+        snprintf(p30_wav, sizeof(p30_wav), "%s/MOV00030.WAV", tmp_dir);
+        A7R3WavHeader44 wh30;
+        memset(&wh30, 0, sizeof(wh30));
+        FILE *fw30 = fopen(p30_wav, "rb");
+        if (fw30) {
+            (void)fread(&wh30, 1U, sizeof(wh30), fw30);
+            fclose(fw30);
+        }
+        struct stat st30;
+        if (stat(p30_wav, &st30) != 0 || wh30.data_bytes != 32768U ||
+            (uint64_t)st30.st_size != (44ULL + 32768ULL)) {
+            fprintf(stderr, "FAIL: Test 29.2 salvaged MOV00030.WAV header/size mismatch (hdr=%u sz=%llu)!\n",
+                    wh30.data_bytes, (unsigned long long)st30.st_size);
+            return 1;
+        }
+        unlink(p30_crw); unlink(p30_wav);
+        free(lpcm29);
+        free(backing29);
+    }
+    printf("  [PASS] Test 29: Staged O_SYNC LPCM, wrapped WAV partial salvage & boot/DMM idempotency\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

@@ -373,6 +373,7 @@ typedef struct A7R3LinuxConsumer {
     char                media_dir[224];   /* Dynamic PrFILE2 drive ("A:".."Z:") or host dir */
     char                craw_path[256];
     char                wav_path[256];
+    _Alignas(8) uint8_t lpcm_stage_buf[4096]; /* Normal RAM staging buffer for O_SYNC /dev/mem audio */
     _Alignas(4096) A7R3CrawHeaderV1 hdr_page;
 } A7R3LinuxConsumer;
 
