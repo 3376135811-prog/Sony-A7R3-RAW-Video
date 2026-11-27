@@ -34,10 +34,13 @@ extern "C" {
 #define A7R3_TAB7_PROC_RING_FRAMES    0x7F09U  /* 0=64f, 1=32f, 2=16f                   */
 #define A7R3_TAB7_PROC_WAV_SYNC       0x7F0AU  /* 0=OFF, 1=ON (48kHz 16-bit 2ch .WAV)   */
 #define A7R3_TAB7_PAGE2_ITEM_COUNT    4U
+#define A7R3_TAB7_CRAW_PAGE_INDEX     3U       /* Dedicated Page 3 for single-.so merge */
+#define A7R3_TAB7_PAGE3_ITEM_COUNT    A7R3_TAB7_PAGE2_ITEM_COUNT
 
 /* Non-overlapping synthetic `TextSprite::SetString(res_id)` IDs (`0x7F02xxxx`) */
 #define A7R3_TAB7_RES_BASE            0x7F020000U
 #define A7R3_TAB7_RES_PAGE2_TITLE     0x7F020001U
+#define A7R3_TAB7_RES_PAGE3_TITLE     A7R3_TAB7_RES_PAGE2_TITLE
 #define A7R3_TAB7_RES_ITEM_ENABLE     0x7F020002U
 #define A7R3_TAB7_RES_ITEM_PRESET     0x7F020003U
 #define A7R3_TAB7_RES_ITEM_RING       0x7F020004U
