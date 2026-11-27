@@ -13,7 +13,7 @@ ARM_OBJ     := $(BUILD_DIR)/a7r3_craw_recorder_armv7.o
 PLAT_OBJ    := $(BUILD_DIR)/a7r3_platform_r3_v310_armv7.o
 TAB7_OBJ    := $(BUILD_DIR)/a7r3_tab7_addon_armv7.o
 
-.PHONY: all test stage2-loopback offline-host studio armv7-check camera-artifacts verify-fw clean
+.PHONY: all test stage2-loopback offline-host qemu-arm-test studio armv7-check camera-artifacts verify-fw clean
 
 all: $(HIL_BIN) $(STAGE2_BIN) $(HOST_LIB) $(OFFLINE_BIN) armv7-check camera-artifacts
 
@@ -47,6 +47,9 @@ stage2-loopback: $(STAGE2_BIN)
 
 offline-host: $(HOST_LIB) $(OFFLINE_BIN)
 	./$(OFFLINE_BIN) $(HOST_LIB)
+
+qemu-arm-test:
+	python3 tools/run_qemu_arm_tests.py
 
 # 2. Bare-metal ARMv7 Cortex-A9/Cortex-A5 Thumb-2 freestanding compilation & strict ISA check:
 #    - `-mfloat-abi=soft -mfpu=none`: forbids NEON/VFP (`vmov`/`vpush`) which panic in `LIRO` kernel (`FPEXC.EN=0`) & Cortex-A5!
