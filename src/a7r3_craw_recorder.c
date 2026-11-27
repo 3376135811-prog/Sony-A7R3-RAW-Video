@@ -603,6 +603,7 @@ static A7R3Status drain_lpcm_ring(A7R3CrawRecorder *rec) {
             if (nw1 != (int32_t)w1) {
                 return A7R3_ERR_IO_WRITE;
             }
+            CRAW_STORE_REL(&rec->ctrl.lpcm_read_off, ((rp + w1) >= ring_sz) ? 0U : (rp + w1));
             CRAW_STORE_REL(&rec->ctrl.wav_data_bytes, cur_wav + w1);
         }
         uint32_t rem_add = max_add - w1;
@@ -662,6 +663,7 @@ A7R3Status a7r3_craw_on_rec_start(A7R3CrawRecorder *rec, const A7R3ClipCameraMet
         phys       = rec->ops.alloc_ring_uc(rec->ops.user_ctx, A7R3_DMM_RAW_POOL_ID,
                                             ring_bytes, A7R3_PAGE_ALIGN_BYTES, &cpu_ptr);
         if (phys != 0U && cpu_ptr != NULL &&
+            phys <= (0xFFFFFFFFUL - ring_bytes) &&
             (phys & (A7R3_PAGE_ALIGN_BYTES - 1U)) == 0U &&
             (((uintptr_t)cpu_ptr) & (A7R3_PAGE_ALIGN_BYTES - 1U)) == 0U) {
             break;

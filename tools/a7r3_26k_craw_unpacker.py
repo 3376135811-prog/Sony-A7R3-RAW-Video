@@ -869,6 +869,8 @@ def cmd_unpack(args):
         raise ValueError(f"Invalid row pitch_bytes ({src_stride}) < crop_x ({crop_x}) + width ({width}).")
 
     slot_bytes = int(meta.get("frame_bytes", 0)) or (src_stride * max(height + crop_y, int(meta.get("raw_lines", 0))))
+    if slot_bytes <= 0 or slot_bytes > (64 * 1024 * 1024):
+        raise ValueError(f"Invalid frame slot size ({slot_bytes} B): expected 1..67,108,864 B.")
     min_needed = (crop_y + height - 1) * src_stride + crop_x + width
     if slot_bytes < min_needed:
         raise ValueError(f"Frame slot size ({slot_bytes} B) smaller than active crop window ({min_needed} B).")
@@ -876,6 +878,8 @@ def cmd_unpack(args):
     iso = int(meta.get("iso", 800))
     shutter_den = int(meta.get("shutter_den", 48))
     start_tc_frame = int(meta.get("first_frame_idx", 0))
+    if start_tc_frame < 0:
+        raise ValueError(f"Invalid negative first_frame_idx ({start_tc_frame}).")
     y_knots = meta.get("y_knots_7010", DEFAULT_Y_KNOTS)
     raw_bl = meta.get("black_level", DEFAULT_BLACK_LEVEL)
     black_level = [int(x) for x in raw_bl] if len(raw_bl) == 4 else list(DEFAULT_BLACK_LEVEL)

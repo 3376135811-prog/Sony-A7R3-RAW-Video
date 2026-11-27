@@ -526,6 +526,9 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
             if not tsec.kept or rel.r_type in (R_ARM_NONE, R_ARM_PREL31):
                 continue
             P = tsec.out_vma + rel.r_offset
+            assert 0 <= rel.r_offset <= len(tsec.data) - 4, (
+                f"Relocation offset {hex(rel.r_offset)} out of bounds in {o.path.name}:{tsec.name}"
+            )
             S, st_type = resolve_sym(o, rel.sym_idx)
             s_base, t_bit = _arm_sym_addr_t(S, st_type)
             if rel.r_type in (R_ARM_ABS32, R_ARM_TARGET1):
@@ -891,7 +894,9 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
     local_defs: dict[str, int] = {}
     for o_i, o in enumerate(objs):
         for sym in o.symbols:
-            if sym.st_shndx in (SHN_UNDEF, SHN_ABS, SHN_COMMON):
+            if sym.st_shndx == SHN_COMMON:
+                raise ValueError(f"Unexpected COMMON symbol {sym.name} in {o.path.name} (compile with -fno-common)")
+            if sym.st_shndx in (SHN_UNDEF, SHN_ABS):
                 continue
             sec = o.sections[sym.st_shndx]
             if not sec.kept:
@@ -973,6 +978,9 @@ def link_im_ram_so(obj_paths: list[Path], out_so: Path) -> dict[str, int]:
             if not tsec.kept or rel.r_type in (R_ARM_NONE, R_ARM_PREL31):
                 continue
             P = tsec.out_vma + rel.r_offset
+            assert 0 <= rel.r_offset <= len(tsec.data) - 4, (
+                f"Relocation offset {hex(rel.r_offset)} out of bounds in {o.path.name}:{tsec.name}"
+            )
             sym = o.symbols[rel.sym_idx]
 
             if rel.r_type == R_ARM_GOT_PREL:

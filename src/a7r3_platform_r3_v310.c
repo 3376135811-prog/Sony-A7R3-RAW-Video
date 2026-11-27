@@ -329,7 +329,8 @@ static void r3v310_free_ring_uc(void *ctx, uint32_t phys_addr, void *cpu_ptr, ui
 static uint32_t r3v310_alloc_ring_uc(void *ctx, uint16_t pool_id, uint32_t bytes,
                                      uint32_t align, void **out_cpu_ptr) {
     A7R3R3V310TargetCtx *tc = (A7R3R3V310TargetCtx *)ctx;
-    if (!tc || !out_cpu_ptr || bytes == 0U || align == 0U || (align & (align - 1U)) != 0U) {
+    if (!tc || tc->dma_quarantined || !out_cpu_ptr || bytes == 0U || align == 0U ||
+        (align & (align - 1U)) != 0U) {
         return 0U;
     }
     if (tc->dmm_allocated) {
@@ -372,7 +373,7 @@ static void r3v310_free_ring_uc(void *ctx, uint32_t phys_addr, void *cpu_ptr, ui
     (void)phys_addr;
     (void)cpu_ptr;
     (void)bytes;
-    if (!tc || !tc->dmm_allocated) {
+    if (!tc || !tc->dmm_allocated || tc->dma_quarantined) {
         return;
     }
     /* Verified @ `0x31CEFA..0x31CF06`: real `DmmFree` (`0x63D2601B`) takes `(blk_handle, 0)`! */
@@ -411,7 +412,7 @@ static int r3v310_program_port5_ring(const A7R3R3V310TargetCtx *tc,
                                      const A7R3CrawPresetDesc *preset,
                                      uint32_t ring_pa,
                                      uint32_t ring_frames) {
-    if (!camaif_this || !preset || ring_frames < 2U ||
+    if (!camaif_this || !preset || ring_pa == 0U || ring_frames < 2U ||
         (ring_pa & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
         return -1;
     }
@@ -423,7 +424,9 @@ static int r3v310_program_port5_ring(const A7R3R3V310TargetCtx *tc,
     const uint32_t pad_bytes  = slot_bytes - raw_bytes;
 
     /* `0x1CED80` requires all 3D DMA byte steps to be exact multiples of 8 bytes (`& 7 == 0`) */
-    if (sw == 0U || sh == 0U || (sw & 0x1FU) != 0U || (pad_bytes & 0x7U) != 0U) {
+    if (sw == 0U || sh == 0U || (sw & 0x1FU) != 0U || (pad_bytes & 0x7U) != 0U ||
+        slot_bytes == 0U || slot_bytes > (0xFFFFFFFFUL / ring_frames) ||
+        ring_pa > (0xFFFFFFFFUL - (slot_bytes * ring_frames))) {
         return -1;
     }
 
@@ -2116,10 +2119,15 @@ A7R3Status a7r3_linux_consumer_init(A7R3LinuxConsumer *cons,
         return A7R3_ERR_INVALID_ARG;
     }
     const char *dir = (media_dir && media_dir[0] != '\0') ? media_dir : A7R3_FSYS_SLOT1_MOUNT;
-    /* Always forbid `/dev/nflash*` (including `///dev/nflash*`) & `".."` everywhere,
-     * and forbid ALL camera NAND flash paths on ARM! */
+    /* Always forbid `/dev/nflash*` (including `///dev/nflash*`), `".."`, and path truncation!
+     * Forbid ALL camera NAND flash paths on ARM! */
     const char *norm_dir = v310_skip_redundant_root_slashes(dir);
-    if (v310_has_dotdot_segment(dir) || v310_starts_with(norm_dir, "/dev/nflash")) {
+    size_t dir_len = 0U;
+    while (dir[dir_len] != '\0') {
+        ++dir_len;
+    }
+    if (dir_len >= sizeof(cons->media_dir) ||
+        v310_has_dotdot_segment(dir) || v310_starts_with(norm_dir, "/dev/nflash")) {
         return A7R3_ERR_INVALID_ARG;
     }
 #if defined(__arm__)
@@ -2152,6 +2160,12 @@ A7R3Status a7r3_linux_consumer_attach_lpcm(A7R3LinuxConsumer *cons,
 void a7r3_linux_consumer_set_spanning(A7R3LinuxConsumer *cons, bool enable) {
     if (cons) {
         cons->enable_spanning = enable;
+    }
+}
+
+static void v310_post_stop_unless_standby(A7R3CrawRingCtrl *ctrl) {
+    if (ctrl && V310_LOAD_ACQ(&ctrl->host_cmd) != (uint32_t)A7R3_CMD_STANDBY_INACT) {
+        V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
     }
 }
 
@@ -2244,11 +2258,13 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     if (!v310_has_sd_free_reserve(cons) ||
         cons->fsys.fsys_open(cons->craw_path, &cons->craw_hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW) != 0 ||
         !cons->craw_hndl) {
-        cons->craw_hndl = NULL;
+        cons->craw_hndl         = NULL;
+        cons->active_lpcm_pa    = 0U;
+        cons->active_lpcm_bytes = 0U;
         /* Signal LIRO producer to halt CamAif & release DMM ring if SD card is full/missing/locked! */
         V310_STORE_REL(&ctrl->io_error_count,  V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
         V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
-        V310_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
+        v310_post_stop_unless_standby(ctrl);
         return A7R3_ERR_IO_OPEN;
     }
 
@@ -2256,10 +2272,12 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     if (cons->fsys.fsys_write(cons->craw_hndl, &cons->hdr_page, A7R3_CRAW_HEADER_BYTES) !=
         (int32_t)A7R3_CRAW_HEADER_BYTES) {
         (void)cons->fsys.fsys_close(cons->craw_hndl);
-        cons->craw_hndl = NULL;
+        cons->craw_hndl         = NULL;
+        cons->active_lpcm_pa    = 0U;
+        cons->active_lpcm_bytes = 0U;
         V310_STORE_REL(&ctrl->io_error_count,  V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
         V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
-        V310_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
+        v310_post_stop_unless_standby(ctrl);
         return A7R3_ERR_IO_WRITE;
     }
 
@@ -2267,10 +2285,13 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         if (cons->fsys.fsys_open(cons->wav_path, &cons->wav_hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW) != 0 ||
             !cons->wav_hndl) {
             (void)cons->fsys.fsys_close(cons->craw_hndl);
-            cons->craw_hndl = NULL;
+            cons->craw_hndl         = NULL;
+            cons->wav_hndl          = NULL;
+            cons->active_lpcm_pa    = 0U;
+            cons->active_lpcm_bytes = 0U;
             V310_STORE_REL(&ctrl->io_error_count,  V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
             V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
-            V310_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
+            v310_post_stop_unless_standby(ctrl);
             return A7R3_ERR_IO_OPEN;
         }
         A7R3WavHeader44 wh;
@@ -2278,11 +2299,13 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         if (cons->fsys.fsys_write(cons->wav_hndl, &wh, sizeof(wh)) != (int32_t)sizeof(wh)) {
             (void)cons->fsys.fsys_close(cons->wav_hndl);
             (void)cons->fsys.fsys_close(cons->craw_hndl);
-            cons->wav_hndl  = NULL;
-            cons->craw_hndl = NULL;
+            cons->wav_hndl          = NULL;
+            cons->craw_hndl         = NULL;
+            cons->active_lpcm_pa    = 0U;
+            cons->active_lpcm_bytes = 0U;
             V310_STORE_REL(&ctrl->io_error_count,  V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
             V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
-            V310_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
+            v310_post_stop_unless_standby(ctrl);
             return A7R3_ERR_IO_WRITE;
         }
         /* Lock `.WAV` start to exact Frame-0 `lpcm_start_off` captured by `LIRO` at `CamAif::Start`
@@ -2366,7 +2389,7 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
                 !v310_has_sd_free_reserve(cons)) {
                 (void)v310_consumer_drain_lpcm(cons);
                 V310_STORE_REL(&ctrl->auto_stopped_max, 1U);
-                V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+                v310_post_stop_unless_standby(ctrl);
                 if (out_flushed) *out_flushed = flushed;
                 return A7R3_ERR_CLIP_LIMIT;
             }
@@ -2377,7 +2400,7 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
                 A7R3Status rrc = v310_consumer_rollover_segment(cons, preset, fbytes);
                 if (rrc != A7R3_OK) {
                     V310_STORE_REL(&ctrl->io_error_count, V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
-                    V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+                    v310_post_stop_unless_standby(ctrl);
                     v310_consumer_patch_and_close_files(cons);
                     V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
                     return rrc;
@@ -2392,7 +2415,7 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
                                       slot_off, disk_fbytes, r, chunk_n) != (int32_t)exp_bytes) {
             /* Mid-clip SD fault salvage: patch recorded frame count & close cleanly! */
             V310_STORE_REL(&ctrl->io_error_count, V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
-            V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+            v310_post_stop_unless_standby(ctrl);
             v310_consumer_patch_and_close_files(cons);
             V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
             return A7R3_ERR_IO_WRITE;
@@ -2412,7 +2435,7 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
 
     if (v310_consumer_drain_lpcm(cons) != A7R3_OK) {
         V310_STORE_REL(&ctrl->io_error_count, V310_LOAD_ACQ(&ctrl->io_error_count) + 1U);
-        V310_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+        v310_post_stop_unless_standby(ctrl);
         v310_consumer_patch_and_close_files(cons);
         V310_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
         return A7R3_ERR_IO_WRITE;
@@ -2562,7 +2585,8 @@ static int32_t r3v310_file_write_direct(void *ctx, int fd,
                                         const void *buf_4k_aligned, uint32_t bytes) {
     A7R3R3V310TargetCtx *tc = (A7R3R3V310TargetCtx *)ctx;
     if (!tc || fd < 0 || (uint32_t)fd >= A7R3_MAX_FSYS_HANDLES ||
-        !tc->open_handles[fd] || !tc->fsys.fsys_write) {
+        !tc->open_handles[fd] || !tc->fsys.fsys_write ||
+        !buf_4k_aligned || bytes == 0U) {
         return -1;
     }
     if ((((uintptr_t)buf_4k_aligned) & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
@@ -2590,7 +2614,7 @@ static int32_t r3v310_file_write_direct(void *ctx, int fd,
 static int32_t r3v310_file_write_stream(void *ctx, int fd, const void *buf, uint32_t bytes) {
     A7R3R3V310TargetCtx *tc = (A7R3R3V310TargetCtx *)ctx;
     if (!tc || fd < 0 || (uint32_t)fd >= A7R3_MAX_FSYS_HANDLES ||
-        !tc->open_handles[fd] || !tc->fsys.fsys_write) {
+        !tc->open_handles[fd] || !tc->fsys.fsys_write || !buf || bytes == 0U) {
         return -1;
     }
     return tc->fsys.fsys_write(tc->open_handles[fd], buf, bytes);
@@ -2600,7 +2624,8 @@ static int32_t r3v310_file_pwrite_header(void *ctx, int fd, uint32_t offset,
                                          const void *buf, uint32_t bytes) {
     A7R3R3V310TargetCtx *tc = (A7R3R3V310TargetCtx *)ctx;
     if (!tc || fd < 0 || (uint32_t)fd >= A7R3_MAX_FSYS_HANDLES ||
-        !tc->open_handles[fd] || !tc->fsys.fsys_seek || !tc->fsys.fsys_write) {
+        !tc->open_handles[fd] || !tc->fsys.fsys_seek || !tc->fsys.fsys_write ||
+        !buf || bytes == 0U) {
         return -1;
     }
     void *hndl = tc->open_handles[fd];

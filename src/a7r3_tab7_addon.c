@@ -146,7 +146,7 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
         if (TAB7_LOAD_ACQ(&addon->clip_open) == 0U && TAB7_LOAD_ACQ(&addon->rec_requested) != 0U) {
             /* Dynamically `mmap2` physical `WriteLpcm0` ring (`ctrl->lpcm_phys_base`) via `/dev/mem`
              * on real camera hardware (and re-map cleanly if `WriteLpcm0` moved between clips!). */
-            if (addon->devmem_fd >= 0) {
+            if (addon->devmem_fd_valid != 0U && addon->devmem_fd >= 0) {
                 uint32_t l_pa = TAB7_LOAD_ACQ(&ctrl->lpcm_phys_base);
                 uint32_t l_sz = TAB7_LOAD_ACQ(&ctrl->lpcm_ring_bytes);
                 if (l_pa != 0U && (l_pa & (A7R3_AUDIO_BLOCK_ALIGN - 1U)) == 0U &&
@@ -596,7 +596,8 @@ static void *tab7_worker_thread_entry(void *arg) {
 }
 
 A7R3Status a7r3_tab7_addon_start_worker(A7R3Tab7Addon *addon) {
-    if (!addon || !addon->ctrl || TAB7_LOAD_ACQ(&addon->worker_running) != 0U) {
+    if (!addon || !addon->ctrl || TAB7_LOAD_ACQ(&addon->worker_running) != 0U ||
+        addon->worker_thread_id != 0UL) {
         return A7R3_ERR_BAD_STATE;
     }
     TAB7_STORE_REL(&addon->worker_stop_flag, 0U);
@@ -626,7 +627,8 @@ A7R3Status a7r3_tab7_addon_stop_and_join(A7R3Tab7Addon *addon) {
     }
     if (addon->ctrl) {
         uint32_t st = TAB7_LOAD_ACQ(&addon->ctrl->state);
-        if (st == (uint32_t)A7R3_REC_RUNNING || st == (uint32_t)A7R3_REC_STARTING) {
+        if ((st == (uint32_t)A7R3_REC_RUNNING || st == (uint32_t)A7R3_REC_STARTING) &&
+            TAB7_LOAD_ACQ(&addon->ctrl->host_cmd) != (uint32_t)A7R3_CMD_STANDBY_INACT) {
             TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
         }
     }
@@ -661,10 +663,11 @@ A7R3Status a7r3_tab7_addon_stop_and_join(A7R3Tab7Addon *addon) {
         addon->ctrl                 = NULL;
         addon->consumer.shared_ctrl = NULL;
     }
-    if (addon->devmem_fd >= 0) {
+    if (addon->devmem_fd_valid != 0U && addon->devmem_fd >= 0) {
         (void)close(addon->devmem_fd);
-        addon->devmem_fd = -1;
     }
+    addon->devmem_fd_valid = 0U;
+    addon->devmem_fd       = -1;
     return A7R3_OK;
 }
 
@@ -756,6 +759,7 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
     }
 
     addon->devmem_fd         = fd;
+    addon->devmem_fd_valid   = 1U;
     addon->mapped_page_base  = page;
     addon->mapped_page_bytes = A7R3_PAGE_ALIGN_BYTES;
     return A7R3_OK;
@@ -869,6 +873,9 @@ A7R3Status a7r3_bringup_stage1_sd_4k_check(A7R3Tab7Addon *addon,
     while (cons->media_dir[n] != '\0' && n < 48U) {
         path[n] = cons->media_dir[n];
         ++n;
+    }
+    if (cons->media_dir[n] != '\0') {
+        return A7R3_ERR_INVALID_ARG;
     }
     if (n > 0U && path[n - 1U] != '/') {
         path[n++] = '/';

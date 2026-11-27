@@ -228,18 +228,26 @@ class CameraStudioEngine:
         return 1.0 / fps
 
     def load_uploaded_arw(self, filename: str, raw_bytes: bytes) -> bool:
+        if not raw_bytes:
+            return False
         decoded_name = urllib.parse.unquote(filename or "donor_scene.ARW")
         safe_name = Path(decoded_name).name or "donor_scene.ARW"
         safe_name = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff ]", "_", safe_name)
         if not safe_name.lower().endswith(".arw"):
             safe_name += ".ARW"
         dst = self.out_dir / safe_name
-        dst.write_bytes(raw_bytes)
-        with self.lock:
-            rc = self.lib.a7r3_studio_load_arw(str(dst).encode("utf-8"))
-            if rc == 0:
-                self.scene_version += 1
-                return True
+        tmp = dst.with_name(f".{safe_name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_bytes(raw_bytes)
+            with self.lock:
+                rc = self.lib.a7r3_studio_load_arw(str(tmp).encode("utf-8"))
+                if rc == 0:
+                    os.replace(tmp, dst)
+                    self.scene_version += 1
+                    return True
+        finally:
+            if tmp.exists():
+                tmp.unlink()
         return False
 
     def unpack_latest_clip(self) -> dict:
@@ -321,11 +329,19 @@ def make_handler(engine: CameraStudioEngine):
                 self.send_error(404)
 
         def do_POST(self):
+            max_post_bytes = 256 * 1024 * 1024
             try:
-                length = max(0, min(int(self.headers.get("Content-Length", "0")), 256 * 1024 * 1024))
+                raw_len = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                length = 0
-            raw = self.rfile.read(length) if length > 0 else b"{}"
+                self._send_json({"ok": False, "error": "Invalid Content-Length header"}, 400)
+                return
+            if raw_len < 0:
+                self._send_json({"ok": False, "error": "Negative Content-Length header"}, 400)
+                return
+            if raw_len > max_post_bytes:
+                self._send_json({"ok": False, "error": "Upload exceeds 256 MiB limit"}, 413)
+                return
+            raw = self.rfile.read(raw_len) if raw_len > 0 else b"{}"
 
             if self.path == "/api/rec_toggle":
                 rc = engine.rec_toggle()
@@ -369,7 +385,9 @@ def run_self_test(donor_arw: Path = None) -> int:
         assert tel0["osd_line"].startswith("cRAW "), f"Unexpected OSD: {tel0['osd_line']}"
         assert tel0["wav_sync"] == 1, f"Expected initial wav_sync=1: {tel0}"
 
-        # Record 16 frames on V90 speed (zero drops) + verify mid-recording ARW hot-swap is rejected!
+        # Record 16 frames on V90 speed (zero drops) + verify mid-recording ARW hot-swap is rejected & leaves no litter!
+        assert not eng.load_uploaded_arw("bad_empty.ARW", b""), "Empty ARW upload must be rejected!"
+        assert not (Path(tmp) / "bad_empty.ARW").exists(), "Rejected upload must not litter out_dir!"
         assert eng.rec_toggle() == 0
         assert not eng.load_uploaded_arw("mid_rec_reject.ARW", b"II*\x00" + b"\x00" * 128), (
             "Expected mid-recording ARW load to be rejected safely!"

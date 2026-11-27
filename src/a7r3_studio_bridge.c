@@ -472,6 +472,11 @@ static void init_synthetic_arw2_scene(StudioContext *st) {
     st->scene_w = 4032U;
     st->scene_h = 2278U;
     st->scene_arw2_strip = (uint8_t *)malloc((size_t)st->scene_w * (size_t)st->scene_h);
+    if (!st->scene_arw2_strip) {
+        st->scene_w = 0U;
+        st->scene_h = 0U;
+        return;
+    }
     a7r3_craw_default_camera_meta(&st->scene_meta);
     /* Neutral 1:1:1 WB for procedural scene */
     st->scene_meta.wb_rggb[0] = 1024;
@@ -557,6 +562,9 @@ int a7r3_studio_init(const char *out_dir) {
 
     g_studio.lpcm_ring_bytes = 65536U;
     g_studio.lpcm_ring       = (uint8_t *)calloc(1U, g_studio.lpcm_ring_bytes);
+    if (!g_studio.lpcm_ring) {
+        return -1;
+    }
     g_studio.sd_speed_mb_s   = 250.0; /* Default UHS-II V90 */
     g_studio.last_peak_l_db  = -60.0;
     g_studio.last_peak_r_db  = -60.0;
@@ -798,7 +806,8 @@ int a7r3_studio_step_frame(void) {
     double pan_u = 0.5 + 0.42 * sin(phase);
     double pan_v = 0.5 + 0.25 * cos(phase * 0.73);
 
-    if (g_studio.rec.ctrl.state != (uint32_t)A7R3_REC_RUNNING || !g_studio.ring_va) {
+    if (g_studio.rec.ctrl.state != (uint32_t)A7R3_REC_RUNNING || !g_studio.ring_va ||
+        !g_studio.scene_arw2_strip || g_studio.scene_w == 0U || g_studio.scene_h == 0U) {
         /* Idle LiveView stereo mic ambient meter animation */
         g_studio.last_peak_l_db = -38.0 + 6.0 * sin(phase * 3.1);
         g_studio.last_peak_r_db = -39.0 + 6.0 * cos(phase * 2.7);

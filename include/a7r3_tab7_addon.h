@@ -121,6 +121,7 @@ typedef struct A7R3Tab7Addon {
     uint32_t           mapped_lpcm_bytes;
     uint32_t           mapped_lpcm_pa;
     int                devmem_fd;
+    uint8_t            devmem_fd_valid;   /* 1 only when `devmem_fd` was opened explicitly (0 in .bss!) */
 
     /* Atomic worker & menu state (never touches `viewUnified2.so` from worker thread!) */
     volatile uint32_t  enabled_ui;        /* 0=OFF, 1=ON (STBY) */

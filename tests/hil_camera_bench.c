@@ -63,6 +63,8 @@ typedef struct SimAstraHw {
     uint32_t max_pool_bytes;
     uint32_t fail_after_direct_writes;
     uint32_t direct_write_calls;
+    uint32_t fail_after_stream_writes;
+    uint32_t stream_write_calls;
     uint64_t direct_write_bytes;
     uint32_t alignment_violations;
 } SimAstraHw;
@@ -176,8 +178,16 @@ static int32_t sim_file_write_direct(void *ctx, int fd, const void *buf_4k_align
 }
 
 static int32_t sim_file_write_stream(void *ctx, int fd, const void *buf, uint32_t bytes) {
-    (void)ctx;
-    return (int32_t)write(fd, buf, (size_t)bytes);
+    SimAstraHw *hw = (SimAstraHw *)ctx;
+    if (hw->fail_after_stream_writes > 0U &&
+        hw->stream_write_calls >= hw->fail_after_stream_writes) {
+        return -1;
+    }
+    ssize_t nw = write(fd, buf, (size_t)bytes);
+    if (nw == (ssize_t)bytes) {
+        hw->stream_write_calls++;
+    }
+    return (int32_t)nw;
 }
 
 static int32_t sim_file_pwrite_header(void *ctx, int fd, uint32_t offset,
@@ -3922,6 +3932,167 @@ static int run_self_tests(const char *tmp_dir) {
         free(backing31);
     }
     printf("  [PASS] Test 31: Mid-clip LPCM resize OOB guard, partial-write read_off sync & stop_and_join salvage\n");
+
+    /* --- Test 32: Zero-init `.bss` fd=0 guard, STANDBY_INACT preservation, path bounds & QUAR ops --- */
+    {
+        /* 32.1: Zero-init `.bss` `A7R3Tab7Addon` (`devmem_fd == 0`, `devmem_fd_valid == 0`) must NEVER close `fd 0`! */
+        A7R3Tab7Addon bss_addon;
+        memset(&bss_addon, 0, sizeof(bss_addon));
+        if (a7r3_tab7_addon_stop_and_join(&bss_addon) != A7R3_OK ||
+            fcntl(0, F_GETFD) < 0 || bss_addon.devmem_fd_valid != 0U) {
+            fprintf(stderr, "FAIL: Test 32.1 zero-init stop_and_join closed stdin fd 0!\n");
+            return 1;
+        }
+
+        /* 32.2 & 32.3: Consumer path bounds, Stage 1 path bounds, start_worker zombie guard,
+         *              quarantine ops guards, write NULL/0 guards & `STANDBY_INACT` preservation! */
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const A7R3InfraFsysSymtab fsys_t32 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+
+        char too_long_230[232];
+        memset(too_long_230, 'a', sizeof(too_long_230) - 1U);
+        too_long_230[0] = '/';
+        too_long_230[sizeof(too_long_230) - 1U] = '\0';
+        A7R3LinuxConsumer cons32;
+        if (a7r3_linux_consumer_init(&cons32, &g_a7r3_shared_ring_ctrl, &fsys_t32, too_long_230) != A7R3_ERR_INVALID_ARG) {
+            fprintf(stderr, "FAIL: Test 32.3 consumer_init accepted overlong >=224B media_dir!\n");
+            return 1;
+        }
+
+        A7R3Tab7Addon addon32;
+        char too_long_52[60];
+        memset(too_long_52, 'b', sizeof(too_long_52) - 1U);
+        too_long_52[0] = '/';
+        too_long_52[sizeof(too_long_52) - 1U] = '\0';
+        (void)a7r3_tab7_addon_init(&addon32, &g_a7r3_shared_ring_ctrl, &fsys_t32, NULL, too_long_52);
+        A7R3BringupStageReport rep32;
+        if (a7r3_bringup_stage1_sd_4k_check(&addon32, &rep32) != A7R3_ERR_INVALID_ARG) {
+            fprintf(stderr, "FAIL: Test 32.3 Stage 1 accepted truncating >48B media_dir!\n");
+            return 1;
+        }
+        addon32.worker_thread_id = 12345UL;
+        if (a7r3_tab7_addon_start_worker(&addon32) != A7R3_ERR_BAD_STATE) {
+            fprintf(stderr, "FAIL: Test 32.3 start_worker allowed unjoined worker_thread_id!\n");
+            return 1;
+        }
+        addon32.worker_thread_id = 0UL;
+
+        const uint32_t kPool160M_32  = 160U * 1024U * 1024U;
+        uint8_t *backing32           = (uint8_t *)calloc(1U, kPool160M_32);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_32;
+        g_mock_liro.pool_backing     = backing32;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_32;
+        g_mock_fsys.ddr1_backing     = backing32;
+
+        A7R3R3V310TargetCtx ctx32;
+        A7R3PlatformOps ops32;
+        (void)a7r3_r3v310_bind_platform(&ops32, &ctx32, &sim_camaif, &fsys_t32);
+        (void)a7r3_liro_producer_bind_symtab(&ctx32, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx32, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index = 32U;
+
+        void *q_va = NULL;
+        ctx32.dma_quarantined = true;
+        if (ops32.alloc_ring_uc(&ctx32, A7R3_DMM_RAW_POOL_ID, 4096U, 4096U, &q_va) != 0U) {
+            fprintf(stderr, "FAIL: Test 32.3 quarantined alloc_ring_uc succeeded!\n");
+            return 1;
+        }
+        ctx32.dmm_allocated = true;
+        ops32.free_ring_uc(&ctx32, 0x80E00000UL, backing32, 4096U);
+        if (!ctx32.dmm_allocated) {
+            fprintf(stderr, "FAIL: Test 32.3 quarantined free_ring_uc freed DMM!\n");
+            return 1;
+        }
+        ctx32.dmm_allocated   = false;
+        ctx32.dma_quarantined = false;
+
+        if (a7r3_liro_producer_start(&ctx32, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 32.2 producer_start failed!\n");
+            return 1;
+        }
+        /* Inject `CMD_STANDBY_INACT` before an `open_clip` failure -> must stay `STANDBY_INACT`! */
+        (void)a7r3_tab7_addon_init(&addon32, &g_a7r3_shared_ring_ctrl, &fsys_t32, NULL, A7R3_FSYS_SLOT1_MOUNT);
+        g_mock_fsys.fail_open_after_calls = 0U;
+        g_mock_fsys.mock_slot1_drive      = 'C';
+        g_mock_fsys.override_c_free_clusters = true;
+        g_mock_fsys.c_free_clusters          = 10U; /* Trigger <64 MiB reserve reject in open_clip */
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_STANDBY_INACT, __ATOMIC_RELEASE);
+        if (a7r3_linux_consumer_open_clip(&addon32.consumer, NULL) != A7R3_ERR_IO_OPEN ||
+            g_a7r3_shared_ring_ctrl.host_cmd != (uint32_t)A7R3_CMD_STANDBY_INACT) {
+            fprintf(stderr, "FAIL: Test 32.2 open_clip failure overwrote CMD_STANDBY_INACT (%u)!\n",
+                    g_a7r3_shared_ring_ctrl.host_cmd);
+            return 1;
+        }
+        g_mock_fsys.override_c_free_clusters = false;
+
+        /* Verify `stop_and_join` also preserves `CMD_STANDBY_INACT` & `file_write_*` reject NULL/0 */
+        if (a7r3_tab7_addon_stop_and_join(&addon32) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.host_cmd != (uint32_t)A7R3_CMD_STANDBY_INACT) {
+            fprintf(stderr, "FAIL: Test 32.2 stop_and_join overwrote CMD_STANDBY_INACT!\n");
+            return 1;
+        }
+        ctx32.open_handles[0] = (void *)0x1;
+        if (ops32.file_write_direct(&ctx32, 0, NULL, 4096U) != -1 ||
+            ops32.file_write_direct(&ctx32, 0, backing32, 0U) != -1 ||
+            ops32.file_write_stream(&ctx32, 0, NULL, 44U) != -1 ||
+            ops32.file_write_stream(&ctx32, 0, backing32, 0U) != -1 ||
+            ops32.file_pwrite_header(&ctx32, 0, 0U, NULL, 44U) != -1) {
+            fprintf(stderr, "FAIL: Test 32.3 r3v310_file_write_* accepted NULL or 0 bytes!\n");
+            return 1;
+        }
+        ctx32.open_handles[0] = NULL;
+        a7r3_liro_producer_tick(&ctx32, &g_a7r3_shared_ring_ctrl); /* Consumes STANDBY_INACT cleanly */
+
+        /* 32.4: `a7r3_craw_recorder` wrapped `drain_lpcm_ring`: `w1` ok, `w2` fail keeps `lpcm_read_off == 0`! */
+        SimAstraHw hw32;
+        memset(&hw32, 0, sizeof(hw32));
+        hw32.lpcm_ring_bytes = 16384U;
+        hw32.lpcm_ring       = (uint8_t *)calloc(1U, hw32.lpcm_ring_bytes);
+        A7R3PlatformOps ops32_rec;
+        bind_sim_ops(&ops32_rec, &hw32);
+
+        A7R3CrawRecorder rec32;
+        (void)a7r3_craw_recorder_init(&rec32, &ops32_rec, tmp_dir);
+        (void)a7r3_craw_attach_lpcm_ring(&rec32, 0x19000000UL, hw32.lpcm_ring, 16384U, 12288U);
+        (void)a7r3_menu_set_enabled(&rec32, true);
+        rec32.ctrl.clip_index = 33U;
+        if (a7r3_craw_on_rec_start(&rec32, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 32.4 rec_start failed!\n");
+            return 1;
+        }
+        /* Initial WAV header write used stream_write_calls == 1; allow w1 (call #2), fail w2 (call #3)! */
+        hw32.fail_after_stream_writes = 2U;
+        a7r3_craw_isr_audio_wp(&rec32, 2048U);
+        if (a7r3_craw_writer_step(&rec32, NULL) != A7R3_ERR_IO_WRITE ||
+            rec32.ctrl.wav_data_bytes != 4096U || rec32.ctrl.lpcm_read_off != 0U) {
+            fprintf(stderr, "FAIL: Test 32.4 recorder wrapped w1/w2 desync (wav=%u roff=%u)!\n",
+                    rec32.ctrl.wav_data_bytes, rec32.ctrl.lpcm_read_off);
+            return 1;
+        }
+        unlink(rec32.craw_path);
+        unlink(rec32.wav_path);
+        free(hw32.lpcm_ring);
+        free(backing32);
+    }
+    printf("  [PASS] Test 32: Zero-init fd=0 guard, STANDBY_INACT preservation, path bounds & wrapped LPCM lockstep\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];
