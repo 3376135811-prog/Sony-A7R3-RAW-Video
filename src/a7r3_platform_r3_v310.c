@@ -291,7 +291,8 @@ static uint32_t r3v310_try_alloc_single_pool(A7R3R3V310TargetCtx *tc,
         uint32_t ext0_size = tc->active_dmm_blk.byte_size; /* Verified @ +0x14 (`0x31CDF4`) */
 
         if (tc->active_dmm_blk.num_extents < 1U || pa == 0U ||
-            ext0_size < bytes || (pa & (align - 1U)) != 0U) {
+            ext0_size < bytes || pa > (0xFFFFFFFFUL - bytes) ||
+            (pa & (align - 1U)) != 0U) {
             (void)syms.dmm_free((uint32_t)tc->active_dmm_blk.blk_handle, 0U);
             continue;
         }
@@ -1685,6 +1686,7 @@ static void v310_consumer_drop_prfile_cache(const A7R3LinuxConsumer *cons) {
 static A7R3Status v310_write_lpcm_staged(A7R3LinuxConsumer *cons,
                                          uint32_t ring_off,
                                          uint32_t bytes,
+                                         uint32_t ring_sz,
                                          uint32_t *inout_wav_total,
                                          uint32_t *inout_wrote_b) {
     uint32_t rem = bytes;
@@ -1714,6 +1716,7 @@ static A7R3Status v310_write_lpcm_staged(A7R3LinuxConsumer *cons,
         rem -= step;
         *inout_wav_total += step;
         *inout_wrote_b   += step;
+        V310_STORE_REL(&cons->shared_ctrl->lpcm_read_off, (off >= ring_sz) ? 0U : off);
         V310_STORE_REL(&cons->shared_ctrl->wav_data_bytes, *inout_wav_total);
     }
     return A7R3_OK;
@@ -1721,9 +1724,12 @@ static A7R3Status v310_write_lpcm_staged(A7R3LinuxConsumer *cons,
 
 static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
     A7R3CrawRingCtrl *ctrl = cons->shared_ctrl;
-    const uint32_t ring_sz = (ctrl ? V310_LOAD_ACQ(&ctrl->lpcm_ring_bytes) : 0U) &
+    const uint32_t ring_sz = cons->active_lpcm_bytes;
+    const uint32_t cur_pa  = ctrl ? V310_LOAD_ACQ(&ctrl->lpcm_phys_base) : 0U;
+    const uint32_t cur_sz  = (ctrl ? V310_LOAD_ACQ(&ctrl->lpcm_ring_bytes) : 0U) &
                              ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
-    if (!cons->wav_hndl || !cons->lpcm_user_va || ring_sz < A7R3_AUDIO_BLOCK_ALIGN) {
+    if (!cons->wav_hndl || !cons->lpcm_user_va || ring_sz < A7R3_AUDIO_BLOCK_ALIGN ||
+        cur_sz != ring_sz || (cons->active_lpcm_pa != 0U && cur_pa != cons->active_lpcm_pa)) {
         return A7R3_OK;
     }
     uint32_t wp = 0U, rp = 0U;
@@ -1747,18 +1753,18 @@ static A7R3Status v310_consumer_drain_lpcm(A7R3LinuxConsumer *cons) {
     if (wp > rp) {
         uint32_t chunk = wp - rp;
         if (chunk > max_add) chunk = max_add;
-        if (v310_write_lpcm_staged(cons, rp, chunk, &cur_wav, &wrote_b) != A7R3_OK) {
+        if (v310_write_lpcm_staged(cons, rp, chunk, ring_sz, &cur_wav, &wrote_b) != A7R3_OK) {
             return A7R3_ERR_IO_WRITE;
         }
     } else {
         uint32_t tail_b = ring_sz - rp;
         uint32_t w1     = (tail_b > max_add) ? max_add : tail_b;
-        if (v310_write_lpcm_staged(cons, rp, w1, &cur_wav, &wrote_b) != A7R3_OK) {
+        if (v310_write_lpcm_staged(cons, rp, w1, ring_sz, &cur_wav, &wrote_b) != A7R3_OK) {
             return A7R3_ERR_IO_WRITE;
         }
         uint32_t rem_add = max_add - w1;
         uint32_t w2      = (wp > rem_add) ? rem_add : wp;
-        if (v310_write_lpcm_staged(cons, 0U, w2, &cur_wav, &wrote_b) != A7R3_OK) {
+        if (v310_write_lpcm_staged(cons, 0U, w2, ring_sz, &cur_wav, &wrote_b) != A7R3_OK) {
             return A7R3_ERR_IO_WRITE;
         }
     }
@@ -1895,8 +1901,10 @@ static void v310_consumer_patch_and_close_files(A7R3LinuxConsumer *cons) {
             (void)cons->fsys.fsys_flush(cons->wav_hndl);
         }
         (void)cons->fsys.fsys_close(cons->wav_hndl);
-        cons->wav_hndl = NULL;
+        cons->wav_hndl          = NULL;
     }
+    cons->active_lpcm_pa    = 0U;
+    cons->active_lpcm_bytes = 0U;
 }
 
 static A7R3Status v310_consumer_rollover_segment(A7R3LinuxConsumer *cons,
@@ -2228,6 +2236,8 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
                           (cons->lpcm_user_va != NULL) &&
                           (lpcm_bytes >= A7R3_AUDIO_BLOCK_ALIGN);
 
+    cons->active_lpcm_pa    = want_wav ? V310_LOAD_ACQ(&ctrl->lpcm_phys_base) : 0U;
+    cons->active_lpcm_bytes = want_wav ? lpcm_bytes : 0U;
     cons->craw_hndl = NULL;
     cons->wav_hndl  = NULL;
     /* Refuse to create empty 4KB/44B stub files if the SD card already has `< 64 MiB` free! */

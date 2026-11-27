@@ -863,8 +863,8 @@ def cmd_unpack(args):
     src_stride = int(meta.get("pitch_bytes", 0)) or width
     crop_x = int(meta.get("crop_x_px", 0))
     crop_y = int(meta.get("crop_y_lines", 0))
-    if (crop_x % 32) != 0 or (crop_y % 2) != 0:
-        raise ValueError(f"Invalid ARW2 crop offset ({crop_x}, {crop_y}): require crop_x%32==0, crop_y%2==0.")
+    if crop_x < 0 or crop_y < 0 or (crop_x % 32) != 0 or (crop_y % 2) != 0:
+        raise ValueError(f"Invalid ARW2 crop offset ({crop_x}, {crop_y}): require crop_x>=0, crop_y>=0, crop_x%32==0, crop_y%2==0.")
     if src_stride < crop_x + width:
         raise ValueError(f"Invalid row pitch_bytes ({src_stride}) < crop_x ({crop_x}) + width ({width}).")
 

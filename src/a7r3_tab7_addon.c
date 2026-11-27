@@ -641,6 +641,12 @@ A7R3Status a7r3_tab7_addon_stop_and_join(A7R3Tab7Addon *addon) {
         addon->worker_thread_id = 0UL;
     }
 
+    if (TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
+        a7r3_linux_consumer_abort_salvage(&addon->consumer);
+        TAB7_STORE_REL(&addon->clip_open,     0U);
+        TAB7_STORE_REL(&addon->rec_requested, 0U);
+    }
+
     if (addon->mapped_lpcm_base != NULL && addon->mapped_lpcm_bytes > 0U) {
         (void)munmap(addon->mapped_lpcm_base, (size_t)addon->mapped_lpcm_bytes);
         addon->mapped_lpcm_base      = NULL;

@@ -370,6 +370,8 @@ typedef struct A7R3LinuxConsumer {
     uint32_t            seg_first_frame;  /* Global clip frame index at start of active segment */
     uint32_t            seg_written_frames;/* Frames written into active `.CRW/.Cxx` segment */
     uint32_t            sd_cluster_bytes; /* Cached SD cluster size from `Fsys_GetFreeSpace` (0 if unknown) */
+    uint32_t            active_lpcm_pa;   /* Snapshot of `lpcm_phys_base` at `open_clip` */
+    uint32_t            active_lpcm_bytes;/* Snapshot of `lpcm_ring_bytes` at `open_clip` */
     char                media_dir[224];   /* Dynamic PrFILE2 drive ("A:".."Z:") or host dir */
     char                craw_path[256];
     char                wav_path[256];

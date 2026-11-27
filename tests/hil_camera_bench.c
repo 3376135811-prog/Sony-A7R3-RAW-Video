@@ -3804,6 +3804,125 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 30: Pre-open REC cancel unlock, stalled Stage-3 timeout & non-pow2 ring fallback\n");
 
+    /* --- Test 31: Mid-clip LPCM resize OOB guard, partial-write `lpcm_read_off` sync & `stop_and_join` salvage --- */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const A7R3InfraFsysSymtab fsys_t31 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+
+        const uint32_t kPool160M_31  = 160U * 1024U * 1024U;
+        uint8_t *backing31           = (uint8_t *)calloc(1U, kPool160M_31);
+        uint8_t *lpcm31              = (uint8_t *)calloc(1U, 32768U);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_31;
+        g_mock_liro.pool_backing     = backing31;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_31;
+        g_mock_fsys.ddr1_backing     = backing31;
+
+        A7R3R3V310TargetCtx ctx31;
+        memset(&ctx31, 0, sizeof(ctx31));
+        (void)a7r3_liro_producer_bind_symtab(&ctx31, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx31, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index      = 31U;
+        g_a7r3_shared_ring_ctrl.lpcm_phys_base  = 0x19000000UL;
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+        g_a7r3_shared_ring_ctrl.lpcm_write_off  = 0U;
+
+        A7R3LinuxConsumer cons31;
+        (void)a7r3_linux_consumer_init(&cons31, &g_a7r3_shared_ring_ctrl, &fsys_t31, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_linux_consumer_attach_lpcm(&cons31, lpcm31);
+
+        if (a7r3_liro_producer_start(&ctx31, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK ||
+            a7r3_linux_consumer_open_clip(&cons31, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 31.1 start/open failed!\n");
+            return 1;
+        }
+
+        /* 31.1: Mid-clip LPCM resize (32768 -> 65536) & PA move must NEVER read past 32 KiB mmap! */
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 65536U;
+        g_a7r3_shared_ring_ctrl.lpcm_write_off  = 49152U;
+        if (a7r3_linux_consumer_step(&cons31, NULL) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.wav_data_bytes != 0U) {
+            fprintf(stderr, "FAIL: Test 31.1 mid-clip LPCM resize was not safely skipped!\n");
+            return 1;
+        }
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+        g_a7r3_shared_ring_ctrl.lpcm_phys_base  = 0x19020000UL;
+        g_a7r3_shared_ring_ctrl.lpcm_write_off  = 8192U;
+        if (a7r3_linux_consumer_step(&cons31, NULL) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.wav_data_bytes != 0U) {
+            fprintf(stderr, "FAIL: Test 31.1 mid-clip LPCM PA change was not safely skipped!\n");
+            return 1;
+        }
+        g_a7r3_shared_ring_ctrl.lpcm_phys_base = 0x19000000UL;
+
+        /* 31.2: Partial 4KB chunk failure advances `lpcm_read_off` in lockstep with `wav_data_bytes`! */
+        g_a7r3_shared_ring_ctrl.lpcm_write_off  = 8192U;
+        g_mock_fsys.stream_write_calls            = 0U;
+        g_mock_fsys.fail_stream_write_after_calls = 1U;
+        g_mock_fsys.fail_stream_write_once        = true;
+        if (a7r3_linux_consumer_step(&cons31, NULL) != A7R3_ERR_IO_WRITE ||
+            g_a7r3_shared_ring_ctrl.wav_data_bytes != 4096U ||
+            g_a7r3_shared_ring_ctrl.lpcm_read_off != 4096U) {
+            fprintf(stderr, "FAIL: Test 31.2 partial LPCM read_off desync (wav=%u roff=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.wav_data_bytes, g_a7r3_shared_ring_ctrl.lpcm_read_off);
+            return 1;
+        }
+        g_mock_fsys.fail_stream_write_after_calls = 0U;
+        a7r3_liro_producer_stop_dma(&ctx31, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_release_ring(&ctx31, &g_a7r3_shared_ring_ctrl);
+
+        char p32_crw[256], p32_wav[256];
+        snprintf(p32_crw, sizeof(p32_crw), "%s/MOV00032.CRW", tmp_dir);
+        snprintf(p32_wav, sizeof(p32_wav), "%s/MOV00032.WAV", tmp_dir);
+        unlink(p32_crw); unlink(p32_wav);
+
+        /* 31.3: `a7r3_tab7_addon_stop_and_join` without worker thread still salvages & closes `clip_open`! */
+        A7R3Tab7Addon addon31;
+        (void)a7r3_tab7_addon_init(&addon31, &g_a7r3_shared_ring_ctrl, &fsys_t31, NULL, A7R3_FSYS_SLOT1_MOUNT);
+        if (a7r3_liro_producer_start(&ctx31, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK ||
+            a7r3_linux_consumer_open_clip(&addon31.consumer, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 31.3 open failed!\n");
+            return 1;
+        }
+        addon31.clip_open     = 1U;
+        addon31.rec_requested = 1U;
+        if (a7r3_tab7_addon_stop_and_join(&addon31) != A7R3_OK ||
+            addon31.clip_open != 0U || addon31.rec_requested != 0U ||
+            addon31.consumer.craw_hndl != NULL ||
+            g_a7r3_shared_ring_ctrl.consumer_ack_st != (uint32_t)A7R3_REC_ARMED) {
+            fprintf(stderr, "FAIL: Test 31.3 stop_and_join leaked clip_open=%u hndl=%p ack=%u!\n",
+                    addon31.clip_open, (void *)addon31.consumer.craw_hndl,
+                    g_a7r3_shared_ring_ctrl.consumer_ack_st);
+            return 1;
+        }
+        a7r3_liro_producer_stop_dma(&ctx31, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_release_ring(&ctx31, &g_a7r3_shared_ring_ctrl);
+
+        char p33_crw[256];
+        snprintf(p33_crw, sizeof(p33_crw), "%s/MOV00033.CRW", tmp_dir);
+        unlink(p33_crw);
+        free(lpcm31);
+        free(backing31);
+    }
+    printf("  [PASS] Test 31: Mid-clip LPCM resize OOB guard, partial-write read_off sync & stop_and_join salvage\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 18; ++ci) {

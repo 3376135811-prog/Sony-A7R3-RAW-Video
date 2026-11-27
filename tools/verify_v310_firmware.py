@@ -156,6 +156,9 @@ def verify_built_artifacts(build_dir: Path) -> None:
     assert magic == b"A7R3MOD2" and abi_ver == 2, f"Bad cave header magic: {magic!r} v{abi_ver}"
     assert cave_base == 0x647EC000 and ring_pa == 0x047EC040 and ring_vma == 0x647EC040
     assert def_slot_vma == 0x6467B0D8 and def_orig_vma == 0x63BFE933
+    assert cave_raw[0x40:0xC0] == b"\x00" * 128, (
+        "RingCtrl (+0x40..+0xBF) in cave .bin must be clean zero at boot!"
+    )
     for nm, fn_vma in (
         ("isr_irq0f_vma", isr_vma),
         ("tick_entry_vma", tick_vma),
