@@ -834,6 +834,172 @@ def find_spanned_segments(craw_path: Path) -> list[Path]:
     return segs
 
 
+def _is_matching_spanned_segment(
+    seg_hdr: dict,
+    seg_ord: int,
+    exp_first: int,
+    width: int,
+    height: int,
+    slot_bytes: int,
+    src_stride: int,
+    crop_x: int,
+    crop_y: int,
+    iso: int,
+    shutter_den: int,
+) -> bool:
+    """Validate that a continuation `.C01..C99` segment belongs to the exact same take."""
+    seg_stride = int(seg_hdr.get("pitch_bytes", 0)) or int(seg_hdr.get("width", 0))
+    return (
+        int(seg_hdr.get("enc_type", 2)) == 2
+        and int(seg_hdr.get("segment_index", -1)) == seg_ord
+        and int(seg_hdr.get("first_frame_idx", -1)) == exp_first
+        and int(seg_hdr.get("width", 0)) == width
+        and int(seg_hdr.get("height", 0)) == height
+        and int(seg_hdr.get("frame_bytes", 0)) == slot_bytes
+        and seg_stride == src_stride
+        and int(seg_hdr.get("crop_x_px", 0)) == crop_x
+        and int(seg_hdr.get("crop_y_lines", 0)) == crop_y
+        and int(seg_hdr.get("iso", 0)) == iso
+        and int(seg_hdr.get("shutter_den", 0)) == shutter_den
+    )
+
+
+def discover_craw_clips(input_path: Path, recursive: bool = False) -> list[Path]:
+    """Discover primary `.CRW`/`.CRAW` clips in a file or directory (ignoring macOS dotfiles & `.C01..C99`)."""
+    p = Path(input_path)
+    if p.is_file():
+        return [p] if (not p.name.startswith(".") and p.suffix.upper() in (".CRW", ".CRAW")) else []
+    if not p.is_dir():
+        return []
+    candidates = p.rglob("*") if recursive else p.iterdir()
+    seen: set[Path] = set()
+    clips: list[Path] = []
+    for item in candidates:
+        if not item.is_file() or item.suffix.upper() not in (".CRW", ".CRAW"):
+            continue
+        rel_parts = item.relative_to(p).parts
+        if any(part.startswith(".") for part in rel_parts):
+            continue
+        res = item.resolve()
+        if res not in seen:
+            seen.add(res)
+            clips.append(item)
+    clips.sort(key=lambda c: (str(c.parent), c.name.upper()))
+    return clips
+
+
+def inspect_craw_clip(craw_path: Path) -> dict:
+    """Inspect an `.CRW`/`.CRAW` clip (and spanned `.C01..C99` + companion `.WAV`) without decoding pixels."""
+    craw_path = Path(craw_path)
+    seg0_sz = craw_path.stat().st_size
+    with open(craw_path, "rb") as f:
+        probe = f.read(CRAW_HEADER_SIZE)
+    hdr_meta = unpack_craw_header(probe)
+
+    wav_src = find_companion_wav(craw_path)
+    has_wav = False
+    wav_needs_salvage = False
+    if wav_src is not None:
+        wsz = wav_src.stat().st_size
+        if wsz >= 48:
+            with open(wav_src, "rb") as wf:
+                wh = wf.read(44)
+            if len(wh) == 44 and wh[:4] == b"RIFF" and wh[8:12] == b"WAVE" and wh[36:40] == b"data":
+                riff_decl = struct.unpack_from("<I", wh, 4)[0]
+                decl_data = struct.unpack_from("<I", wh, 40)[0]
+                actual_pcm = min(0xFFFF0000, (wsz - 44) & ~3)
+                if actual_pcm >= 4:
+                    has_wav = True
+                    target_pcm = (decl_data & ~3) if (0 < decl_data <= actual_pcm) else actual_pcm
+                    expected_riff = min(0xFFFFFFFF, 36 + target_pcm)
+                    wav_needs_salvage = (
+                        decl_data != target_pcm
+                        or riff_decl != expected_riff
+                        or wsz != 44 + target_pcm
+                    )
+
+    if hdr_meta is None:
+        return {
+            "path": str(craw_path),
+            "name": craw_path.name,
+            "valid_header": False,
+            "file_bytes": seg0_sz,
+            "total_bytes": seg0_sz,
+            "segments": 1,
+            "total_frames": 0,
+            "duration_s": 0.0,
+            "has_wav": has_wav,
+            "wav_path": str(wav_src) if wav_src else None,
+            "wav_needs_salvage": wav_needs_salvage,
+            "power_loss_unpatched": False,
+        }
+
+    width = int(hdr_meta.get("width", 0))
+    height = int(hdr_meta.get("height", 0))
+    fps_num = int(hdr_meta.get("fps_num", 24000)) or 24000
+    fps_den = int(hdr_meta.get("fps_den", 1001)) or 1001
+    src_stride = int(hdr_meta.get("pitch_bytes", 0)) or width
+    crop_x = int(hdr_meta.get("crop_x_px", 0))
+    crop_y = int(hdr_meta.get("crop_y_lines", 0))
+    slot_bytes = int(hdr_meta.get("frame_bytes", 0)) or (
+        src_stride * max(height + crop_y, int(hdr_meta.get("raw_lines", 0)))
+    )
+    iso = int(hdr_meta.get("iso", 0))
+    shutter_den = int(hdr_meta.get("shutter_den", 0))
+    start_tc = int(hdr_meta.get("first_frame_idx", 0))
+
+    segments = find_spanned_segments(craw_path)
+    total_frames = 0
+    valid_segments = 0
+    total_bytes = 0
+    power_loss_unpatched = False
+
+    if slot_bytes > 0 and width > 0 and height > 0:
+        for seg_ord, seg_path in enumerate(segments):
+            s_sz = seg_path.stat().st_size
+            with open(seg_path, "rb") as sf:
+                s_hdr = unpack_craw_header(sf.read(CRAW_HEADER_SIZE))
+            if s_hdr is None:
+                break
+            if seg_ord > 0 and not _is_matching_spanned_segment(
+                s_hdr, seg_ord, start_tc + total_frames, width, height,
+                slot_bytes, src_stride, crop_x, crop_y, iso, shutter_den
+            ):
+                break
+            s_decl = int(s_hdr.get("total_frames", 0))
+            s_avail = max(0, s_sz - CRAW_HEADER_SIZE) // slot_bytes
+            if seg_ord == 0 and s_decl == 0 and s_avail > 0:
+                power_loss_unpatched = True
+            s_frames = min(s_avail, s_decl) if s_decl > 0 else s_avail
+            total_frames += s_frames
+            valid_segments += 1
+            total_bytes += s_sz
+
+    fps = fps_num / max(1, fps_den)
+    duration_s = total_frames / fps if fps > 0.0 else 0.0
+    return {
+        "path": str(craw_path),
+        "name": craw_path.name,
+        "valid_header": True,
+        "width": width,
+        "height": height,
+        "fps_num": fps_num,
+        "fps_den": fps_den,
+        "fps": round(fps, 3),
+        "iso": iso,
+        "shutter_den": shutter_den,
+        "frame_bytes": slot_bytes,
+        "segments": valid_segments or 1,
+        "total_frames": total_frames,
+        "duration_s": round(duration_s, 2),
+        "total_bytes": total_bytes or seg0_sz,
+        "has_wav": has_wav,
+        "wav_path": str(wav_src) if wav_src else None,
+        "wav_needs_salvage": wav_needs_salvage,
+        "power_loss_unpatched": power_loss_unpatched,
+    }
+
+
 def cmd_unpack(args):
     craw_path = Path(args.input)
     segments = find_spanned_segments(craw_path)
@@ -953,20 +1119,9 @@ def cmd_unpack(args):
                     break
                 if seg_ord > 0:
                     # Reject stale leftover `.C01..C99` files from an earlier Pure-RAM battery session!
-                    exp_first = start_tc_frame + unpacked_count
-                    seg_stride = int(seg_hdr.get("pitch_bytes", 0)) or int(seg_hdr.get("width", 0))
-                    if (
-                        int(seg_hdr.get("enc_type", 2)) != 2
-                        or int(seg_hdr.get("segment_index", -1)) != seg_ord
-                        or int(seg_hdr.get("first_frame_idx", -1)) != exp_first
-                        or int(seg_hdr.get("width", 0)) != width
-                        or int(seg_hdr.get("height", 0)) != height
-                        or int(seg_hdr.get("frame_bytes", 0)) != slot_bytes
-                        or seg_stride != src_stride
-                        or int(seg_hdr.get("crop_x_px", 0)) != crop_x
-                        or int(seg_hdr.get("crop_y_lines", 0)) != crop_y
-                        or int(seg_hdr.get("iso", 0)) != iso
-                        or int(seg_hdr.get("shutter_den", 0)) != shutter_den
+                    if not _is_matching_spanned_segment(
+                        seg_hdr, seg_ord, start_tc_frame + unpacked_count,
+                        width, height, slot_bytes, src_stride, crop_x, crop_y, iso, shutter_den
                     ):
                         break
                 seg_decl = int(seg_hdr.get("total_frames", 0))
@@ -1033,6 +1188,155 @@ def cmd_unpack(args):
         salv_note = " [auto-repaired power-loss RIFF/data header!]" if salvaged_wav else ""
         print(f"               Audio: Bundled sync {bundled_wav.name}{salv_note} (DaVinci Resolve auto-marries WAV)")
     print(f"               Engine: {accel} | Time: {dt*1000:.1f} ms ({total_frames/max(dt,1e-6):.1f} fps)")
+    return {
+        "frames": total_frames,
+        "segments": used_segments,
+        "output_dir": str(out_dir),
+        "bundled_wav": str(bundled_wav) if bundled_wav else None,
+        "salvaged_wav": salvaged_wav,
+    }
+
+
+def _fmt_size_bytes(nbytes: int) -> str:
+    if nbytes >= (1024 * 1024 * 1024):
+        return f"{nbytes / (1024 ** 3):.2f} GiB"
+    return f"{nbytes / (1024 ** 2):.1f} MiB"
+
+
+def cmd_inspect(args) -> list[dict]:
+    root = Path(args.input)
+    clips = discover_craw_clips(root, recursive=bool(getattr(args, "recursive", False)))
+    reports = [inspect_craw_clip(c) for c in clips]
+    if getattr(args, "json", False):
+        print(json.dumps(reports, ensure_ascii=False, indent=2))
+        return reports
+
+    if not reports:
+        print(f"[inspect] No .CRW / .CRAW clips found in {root}")
+        return reports
+
+    print(f"[inspect] Found {len(reports)} cRAW clip(s) under {root}:")
+    total_frames_all = 0
+    total_bytes_all = 0
+    for idx, rep in enumerate(reports, start=1):
+        sz_str = _fmt_size_bytes(int(rep.get("total_bytes", 0)))
+        if not rep.get("valid_header"):
+            print(f"  {idx:>2}. {rep['name']:<14} | NO HEADER / RAW ({sz_str})")
+            total_bytes_all += int(rep.get("total_bytes", 0))
+            continue
+        f_cnt = int(rep["total_frames"])
+        dur = float(rep["duration_s"])
+        mins = int(dur // 60)
+        secs = dur - mins * 60
+        seg_txt = f"{rep['segments']}seg"
+        wav_txt = "WAV+repair" if rep["wav_needs_salvage"] else ("WAV" if rep["has_wav"] else "noWAV")
+        hdr_note = " [salvage]" if rep["power_loss_unpatched"] else ""
+        print(
+            f"  {idx:>2}. {rep['name']:<14} | {rep['width']}x{rep['height']} @ {rep['fps']:.3f}p | "
+            f"{f_cnt:>5}f ({mins:02d}:{secs:04.1f}) | ISO {rep['iso']:<5} 1/{rep['shutter_den']}s | "
+            f"{seg_txt} | {wav_txt:<10} | {sz_str}{hdr_note}"
+        )
+        total_frames_all += f_cnt
+        total_bytes_all += int(rep["total_bytes"])
+    print(f"[inspect] Total: {len(reports)} clip(s), {total_frames_all} frames, {_fmt_size_bytes(total_bytes_all)}")
+    return reports
+
+
+def _bundle_name_for_clip(clip: Path, root: Path, used_names: set[str]) -> str:
+    base = clip.stem
+    if base not in used_names:
+        used_names.add(base)
+        return base
+    rel_parent = clip.parent.relative_to(root) if root.is_dir() else Path()
+    parts = [p for p in rel_parent.parts if p not in (".", "")]
+    prefix = "_".join(parts)
+    cand = f"{prefix}_{base}" if prefix else f"{base}_{len(used_names)}"
+    while cand in used_names:
+        cand = f"{cand}_dup"
+    used_names.add(cand)
+    return cand
+
+
+def cmd_batch(args) -> dict:
+    in_root = Path(args.input_dir)
+    out_root = Path(args.output_dir)
+    recursive = bool(getattr(args, "recursive", False))
+    overwrite = bool(getattr(args, "overwrite", False))
+    no_audio = bool(getattr(args, "no_audio", False))
+    max_frames = getattr(args, "max_frames", None)
+    no_hotpixel_fix = bool(getattr(args, "no_hotpixel_fix", False))
+
+    if max_frames is not None and max_frames <= 0:
+        raise ValueError("Max frames (--max-frames) must be >= 1.")
+
+    clips = discover_craw_clips(in_root, recursive=recursive)
+    if not clips:
+        print(f"[batch] No .CRW / .CRAW clips found in {in_root}")
+        return {"converted": 0, "skipped": 0, "failed": [("scan", f"No clips in {in_root}")], "total_frames": 0}
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    used_names: set[str] = set()
+    converted = 0
+    skipped = 0
+    failed: list[tuple[str, str]] = []
+    total_frames = 0
+
+    for idx, clip in enumerate(clips, start=1):
+        bname = _bundle_name_for_clip(clip, in_root, used_names)
+        clip_out_dir = out_root / f"{bname}.cinemadng"
+        info = inspect_craw_clip(clip)
+        exp_frames = int(info.get("total_frames", 0))
+        if max_frames is not None and exp_frames > 0:
+            exp_frames = min(exp_frames, max_frames)
+        want_wav = (not no_audio) and bool(info.get("has_wav", False))
+
+        if not overwrite and clip_out_dir.is_dir() and exp_frames > 0:
+            existing_dngs = len(list(clip_out_dir.glob("*.dng")))
+            wav_ok = (not want_wav) or (clip_out_dir / f"{clip_out_dir.stem}.wav").is_file()
+            if existing_dngs == exp_frames and wav_ok:
+                skipped += 1
+                print(f"[batch] [{idx}/{len(clips)}] SKIP {clip.name} -> {clip_out_dir.name} ({existing_dngs}f already complete)")
+                continue
+
+        if clip_out_dir.is_dir():
+            for stale_dng in clip_out_dir.glob("*.dng"):
+                stale_dng.unlink()
+            stale_wav = clip_out_dir / f"{clip_out_dir.stem}.wav"
+            if stale_wav.exists():
+                stale_wav.unlink()
+
+        print(f"[batch] [{idx}/{len(clips)}] UNPACK {clip.name} -> {clip_out_dir.name}")
+        clip_args = argparse.Namespace(
+            input=str(clip),
+            output_dir=str(clip_out_dir),
+            audio=None,
+            no_audio=no_audio,
+            donor_arw=getattr(args, "donor_arw", None),
+            width=getattr(args, "width", None),
+            height=getattr(args, "height", None),
+            max_frames=max_frames,
+            no_hotpixel_fix=no_hotpixel_fix,
+        )
+        try:
+            res = cmd_unpack(clip_args)
+            converted += 1
+            total_frames += int(res.get("frames", 0))
+        except Exception as exc:
+            failed.append((clip.name, str(exc)))
+            print(f"[batch] [{idx}/{len(clips)}] FAIL {clip.name}: {exc}", file=sys.stderr)
+
+    dt = time.perf_counter() - t0
+    print(
+        f"[batch] Summary: {converted} converted ({total_frames} frames), "
+        f"{skipped} skipped, {len(failed)} failed | Elapsed: {dt:.2f}s"
+    )
+    return {
+        "converted": converted,
+        "skipped": skipped,
+        "failed": failed,
+        "total_frames": total_frames,
+    }
 
 
 def main():
@@ -1060,8 +1364,29 @@ def main():
     sp_unp.add_argument("--no-hotpixel-fix", action="store_true", help="Disable same-CFA isolated hot/PDAF spike filter")
     sp_unp.set_defaults(func=cmd_unpack)
 
+    sp_ins = sub.add_parser("inspect", help="Inspect one clip or an entire SD card folder without decoding pixels")
+    sp_ins.add_argument("--input", required=True, help="Input .CRW/.CRAW file or SD card root directory")
+    sp_ins.add_argument("--recursive", action="store_true", help="Scan subdirectories recursively")
+    sp_ins.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    sp_ins.set_defaults(func=cmd_inspect)
+
+    sp_bat = sub.add_parser("batch", help="Batch-unpack all .CRW/.CRAW clips (+spanned .C01..C99 & .WAV) in a folder")
+    sp_bat.add_argument("--input-dir", required=True, help="SD card folder containing MOV*.CRW / .WAV clips")
+    sp_bat.add_argument("--output-dir", required=True, help="Destination directory for MOVxxxxx.cinemadng bundles")
+    sp_bat.add_argument("--recursive", action="store_true", help="Scan subdirectories recursively")
+    sp_bat.add_argument("--overwrite", action="store_true", help="Re-unpack clips even if output bundle is already complete")
+    sp_bat.add_argument("--no-audio", action="store_true", help="Skip bundling companion .WAV audio")
+    sp_bat.add_argument("--donor-arw", help="Optional donor .ARW override (only needed for headerless streams)")
+    sp_bat.add_argument("--width", type=int, help="Width override for headerless streams")
+    sp_bat.add_argument("--height", type=int, help="Height override for headerless streams")
+    sp_bat.add_argument("--max-frames", type=int, help="Max frames to unpack per clip")
+    sp_bat.add_argument("--no-hotpixel-fix", action="store_true", help="Disable same-CFA isolated hot/PDAF spike filter")
+    sp_bat.set_defaults(func=cmd_batch)
+
     args = ap.parse_args()
-    args.func(args)
+    res = args.func(args)
+    if args.cmd == "batch" and isinstance(res, dict) and res.get("failed"):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

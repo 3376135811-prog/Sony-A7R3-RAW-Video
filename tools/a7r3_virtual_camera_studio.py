@@ -467,6 +467,52 @@ def run_self_test(donor_arw: Path = None) -> int:
             assert not busy_res["ok"], f"Expected unpack_lock contention rejection: {busy_res}"
         finally:
             eng.unpack_lock.release()
+
+        # Verify card-level `discover_craw_clips`, `inspect`, and `batch` (spanned .C01, WAV salvage, AppleDouble ignore, resume & overwrite)
+        sd_dir = Path(tmp) / "sd_card"
+        dng_out_root = Path(tmp) / "batch_out"
+        sd_dir.mkdir(parents=True, exist_ok=True)
+        clip1_h0 = unpacker_mod.pack_craw_header(32, 2, total_frames=2, segment_index=0, first_frame_idx=0)
+        clip1_h1 = unpacker_mod.pack_craw_header(32, 2, total_frames=2, segment_index=1, first_frame_idx=2)
+        clip2_h0 = unpacker_mod.pack_craw_header(32, 2, total_frames=3, audio_rate_hz=0, audio_channels=0, audio_bits=0)
+        frame_64b = (bytes(corrupt_blk) + bytes(corrupt_blk)) * 2
+        (sd_dir / "MOV00001.CRW").write_bytes(clip1_h0 + frame_64b[:64] * 2)
+        (sd_dir / "MOV00001.C01").write_bytes(clip1_h1 + frame_64b[:64] * 2)
+        (sd_dir / "MOV00001.WAV").write_bytes(wav_hdr_bad + b"\x11\x22\x33\x44" * 16)
+        (sd_dir / "MOV00002.CRW").write_bytes(clip2_h0 + frame_64b[:64] * 3)
+        (sd_dir / "._MOV00001.CRW").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 64)  # macOS AppleDouble noise
+        (sd_dir / "MOV00003.CRW").write_bytes(unpacker_mod.pack_craw_header(32, 2, total_frames=0))  # 0-frame stub
+
+        found_clips = unpacker_mod.discover_craw_clips(sd_dir)
+        assert [c.name for c in found_clips] == ["MOV00001.CRW", "MOV00002.CRW", "MOV00003.CRW"], (
+            f"Unexpected clip discovery: {found_clips}"
+        )
+        insp1 = unpacker_mod.inspect_craw_clip(sd_dir / "MOV00001.CRW")
+        assert insp1["valid_header"] and insp1["segments"] == 2 and insp1["total_frames"] == 4
+        assert insp1["has_wav"] and insp1["wav_needs_salvage"], f"Bad inspect telemetry: {insp1}"
+        insp_all = unpacker_mod.cmd_inspect(argparse.Namespace(input=str(sd_dir), recursive=False, json=True))
+        assert len(insp_all) == 3
+
+        b_res1 = unpacker_mod.cmd_batch(argparse.Namespace(
+            input_dir=str(sd_dir), output_dir=str(dng_out_root),
+            recursive=False, overwrite=False, no_audio=False, max_frames=None, no_hotpixel_fix=True,
+        ))
+        assert b_res1["converted"] == 2 and b_res1["skipped"] == 0 and len(b_res1["failed"]) == 1, f"Bad batch pass1: {b_res1}"
+        assert len(list((dng_out_root / "MOV00001.cinemadng").glob("*.dng"))) == 4
+        assert (dng_out_root / "MOV00001.cinemadng" / "MOV00001.wav").stat().st_size == 44 + 64
+        assert len(list((dng_out_root / "MOV00002.cinemadng").glob("*.dng"))) == 3
+
+        b_res2 = unpacker_mod.cmd_batch(argparse.Namespace(
+            input_dir=str(sd_dir), output_dir=str(dng_out_root),
+            recursive=False, overwrite=False, no_audio=False, max_frames=None, no_hotpixel_fix=True,
+        ))
+        assert b_res2["converted"] == 0 and b_res2["skipped"] == 2 and len(b_res2["failed"]) == 1, f"Bad batch resume: {b_res2}"
+
+        b_res3 = unpacker_mod.cmd_batch(argparse.Namespace(
+            input_dir=str(sd_dir), output_dir=str(dng_out_root),
+            recursive=False, overwrite=True, no_audio=False, max_frames=None, no_hotpixel_fix=True,
+        ))
+        assert b_res3["converted"] == 2 and b_res3["skipped"] == 0 and len(b_res3["failed"]) == 1, f"Bad batch overwrite: {b_res3}"
     print("[Studio Self-Test] ALL CHECKS PASSED!")
     return 0
 
