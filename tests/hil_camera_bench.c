@@ -411,18 +411,25 @@ typedef struct MockInfraFsysState {
     bool     prfile_data_cache_dirty;
     uint32_t direct_cache_hazard_hits;
     uint32_t seek_unaligned_errors;
+    uint32_t flush_calls;
     char     prfile_drive_dir[224];
     int32_t  mock_slot1_drive;
+    int32_t  mock_slot2_drive;
 } MockInfraFsysState;
 
 static MockInfraFsysState g_mock_fsys;
 
 static int32_t mock_fsys_get_drive_letter(const char *dev_path) {
-    if (!dev_path || g_mock_fsys.mock_slot1_drive < 'A' || g_mock_fsys.mock_slot1_drive > 'Z') {
+    if (!dev_path) {
         return -1;
     }
-    if (strcmp(dev_path, A7R3_FSYS_SLOT1_PART) == 0 || strcmp(dev_path, A7R3_FSYS_SLOT1_MOUNT) == 0) {
+    if ((strcmp(dev_path, A7R3_FSYS_SLOT1_PART) == 0 || strcmp(dev_path, A7R3_FSYS_SLOT1_MOUNT) == 0) &&
+        g_mock_fsys.mock_slot1_drive >= 'A' && g_mock_fsys.mock_slot1_drive <= 'Z') {
         return g_mock_fsys.mock_slot1_drive;
+    }
+    if ((strcmp(dev_path, A7R3_FSYS_SLOT2_PART) == 0 || strcmp(dev_path, A7R3_FSYS_SLOT2_MOUNT) == 0) &&
+        g_mock_fsys.mock_slot2_drive >= 'A' && g_mock_fsys.mock_slot2_drive <= 'Z') {
+        return g_mock_fsys.mock_slot2_drive;
     }
     return -1;
 }
@@ -441,16 +448,18 @@ static int32_t mock_fsys_get_free_space(int32_t drive_letter, void *out_info40) 
         fs->bytes_per_dirent    = 32U;
         return 0;
     }
-    if (drive_letter == 'C') {
+    if (drive_letter == 'C' || drive_letter == 'D') {
         /* Simulated 128 GiB UHS-II V90 exFAT SDXC card (512 B/sec * 256 sec/clst = 128 KiB) */
-        uint32_t free_cl = g_mock_fsys.override_c_free_clusters
+        uint32_t free_cl = (drive_letter == 'C' && g_mock_fsys.override_c_free_clusters)
                                ? g_mock_fsys.c_free_clusters
                                : 900000U; /* ~109.86 GiB free */
         fs->total_clusters      = 1048576U;
         fs->free_clusters       = free_cl;
         fs->free_block_clusters = free_cl;
         fs->bytes_per_sector    = 512U;
-        fs->sectors_per_cluster = (g_mock_fsys.override_c_spc > 0U) ? g_mock_fsys.override_c_spc : 256U;
+        fs->sectors_per_cluster = (drive_letter == 'C' && g_mock_fsys.override_c_spc > 0U)
+                                      ? g_mock_fsys.override_c_spc
+                                      : 256U;
         fs->bytes_per_dirent    = 32U;
         return 0;
     }
@@ -622,7 +631,11 @@ static int32_t mock_fsys_seek(void *hndl, int64_t offset, int32_t whence, int64_
 }
 
 static int32_t mock_fsys_flush(void *hndl) {
-    return (mock_hndl_to_fd(hndl) >= 0) ? 0 : -1;
+    if (mock_hndl_to_fd(hndl) < 0) {
+        return -1;
+    }
+    g_mock_fsys.flush_calls++;
+    return 0;
 }
 
 static int32_t mock_fsys_close(void *hndl) {
@@ -3388,6 +3401,135 @@ static int run_self_tests(const char *tmp_dir) {
         free(backing26);
     }
     printf("  [PASS] Test 26: Fsys_Open 0x0E ('w+') trunc + pf2_sync 16KB cache drop + Stage 3 timeout salvage\n");
+
+    /* --- Test 27: Pre-LIRO Stage 1, Pow2 Ring Guard, Early open_clip Stop, Dual-Slot Hot-Swap & WAV Flush --- */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+        g_mock_fsys.mock_slot2_drive = 'D';
+
+        const A7R3InfraFsysSymtab fsys_t27 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+
+        /* 27.1: Pre-LIRO Stage 1 (`addon.ctrl == NULL` before cave is loaded) MUST succeed! */
+        A7R3Tab7Addon addon_pre;
+        memset(&addon_pre, 0, sizeof(addon_pre));
+        addon_pre.consumer.fsys = fsys_t27;
+        A7R3BringupStageReport rep27_1;
+        A7R3Status st27_1 = a7r3_bringup_stage1_sd_4k_check(&addon_pre, &rep27_1);
+        char p_t4k27[256];
+        snprintf(p_t4k27, sizeof(p_t4k27), "%s/TEST4K.BIN", tmp_dir);
+        char sig27[9] = { 0 };
+        FILE *ft27 = fopen(p_t4k27, "rb");
+        if (ft27) {
+            (void)fread(sig27, 1U, 8U, ft27);
+            fclose(ft27);
+        }
+        unlink(p_t4k27);
+        if (st27_1 != A7R3_OK || strcmp(rep27_1.sd_drive_root, "C:") != 0 || strcmp(sig27, "A7R3STG1") != 0) {
+            fprintf(stderr, "FAIL: Test 27.1 pre-LIRO Stage 1 failed (st=%d drv=%s sig=%s)!\n",
+                    (int)st27_1, rep27_1.sd_drive_root, sig27);
+            return 1;
+        }
+
+        /* 27.2: Non-power-of-two `preferred_ring_frames = 24` normalizes to `32`, and early
+         *       `open_clip` `A7R3_ERR_BAD_STATE` posts `CMD_STOP_REC` so `LIRO` frees DMM! */
+        const uint32_t kPool160M_27  = 160U * 1024U * 1024U;
+        uint8_t *backing27           = (uint8_t *)calloc(1U, kPool160M_27);
+        uint8_t *lpcm27              = (uint8_t *)calloc(1U, 32768U);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_27;
+        g_mock_liro.pool_backing     = backing27;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_27;
+        g_mock_fsys.ddr1_backing     = backing27;
+
+        A7R3R3V310TargetCtx ctx27;
+        memset(&ctx27, 0, sizeof(ctx27));
+        (void)a7r3_liro_producer_bind_symtab(&ctx27, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx27, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index = 27U;
+
+        if (a7r3_liro_producer_start(&ctx27, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 24U) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.ring_frames != 32U) {
+            fprintf(stderr, "FAIL: Test 27.2 non-pow2 ring_frames=24 was not normalized to 32 (got=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.ring_frames);
+            return 1;
+        }
+        A7R3Tab7Addon addon27;
+        (void)a7r3_tab7_addon_init(&addon27, &g_a7r3_shared_ring_ctrl, &fsys_t27, lpcm27, A7R3_FSYS_SLOT1_MOUNT);
+        addon27.rec_requested               = 1U;
+        g_a7r3_shared_ring_ctrl.frame_bytes = 0U; /* Force early `open_clip` `A7R3_ERR_BAD_STATE` */
+        A7R3Status st27_2 = a7r3_tab7_addon_worker_step(&addon27, NULL);
+        a7r3_liro_producer_tick(&ctx27, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_tick(&ctx27, &g_a7r3_shared_ring_ctrl);
+        if (st27_2 != A7R3_ERR_BAD_STATE ||
+            g_a7r3_shared_ring_ctrl.consumer_ack_st != (uint32_t)A7R3_REC_ERROR ||
+            ctx27.dmm_allocated || g_mock_liro.handle_in_use[0]) {
+            fprintf(stderr, "FAIL: Test 27.2 early open_clip failure left LIRO holding DMM (st=%d dmm=%d)!\n",
+                    (int)st27_2, (int)ctx27.dmm_allocated);
+            return 1;
+        }
+        g_a7r3_shared_ring_ctrl.host_cmd = (uint32_t)A7R3_CMD_NONE;
+
+        /* 27.3 + 27.4: Dual-slot hot-swap (`C:` -> `D:`) + unaligned `lpcm_ring_bytes = 32771`
+         *              + flush BOTH `.CRW` and `.WAV` handles before `pf2_sync`! */
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32771U;
+        g_a7r3_shared_ring_ctrl.lpcm_write_off  = 0U;
+        if (a7r3_liro_producer_start(&ctx27, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 27.3 Clip 1 producer_start failed!\n");
+            return 1;
+        }
+        g_a7r3_shared_ring_ctrl.lpcm_start_off = (32768U + 128U) | 1U;
+        g_mock_fsys.flush_calls                = 0U;
+        if (a7r3_linux_consumer_open_clip(&addon27.consumer, NULL) != A7R3_OK ||
+            strcmp(addon27.consumer.media_dir, "C:") != 0 ||
+            g_a7r3_shared_ring_ctrl.lpcm_read_off != 128U ||
+            g_mock_fsys.flush_calls < 2U) {
+            fprintf(stderr, "FAIL: Test 27.4 Clip 1 LPCM mod or dual-handle flush failed (dir=%s rp=%u fl=%u)!\n",
+                    addon27.consumer.media_dir, g_a7r3_shared_ring_ctrl.lpcm_read_off, g_mock_fsys.flush_calls);
+            return 1;
+        }
+        a7r3_liro_producer_stop_dma(&ctx27, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_linux_consumer_close_clip(&addon27.consumer);
+        a7r3_liro_producer_release_ring(&ctx27, &g_a7r3_shared_ring_ctrl);
+
+        /* Hot-swap: Slot 1 (`'C'`) becomes full (0 free clusters), Slot 2 (`'D'`) has 128 GiB free */
+        g_mock_fsys.override_c_free_clusters = true;
+        g_mock_fsys.c_free_clusters          = 0U;
+        if (a7r3_liro_producer_start(&ctx27, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK ||
+            a7r3_linux_consumer_open_clip(&addon27.consumer, NULL) != A7R3_OK ||
+            strcmp(addon27.consumer.media_dir, "D:") != 0) {
+            fprintf(stderr, "FAIL: Test 27.3 dual-slot hot-swap C:->D: failed (dir=%s)!\n",
+                    addon27.consumer.media_dir);
+            return 1;
+        }
+        a7r3_liro_producer_stop_dma(&ctx27, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_linux_consumer_close_clip(&addon27.consumer);
+        a7r3_liro_producer_release_ring(&ctx27, &g_a7r3_shared_ring_ctrl);
+
+        char p28c[256], p28w[256], p29c[256], p29w[256];
+        snprintf(p28c, sizeof(p28c), "%s/MOV00028.CRW", tmp_dir); unlink(p28c);
+        snprintf(p28w, sizeof(p28w), "%s/MOV00028.WAV", tmp_dir); unlink(p28w);
+        snprintf(p29c, sizeof(p29c), "%s/MOV00029.CRW", tmp_dir); unlink(p29c);
+        snprintf(p29w, sizeof(p29w), "%s/MOV00029.WAV", tmp_dir); unlink(p29w);
+        free(lpcm27);
+        free(backing27);
+    }
+    printf("  [PASS] Test 27: Pre-LIRO Stage 1, Pow2 ring guard, early open_clip stop, dual-slot swap & WAV flush\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

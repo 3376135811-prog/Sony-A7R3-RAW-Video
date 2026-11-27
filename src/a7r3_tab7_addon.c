@@ -201,7 +201,13 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
             if (oc == A7R3_OK) {
                 TAB7_STORE_REL(&addon->clip_open, 1U);
             } else {
-                /* `open_clip` already posted `CMD_STOP_REC` + `REC_ERROR` to `LIRO`! */
+                /* Ensure `LIRO` never remains stuck in `RUNNING` holding DMM if `open_clip`
+                 * rejected early (e.g., `A7R3_ERR_BAD_STATE`) before posting `CMD_STOP_REC`! */
+                if (TAB7_LOAD_ACQ(&ctrl->state) == (uint32_t)A7R3_REC_RUNNING &&
+                    TAB7_LOAD_ACQ(&ctrl->host_cmd) != (uint32_t)A7R3_CMD_STANDBY_INACT) {
+                    TAB7_STORE_REL(&ctrl->consumer_ack_st, (uint32_t)A7R3_REC_ERROR);
+                    TAB7_STORE_REL(&ctrl->host_cmd,        (uint32_t)A7R3_CMD_STOP_REC);
+                }
                 TAB7_STORE_REL(&addon->rec_requested, 0U);
                 return oc;
             }
@@ -512,6 +518,7 @@ extern int   pthread_create(unsigned long *thread, const void *attr,
 extern int   pthread_join(unsigned long thread, void **retval);
 
 #define A7R3_RTLD_DEFAULT       ((void *)0)
+#define A7R3_O_RDONLY_SYNC      0x00101000  /* Verified ARM Linux O_RDONLY (0) | O_SYNC (0x101000) */
 #define A7R3_O_RDWR_SYNC        0x00101002  /* Verified ARM Linux O_RDWR (2) | O_SYNC (0x101000) */
 #define A7R3_PROT_READ          0x1
 #define A7R3_PROT_RW            0x3
@@ -527,8 +534,10 @@ static void *tab7_mmap_phys(int fd, uint32_t page_aligned_pa, uint32_t len, int 
 #else
 #define A7R3_RTLD_DEFAULT       RTLD_DEFAULT
 #if defined(O_SYNC)
+#define A7R3_O_RDONLY_SYNC      (O_RDONLY | O_SYNC)
 #define A7R3_O_RDWR_SYNC        (O_RDWR | O_SYNC)
 #else
+#define A7R3_O_RDONLY_SYNC      O_RDONLY
 #define A7R3_O_RDWR_SYNC        O_RDWR
 #endif
 #define A7R3_PROT_READ          PROT_READ
@@ -815,12 +824,16 @@ A7R3Status a7r3_bringup_stage1_sd_4k_check(A7R3Tab7Addon *addon,
         tab7_memzero(out_report, sizeof(*out_report));
         out_report->stage_executed = 1U;
     }
-    if (!addon || TAB7_LOAD_ACQ(&addon->clip_open) != 0U || tab7_is_busy_recording(addon)) {
+    if (!addon || TAB7_LOAD_ACQ(&addon->clip_open) != 0U ||
+        (addon->ctrl != NULL && tab7_is_busy_recording(addon))) {
         return A7R3_ERR_BAD_STATE;
     }
     A7R3LinuxConsumer *cons = &addon->consumer;
     if (!cons->fsys.fsys_open || !cons->fsys.fsys_write || !cons->fsys.fsys_close) {
         return A7R3_ERR_INVALID_ARG;
+    }
+    if (cons->media_dir[0] == '\0') {
+        tab7_copy_str(cons->media_dir, sizeof(cons->media_dir), A7R3_FSYS_SLOT1_MOUNT);
     }
     if (cons->media_dir[0] == '/' && cons->media_dir[1] == 'd' &&
         cons->media_dir[2] == 'e' && cons->media_dir[3] == 'v') {
@@ -1126,11 +1139,44 @@ A7R3Status a7r3_craw_addon_run_stage0(A7R3BringupStageReport *out_report) {
     if (st != A7R3_OK) {
         return st;
     }
-    const void *ro_page = g_a7r3_tab7_singleton.mapped_page_base;
-    return a7r3_bringup_stage0_readonly_probe(&syms, ro_page, out_report);
+    const void *ro_page  = g_a7r3_tab7_singleton.mapped_page_base;
+    void       *tmp_page = NULL;
+    int         tmp_fd   = -1;
+    if (ro_page == NULL) {
+        tmp_fd = open("/dev/mem", A7R3_O_RDONLY_SYNC);
+        if (tmp_fd >= 0) {
+            void *m = tab7_mmap_phys(tmp_fd, (uint32_t)A7R3_AVCAM_PA_CAVE_START,
+                                     A7R3_PAGE_ALIGN_BYTES, A7R3_PROT_READ);
+            if (m != A7R3_MAP_FAILED && m != NULL) {
+                tmp_page = m;
+                ro_page  = m;
+            }
+        }
+    }
+    A7R3Status rc = a7r3_bringup_stage0_readonly_probe(&syms, ro_page, out_report);
+    if (tmp_page != NULL) {
+        (void)munmap(tmp_page, (size_t)A7R3_PAGE_ALIGN_BYTES);
+    }
+    if (tmp_fd >= 0) {
+        (void)close(tmp_fd);
+    }
+    return rc;
 }
 
 A7R3Status a7r3_craw_addon_run_stage1(A7R3BringupStageReport *out_report) {
+    if (g_a7r3_tab7_singleton.consumer.fsys.fsys_open == NULL) {
+        A7R3InfraFsysSymtab syms;
+        A7R3Status st = a7r3_tab7_addon_resolve_camera_fsys(&syms);
+        if (st != A7R3_OK) {
+            return st;
+        }
+        g_a7r3_tab7_singleton.consumer.fsys = syms;
+        if (g_a7r3_tab7_singleton.consumer.media_dir[0] == '\0') {
+            tab7_copy_str(g_a7r3_tab7_singleton.consumer.media_dir,
+                          sizeof(g_a7r3_tab7_singleton.consumer.media_dir),
+                          A7R3_FSYS_SLOT1_MOUNT);
+        }
+    }
     return a7r3_bringup_stage1_sd_4k_check(&g_a7r3_tab7_singleton, out_report);
 }
 

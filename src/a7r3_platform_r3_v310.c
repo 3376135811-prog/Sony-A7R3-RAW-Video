@@ -984,7 +984,9 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     const uint32_t raw_bytes  = (uint32_t)preset->sensor_w * (uint32_t)preset->sensor_h;
     const uint32_t slot_bytes = A7R3_HW_SLOT_BYTES(preset->sensor_w, preset->sensor_h);
     uint32_t try_frames = (preferred_ring_frames >= A7R3_CRAW_RING_FRAMES_MIN &&
-                           preferred_ring_frames <= A7R3_CRAW_RING_FRAMES_MAX)
+                           preferred_ring_frames <= A7R3_CRAW_RING_FRAMES_MAX &&
+                           (preferred_ring_frames & (preferred_ring_frames - 1U)) == 0U &&
+                           (preferred_ring_frames % A7R3_CRAW_BATCH_FRAMES) == 0U)
                               ? preferred_ring_frames
                               : A7R3_CRAW_RING_FRAMES_COMPACT;
     uint32_t pa = 0U;
@@ -1663,6 +1665,9 @@ static void v310_consumer_drop_prfile_cache(const A7R3LinuxConsumer *cons) {
     if (cons->craw_hndl && cons->fsys.fsys_flush) {
         (void)cons->fsys.fsys_flush(cons->craw_hndl);
     }
+    if (cons->wav_hndl && cons->fsys.fsys_flush) {
+        (void)cons->fsys.fsys_flush(cons->wav_hndl);
+    }
     /* `PFVOL_GetVolumeFromDrvChar` (`0x4C07C`) strictly accepts `'A'..'F'` (`cmp r0, #5`)! */
     if (cons->fsys.pf2_sync &&
         cons->media_dir[0] >= 'A' && cons->media_dir[0] <= 'F' &&
@@ -1957,12 +1962,34 @@ bool a7r3_is_forbidden_camera_flash_path(const char *path) {
     return false;
 }
 
+static bool v310_is_drive_root_path(const char *p) {
+    return (p != NULL && p[0] >= 'A' && p[0] <= 'Z' && p[1] == ':' &&
+            (p[2] == '\0' || (p[2] == '/' && p[3] == '\0')));
+}
+
+static bool v310_is_drive_ready(const A7R3LinuxConsumer *cons) {
+    if (!cons || !cons->fsys.get_free_space || !v310_is_drive_root_path(cons->media_dir)) {
+        return true;
+    }
+    _Alignas(8) A7R3FsysFreeSpace info;
+    v310_memzero(&info, sizeof(info));
+    if (cons->fsys.get_free_space((int32_t)(uint8_t)cons->media_dir[0], &info) != 0) {
+        return false;
+    }
+    uint64_t free_b = 0ULL;
+    if (!a7r3_calc_fsys_space_bytes(&info, &free_b, NULL)) {
+        return false;
+    }
+    return free_b >= A7R3_SD_MIN_FREE_RESERVE_BYTES;
+}
+
 A7R3Status a7r3_linux_consumer_resolve_sd_drive(A7R3LinuxConsumer *cons,
                                                 char out_drive_root[8]) {
     if (!cons) {
         return A7R3_ERR_INVALID_ARG;
     }
-    int32_t chosen = -1;
+    int32_t chosen           = -1;
+    int32_t first_mounted_dl = -1;
 
     /* 1. Primary path: query `Fsys_GetDriveLetter` (`libObj.so @ 0x1581B8`) for Slot 1 UHS-II
      *    (`/dev/mmca1`, `/dev/mmca`) then Slot 2 (`/dev/mmcb1`, `/dev/mmcb`). */
@@ -1976,9 +2003,26 @@ A7R3Status a7r3_linux_consumer_resolve_sd_drive(A7R3LinuxConsumer *cons,
         for (uint32_t i = 0U; i < 4U; ++i) {
             int32_t dl = cons->fsys.get_drive_letter(k_devs[i]);
             if (dl >= 'A' && dl <= 'Z') {
+                if (first_mounted_dl < 0) {
+                    first_mounted_dl = dl;
+                }
+                if (cons->fsys.get_free_space != NULL) {
+                    _Alignas(8) A7R3FsysFreeSpace info;
+                    v310_memzero(&info, sizeof(info));
+                    if (cons->fsys.get_free_space(dl, &info) == 0) {
+                        uint64_t free_b = 0ULL;
+                        if (a7r3_calc_fsys_space_bytes(&info, &free_b, NULL) &&
+                            free_b < A7R3_SD_MIN_FREE_RESERVE_BYTES) {
+                            continue;
+                        }
+                    }
+                }
                 chosen = dl;
                 break;
             }
+        }
+        if (chosen < 0 && first_mounted_dl >= 'A') {
+            chosen = first_mounted_dl;
         }
     }
 
@@ -2084,7 +2128,7 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     uint32_t ring_pa    = V310_LOAD_ACQ(&ctrl->ring_phys_base);
     uint32_t ring_n     = V310_LOAD_ACQ(&ctrl->ring_frames);
     uint32_t fbytes     = V310_LOAD_ACQ(&ctrl->frame_bytes);
-    uint32_t lpcm_bytes = V310_LOAD_ACQ(&ctrl->lpcm_ring_bytes);
+    uint32_t lpcm_bytes = V310_LOAD_ACQ(&ctrl->lpcm_ring_bytes) & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
     const A7R3CrawPresetDesc *preset =
         a7r3_craw_get_preset((A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->preset_id));
     if (!preset || ring_pa == 0U ||
@@ -2122,8 +2166,9 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
         return A7R3_ERR_BAD_STATE;
     }
 
-    /* Re-resolve dynamic `'A:'..'Z:'` SD drive letter at clip open if card was inserted/swapped! */
-    if (v310_starts_with(cons->media_dir, "/dev/mmc")) {
+    /* Re-resolve dynamic `'A:'..'Z:'` SD drive letter at clip open if card was swapped or filled! */
+    if (v310_starts_with(cons->media_dir, "/dev/mmc") ||
+        (v310_is_drive_root_path(cons->media_dir) && !v310_is_drive_ready(cons))) {
         (void)a7r3_linux_consumer_resolve_sd_drive(cons, NULL);
     }
 
