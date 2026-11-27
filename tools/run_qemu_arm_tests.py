@@ -16,6 +16,7 @@ import select
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.request
 from pathlib import Path
@@ -104,16 +105,40 @@ def read_until_any(
     return None
 
 
+def build_source_tarball(repo_root: Path, dest_tar: Path) -> Path:
+    """Pack clean-room C headers, sources, and tests into a 4KB-padded POSIX tarball."""
+    dest_tar.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = dest_tar.with_suffix(".tar.part")
+    rel_paths = [
+        Path("include"),
+        Path("src"),
+        Path("tests/stage2_shm_loopback.c"),
+        Path("tests/offline_tab7_host.c"),
+    ]
+    with tarfile.open(tmp_tar, "w", format=tarfile.USTAR_FORMAT) as tf:
+        for rel in rel_paths:
+            full = repo_root / rel
+            if not full.exists():
+                raise FileNotFoundError(f"Missing required path for QEMU bundle: {full}")
+            tf.add(full, arcname=str(rel))
+    size = tmp_tar.stat().st_size
+    pad = (4096 - (size % 4096)) % 4096
+    if pad:
+        with open(tmp_tar, "ab") as f:
+            f.write(b"\x00" * pad)
+    tmp_tar.replace(dest_tar)
+    return dest_tar
+
+
 def build_guest_command(alpine_ver: str) -> str:
     """Build deterministic one-shot shell script executed inside ARMv7 Linux guest."""
-    # Single-line chained script avoids heredoc/CR issues over serial PTY.
+    # `set -eu` guarantees any failure aborts immediately and triggers TESTS_FAILED.
     steps = [
-        "set -u",
+        "set -eu",
         "uname -a",
-        "modprobe 9pnet_virtio 2>/dev/null || true",
-        "modprobe 9p 2>/dev/null || true",
+        "modprobe virtio_blk 2>/dev/null || true",
         "mkdir -p /mnt",
-        "mount -t 9p -o trans=virtio,version=9p2000.L,ro hostrepo /mnt",
+        "tar -xf /dev/vda -C /mnt",
         f"grep -q 'alpine' /etc/apk/repositories || echo 'http://dl-cdn.alpinelinux.org/alpine/v{alpine_ver}/main' > /etc/apk/repositories",
         "apk add --no-cache gcc musl-dev",
         "cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I/mnt/include /mnt/tests/stage2_shm_loopback.c -o /tmp/stage2_shm_loopback",
@@ -122,8 +147,11 @@ def build_guest_command(alpine_ver: str) -> str:
         "cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I/mnt/include /mnt/tests/offline_tab7_host.c -o /tmp/offline_tab7_host -ldl",
         "/tmp/offline_tab7_host /tmp/liba7r3_tab7_host.so",
     ]
-    joined = " && ".join(steps)
-    return f"sh -c \"{joined}\" && echo {PASS_MARKER} || echo {FAIL_MARKER}; poweroff\n"
+    joined = "; ".join(steps)
+    return (
+        f"sh -c \"{joined}\" && printf '\\n=== QEMU_ARMV7_%s ===\\n' ALL_TESTS_PASSED "
+        f"|| printf '\\n=== QEMU_ARMV7_%s ===\\n' TESTS_FAILED; poweroff\n"
+    )
 
 
 def run_qemu_suite(qemu_bin: str, repo_root: Path, alpine_ver: str, timeout_s: int) -> int:
@@ -131,8 +159,9 @@ def run_qemu_suite(qemu_bin: str, repo_root: Path, alpine_ver: str, timeout_s: i
     cache_dir = repo_root / "build" / "qemu_arm"
     try:
         vmlinuz, initramfs = ensure_alpine_netboot(cache_dir, alpine_ver)
+        src_tar = build_source_tarball(repo_root, cache_dir / "src_bundle.tar")
     except Exception as exc:
-        print(f"[QEMU ARMv7] Failed to fetch Alpine netboot assets: {exc}", file=sys.stderr)
+        print(f"[QEMU ARMv7] Failed to prepare Alpine/QEMU assets: {exc}", file=sys.stderr)
         return 1
 
     append_args = (
@@ -153,7 +182,8 @@ def run_qemu_suite(qemu_bin: str, repo_root: Path, alpine_ver: str, timeout_s: i
         "-append", append_args,
         "-netdev", "user,id=net0",
         "-device", "virtio-net-device,netdev=net0",
-        "-virtfs", f"local,path={repo_root},mount_tag=hostrepo,security_model=none,id=hostrepo,readonly=on",
+        "-drive", f"file={src_tar},format=raw,if=none,id=srcdisk,readonly=on",
+        "-device", "virtio-blk-device,drive=srcdisk",
     ]
 
     master_fd, slave_fd = pty.openpty()

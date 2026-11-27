@@ -1516,7 +1516,7 @@ void a7r3_calc_preset_sg_crop(const A7R3CrawPresetDesc *preset,
                 disk_bytes = eff_slot;
                 raw_lines  = preset->sensor_h;
                 crop_y     = (uint16_t)(((preset->sensor_h > preset->out_h)
-                                             ? ((preset->sensor_h - preset->out_h) >> 1U)
+                                             ? (((uint32_t)preset->sensor_h - (uint32_t)preset->out_h) >> 1U)
                                              : 0U) & ~1U);
             }
         } else {
