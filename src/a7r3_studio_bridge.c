@@ -654,25 +654,26 @@ int a7r3_studio_load_arw(const char *arw_path) {
         size_t e     = (size_t)sub + 2U + (size_t)i * 12U;
         uint16_t tag = rd16(hdr, e);
         uint16_t typ = rd16(hdr, e + 2U);
+        uint32_t cnt = rd32(hdr, e + 4U);
         uint32_t val = rd32(hdr, e + 8U);
         uint32_t sv  = (typ == 3U) ? (val & 0xFFFFU) : val;
         switch (tag) {
             case 0x0100U: w    = sv; break;
             case 0x0101U: h    = sv; break;
-            case 0x0103U: comp = val & 0xFFFFU; break;
-            case 0x0111U: soff = val; break;
-            case 0x0117U: slen = val; break;
+            case 0x0103U: comp = sv; break;
+            case 0x0111U: soff = sv; break;
+            case 0x0117U: slen = sv; break;
             case 0xC61DU: meta.white_level = sv; break;
             case 0x7010U:
-                if ((size_t)val <= nr - 8U)
+                if (cnt >= 4U && val >= 8U && (size_t)val <= nr - 8U)
                     for (int k = 0; k < 4; ++k) meta.y_knots_7010[k] = rd16(hdr, (size_t)val + (size_t)k * 2U);
                 break;
             case 0x7310U:
-                if ((size_t)val <= nr - 8U)
+                if (cnt >= 4U && val >= 8U && (size_t)val <= nr - 8U)
                     for (int k = 0; k < 4; ++k) meta.black_level[k] = rd16(hdr, (size_t)val + (size_t)k * 2U);
                 break;
             case 0x7313U:
-                if ((size_t)val <= nr - 8U)
+                if (cnt >= 4U && val >= 8U && (size_t)val <= nr - 8U)
                     for (int k = 0; k < 4; ++k) meta.wb_rggb[k] = (int16_t)rd16(hdr, (size_t)val + (size_t)k * 2U);
                 break;
             default: break;
@@ -742,13 +743,13 @@ int a7r3_studio_configure(int enabled, int preset_id, uint32_t ring_frames,
     if (sd_speed_mb_s >= 10.0 && sd_speed_mb_s <= 1000.0) {
         g_studio.sd_speed_mb_s = sd_speed_mb_s;
     }
-    g_studio.scene_meta.record_wav_sync   = (wav_sync != 0);
-    g_studio.rec.cam_meta.record_wav_sync = (wav_sync != 0);
 
-    /* Only modify preset / ring / armed state when not actively recording */
+    /* Only modify wav_sync / preset / ring / armed state when not actively recording */
     if (g_studio.rec.ctrl.state == (uint32_t)A7R3_REC_IDLE ||
         g_studio.rec.ctrl.state == (uint32_t)A7R3_REC_ARMED ||
         g_studio.rec.ctrl.state == (uint32_t)A7R3_REC_ERROR) {
+        g_studio.scene_meta.record_wav_sync   = (wav_sync != 0);
+        g_studio.rec.cam_meta.record_wav_sync = (wav_sync != 0);
         if (preset_id >= 0 && preset_id < (int)A7R3_PRESET_COUNT) {
             a7r3_menu_select_preset(&g_studio.rec, (A7R3CrawPresetId)preset_id);
         }

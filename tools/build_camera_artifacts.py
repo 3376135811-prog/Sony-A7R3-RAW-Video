@@ -188,10 +188,14 @@ def inspect_elf32_dt_relcount(elf_bytes: bytes) -> tuple[bool, int]:
 
 
 def scrub_elf32_dt_relcount(elf_bytes: bytearray) -> int:
+    if len(elf_bytes) < 52 or elf_bytes[:4] != b"\x7fELF" or elf_bytes[4] != 1 or elf_bytes[5] != 1:
+        raise ValueError("Not a valid 32-bit little-endian ELF binary")
     e_phoff, _eso, _ef, _ehs, e_phentsize, e_phnum = struct.unpack_from("<IIIHHH", elf_bytes, 28)
     patched = 0
     for i in range(e_phnum):
         ph_off = e_phoff + i * e_phentsize
+        if ph_off + 32 > len(elf_bytes):
+            break
         p_type, p_offset, _v, _p, p_filesz = struct.unpack_from("<5I", elf_bytes, ph_off)
         if p_type == PT_DYNAMIC:
             end = min(len(elf_bytes), p_offset + p_filesz)
@@ -263,6 +267,8 @@ def parse_elf32_rel_obj(path: Path) -> ParsedObj:
     )
     if e_type != ET_REL or e_machine != EM_ARM:
         raise ValueError(f"{path}: Expected ET_REL EM_ARM")
+    if e_shnum == 0 or e_shstrndx >= e_shnum or e_shoff + e_shnum * e_shentsize > len(raw):
+        raise ValueError(f"{path}: Invalid ELF section header table")
 
     raw_shdrs = [
         struct.unpack_from("<10I", raw, e_shoff + i * e_shentsize) for i in range(e_shnum)

@@ -132,6 +132,7 @@ class CameraStudioEngine:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.lib = compile_studio_bridge()
         self.lock = threading.Lock()
+        self.unpack_lock = threading.Lock()
         self.running = False
         self.scene_version = 1
         self.wav_sync = 1
@@ -251,30 +252,35 @@ class CameraStudioEngine:
         return False
 
     def unpack_latest_clip(self) -> dict:
-        tel = self.get_telemetry_dict()
-        craw_path = tel["last_craw_path"]
-        if not craw_path or not Path(craw_path).exists():
-            return {"ok": False, "error": "尚未录制生成 .CRW 文件，请先按红色 MOVIE 键录制一段视频！"}
-        if tel["state"] == 3:
-            return {"ok": False, "error": "正在录制中，请先再次按下 MOVIE 键停录后再解包！"}
+        if not self.unpack_lock.acquire(blocking=False):
+            return {"ok": False, "error": "正在解包中，请稍候..."}
+        try:
+            tel = self.get_telemetry_dict()
+            craw_path = tel["last_craw_path"]
+            if not craw_path or not Path(craw_path).exists():
+                return {"ok": False, "error": "尚未录制生成 .CRW 文件，请先按红色 MOVIE 键录制一段视频！"}
+            if tel["state"] in (2, 3, 4):
+                return {"ok": False, "error": "正在录制或停录排空中，请等待完成后再解包！"}
 
-        dng_dir = Path(craw_path).with_suffix(".cinemadng")
-        t0 = time.perf_counter()
-        proc = subprocess.run(
-            [sys.executable, str(UNPACKER_SCRIPT), "unpack",
-             "--input", craw_path, "--output-dir", str(dng_dir)],
-            capture_output=True, text=True, check=False
-        )
-        dt = time.perf_counter() - t0
-        if proc.returncode != 0:
-            return {"ok": False, "error": proc.stderr.strip() or proc.stdout.strip()}
+            dng_dir = Path(craw_path).with_suffix(".cinemadng")
+            t0 = time.perf_counter()
+            proc = subprocess.run(
+                [sys.executable, str(UNPACKER_SCRIPT), "unpack",
+                 "--input", craw_path, "--output-dir", str(dng_dir)],
+                capture_output=True, text=True, check=False
+            )
+            dt = time.perf_counter() - t0
+            if proc.returncode != 0:
+                return {"ok": False, "error": proc.stderr.strip() or proc.stdout.strip()}
 
-        dng_count = len(list(dng_dir.glob("*.dng")))
-        has_wav = any(dng_dir.glob("*.wav"))
-        summary = f"已生成 {dng_count} 帧 CinemaDNG" + (" + 48kHz 同步 WAV 音轨" if has_wav else "") + f"（耗时 {dt*1000:.0f} ms）"
-        self.last_cinemadng_path = str(dng_dir)
-        self.last_unpack_summary = summary
-        return {"ok": True, "cinemadng_path": str(dng_dir), "summary": summary}
+            dng_count = len(list(dng_dir.glob("*.dng")))
+            has_wav = any(dng_dir.glob("*.wav"))
+            summary = f"已生成 {dng_count} 帧 CinemaDNG" + (" + 48kHz 同步 WAV 音轨" if has_wav else "") + f"（耗时 {dt*1000:.0f} ms）"
+            self.last_cinemadng_path = str(dng_dir)
+            self.last_unpack_summary = summary
+            return {"ok": True, "cinemadng_path": str(dng_dir), "summary": summary}
+        finally:
+            self.unpack_lock.release()
 
     def start_background_ticker(self):
         self.running = True
@@ -450,8 +456,17 @@ def run_self_test(donor_arw: Path = None) -> int:
         ok_w, salv_w = unpacker_mod.bundle_or_salvage_sync_wav(wav_inplace, wav_inplace)
         assert ok_w and salv_w and wav_inplace.stat().st_size == 44 + 64, "In-place WAV salvage truncated file!"
 
-        hdr_long_reel = unpacker_mod.build_cinemadng_header(2656, 1536, reel_name="R" * 200)
+        hdr_long_reel = unpacker_mod.build_cinemadng_header(
+            2656, 1536, black_level=(-5, 70000, 512, 512), shutter_den=10**12, reel_name="R" * 200
+        )
         assert len(hdr_long_reel) == 4096, f"Expected 4096B DNG header, got {len(hdr_long_reel)}"
+
+        assert eng.unpack_lock.acquire(blocking=False)
+        try:
+            busy_res = eng.unpack_latest_clip()
+            assert not busy_res["ok"], f"Expected unpack_lock contention rejection: {busy_res}"
+        finally:
+            eng.unpack_lock.release()
     print("[Studio Self-Test] ALL CHECKS PASSED!")
     return 0
 

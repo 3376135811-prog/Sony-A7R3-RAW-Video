@@ -354,12 +354,13 @@ A7R3Status a7r3_craw_attach_lpcm_ring(A7R3CrawRecorder *rec,
                                       uint32_t lpcm_ring_bytes,
                                       uint32_t initial_write_off) {
     if (!rec || !lpcm_cpu_base || lpcm_ring_bytes < A7R3_AUDIO_BLOCK_ALIGN ||
+        lpcm_ring_bytes > (16U * 1024U * 1024U) ||
         (lpcm_ring_bytes % A7R3_AUDIO_BLOCK_ALIGN) != 0U) {
         return A7R3_ERR_INVALID_ARG;
     }
     uint32_t st = CRAW_LOAD_ACQ(&rec->ctrl.state);
     if (st == (uint32_t)A7R3_REC_STARTING || st == (uint32_t)A7R3_REC_RUNNING ||
-        st == (uint32_t)A7R3_REC_STOPPING) {
+        st == (uint32_t)A7R3_REC_STOPPING || st == (uint32_t)A7R3_REC_QUARANTINED) {
         return A7R3_ERR_BAD_STATE;
     }
     uint32_t wrapped_off = 0U;
@@ -790,11 +791,15 @@ void a7r3_craw_isr_frame_done(A7R3CrawRecorder *rec) {
 }
 
 void a7r3_craw_isr_audio_wp(A7R3CrawRecorder *rec, uint32_t new_lpcm_write_off) {
-    if (!rec || rec->ctrl.lpcm_ring_bytes == 0U) {
+    if (!rec) {
+        return;
+    }
+    const uint32_t ring_sz = rec->ctrl.lpcm_ring_bytes & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
+    if (ring_sz < A7R3_AUDIO_BLOCK_ALIGN) {
         return;
     }
     uint32_t wrapped = 0U;
-    (void)craw_udivmod32(new_lpcm_write_off, rec->ctrl.lpcm_ring_bytes, &wrapped);
+    (void)craw_udivmod32(new_lpcm_write_off, ring_sz, &wrapped);
     uint32_t aligned = wrapped & ~(A7R3_AUDIO_BLOCK_ALIGN - 1U);
     CRAW_STORE_REL(&rec->ctrl.lpcm_write_off, aligned);
 }
@@ -917,6 +922,7 @@ A7R3Status a7r3_craw_on_rec_stop(A7R3CrawRecorder *rec) {
     /* 2. Flush any complete 8-frame batches first (via non-recursive inner helper -> 100% DAG!) */
     A7R3Status st = craw_flush_batches_inner(rec, (uint32_t)A7R3_REC_STOPPING, NULL);
     if (st != A7R3_OK) {
+        CRAW_STORE_REL(&rec->ctrl.io_error_count, CRAW_LOAD_ACQ(&rec->ctrl.io_error_count) + 1U);
         patch_clip_headers(rec);
         cleanup_open_resources(rec);
         CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);
@@ -952,32 +958,37 @@ A7R3Status a7r3_craw_on_rec_stop(A7R3CrawRecorder *rec) {
         if (rec->ops.file_write_direct(rec->ops.user_ctx, rec->craw_fd,
                                        rec->ring_cpu_base + ((size_t)slot * (size_t)fbytes),
                                        first_bytes) != (int32_t)first_bytes) {
+            CRAW_STORE_REL(&rec->ctrl.io_error_count, CRAW_LOAD_ACQ(&rec->ctrl.io_error_count) + 1U);
             patch_clip_headers(rec);
             cleanup_open_resources(rec);
             CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);
             return A7R3_ERR_IO_WRITE;
         }
+        r += first_n;
         CRAW_STORE_REL(&rec->ctrl.written_frames, cur_wf + first_n);
+        CRAW_STORE_REL(&rec->ctrl.read_seq, r);
 
         if (rem > first_n) {
             uint32_t wrap_n     = rem - first_n;
             uint32_t wrap_bytes = wrap_n * fbytes;
             if (rec->ops.file_write_direct(rec->ops.user_ctx, rec->craw_fd,
                                            rec->ring_cpu_base, wrap_bytes) != (int32_t)wrap_bytes) {
+                CRAW_STORE_REL(&rec->ctrl.io_error_count, CRAW_LOAD_ACQ(&rec->ctrl.io_error_count) + 1U);
                 patch_clip_headers(rec);
                 cleanup_open_resources(rec);
                 CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);
                 return A7R3_ERR_IO_WRITE;
             }
+            r += wrap_n;
             CRAW_STORE_REL(&rec->ctrl.written_frames, cur_wf + rem);
+            CRAW_STORE_REL(&rec->ctrl.read_seq, r);
         }
-        r += rem;
-        CRAW_STORE_REL(&rec->ctrl.read_seq, r);
     }
 
     /* 4. Drain final LPCM audio bytes */
     st = drain_lpcm_ring(rec);
     if (st != A7R3_OK) {
+        CRAW_STORE_REL(&rec->ctrl.io_error_count, CRAW_LOAD_ACQ(&rec->ctrl.io_error_count) + 1U);
         patch_clip_headers(rec);
         cleanup_open_resources(rec);
         CRAW_STORE_REL(&rec->ctrl.state, (uint32_t)A7R3_REC_ERROR);

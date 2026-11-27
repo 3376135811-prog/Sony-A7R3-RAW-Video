@@ -488,8 +488,8 @@ static int r3v310_camaif_setup_ring(void *ctx, uint8_t drive_mode, uint32_t ring
     if (!tc || !tc->camaif_port5_this) {
         return -1;
     }
-    /* Match preset from `(drive_mode, frame_bytes)` or 4KB-padded hardware `slot_bytes` */
-    const A7R3CrawPresetDesc *matched = a7r3_craw_get_preset(A7R3_PRESET_26K_16_9_24P);
+    /* Match preset strictly from `(drive_mode, frame_bytes)` or 4KB-padded hardware `slot_bytes` */
+    const A7R3CrawPresetDesc *matched = NULL;
     for (uint32_t i = 0U; i < (uint32_t)A7R3_PRESET_COUNT; ++i) {
         const A7R3CrawPresetDesc *p = a7r3_craw_get_preset((A7R3CrawPresetId)i);
         if (p && p->drive_mode == drive_mode &&
@@ -498,6 +498,9 @@ static int r3v310_camaif_setup_ring(void *ctx, uint8_t drive_mode, uint32_t ring
             matched = p;
             break;
         }
+    }
+    if (!matched) {
+        return -1;
     }
     return r3v310_program_port5_ring(tc, tc->camaif_port5_this, matched, ring_pa, ring_frames);
 }
@@ -1039,6 +1042,7 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     if (hw_rc != 0) {
         r3v310_free_ring_uc(liro_ctx, pa, va, slot_bytes * try_frames);
         V310_STORE_REL(&ctrl->ring_phys_base, 0U);
+        V310_STORE_REL(&ctrl->active_pool_id, 0U);
         V310_STORE_REL(&ctrl->last_hw_err, hw_rc);
         V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_ERROR);
         v310_sync_producer_cacheline(ctrl);
@@ -1120,7 +1124,8 @@ static uint32_t r3v310_read_live_cur_pa(const A7R3R3V310TargetCtx *liro_ctx, boo
 }
 
 void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl) {
-    if (!liro_ctx || !ctrl) {
+    if (!liro_ctx || !ctrl || liro_ctx->dma_quarantined ||
+        V310_LOAD_ACQ(&ctrl->state) == (uint32_t)A7R3_REC_QUARANTINED) {
         return;
     }
     r3v310_camaif_mask_irq(liro_ctx, A7R3_DFE_IRQ_PORT5_RDCW0);
@@ -1182,6 +1187,7 @@ void a7r3_liro_producer_release_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRing
     }
     liro_ctx->stop_settled_cur_pa = 0U;
     V310_STORE_REL(&ctrl->ring_phys_base, 0U);
+    V310_STORE_REL(&ctrl->active_pool_id, 0U);
     V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_ARMED);
     v310_sync_producer_cacheline(ctrl);
 }
@@ -1390,8 +1396,10 @@ A7R3Status a7r3_liro_uninstall_tick_slot(void) {
     if (!slot || orig == 0U) {
         return A7R3_ERR_BAD_STATE;
     }
-    V310_STORE_REL(slot, orig);
-    v310_flush_slot_cacheline(slot);
+    if (V310_LOAD_ACQ(slot) == (uintptr_t)&a7r3_r3v310_hooked_slot_passthrough) {
+        V310_STORE_REL(slot, orig);
+        v310_flush_slot_cacheline(slot);
+    }
     g_a7r3_hooked_slot_ptr = NULL;
     V310_STORE_REL(&g_a7r3_hooked_orig_fn, 0U);
     return A7R3_OK;
@@ -1864,7 +1872,8 @@ static void v310_consumer_patch_and_close_craw_seg(A7R3LinuxConsumer *cons,
     if (!cons->craw_hndl) {
         return;
     }
-    if (preset && cons->fsys.fsys_seek && cons->seg_written_frames > 0U) {
+    if (preset && cons->fsys.fsys_seek &&
+        (cons->seg_written_frames > 0U || (cons->wav_hndl != NULL && !has_wav))) {
         /* Explicit 8B alignment required by `Fsys_Seek @ 0x18F0E: strd r10, r11, [r5]`! */
         _Alignas(8) int64_t new_pos = 0;
         v310_fill_craw_hdr(&cons->hdr_page, preset, hw_slot_bytes,
@@ -2493,6 +2502,7 @@ A7R3Status a7r3_linux_consumer_close_clip(A7R3LinuxConsumer *cons) {
     uint32_t wf = V310_LOAD_ACQ(&ctrl->written_frames);
     if (max_f > 0U && (cons->seg_written_frames + rem) > max_f && !cons->enable_spanning) {
         rem = (max_f > cons->seg_written_frames) ? (max_f - cons->seg_written_frames) : 0U;
+        V310_STORE_REL(&ctrl->auto_stopped_max, 1U);
     }
 
     bool tail_io_err = false;

@@ -623,6 +623,10 @@ def build_cinemadng_header(
     crop_y = 8 if height > 32 else 0
     crop_w = width - 2 * crop_x
     crop_h = height - 2 * crop_y
+    black_level = [max(0, min(65535, int(b))) for b in black_level]
+    white_level = max(1, min(0xFFFFFFFF, int(white_level)))
+    fps_num = max(1, min(0x7FFFFFFF, int(fps_num)))
+    fps_den = max(1, min(0x7FFFFFFF, int(fps_den)))
 
     add_u32(0x00FE, 0)
     add_u32(0x0100, width)
@@ -642,7 +646,7 @@ def build_cinemadng_header(
     add_u16_arr(0x828D, [2, 2])
     add_bytes(0x828E, 1, [0, 1, 1, 2])
     if shutter_den and shutter_den > 0:
-        add_urationals(0x829A, [(1, int(shutter_den))])
+        add_urationals(0x829A, [(1, min(0xFFFFFFFF, int(shutter_den)))])
     if iso and iso > 0:
         add_u16(0x8827, min(65535, int(iso)))
     add_bytes(0xC612, 1, [1, 4, 0, 0])
@@ -710,6 +714,10 @@ def cmd_simulate(args):
         raise ValueError("Width must be a positive multiple of 32 (RDC block) and height must be positive even.")
     if out_w > src_w or out_h > src_h:
         raise ValueError(f"Requested crop {out_w}x{out_h} exceeds donor ARW dimensions {src_w}x{src_h}.")
+    if meta["strip_offset"] < 8 or meta["strip_byte_count"] <= 0 or meta["strip_byte_count"] > (256 * 1024 * 1024):
+        raise ValueError(
+            f"Invalid donor ARW strip range (offset={meta['strip_offset']}, len={meta['strip_byte_count']})."
+        )
 
     with open(arw_path, "rb") as f:
         f.seek(meta["strip_offset"])

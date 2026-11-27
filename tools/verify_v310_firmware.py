@@ -35,17 +35,22 @@ SHT_DYNSYM = 11
 
 DT_NULL = 0
 DT_NEEDED = 1
+DT_PLTRELSZ = 2
 DT_HASH = 4
 DT_STRTAB = 5
 DT_SYMTAB = 6
 DT_STRSZ = 10
+DT_SYMENT = 11
 DT_REL = 17
 DT_RELSZ = 18
+DT_RELENT = 19
+DT_PLTREL = 20
+DT_TEXTREL = 22
 DT_JMPREL = 23
+DT_BIND_NOW = 24
 DT_INIT_ARRAY = 25
 DT_INIT_ARRAYSZ = 27
 DT_RELCOUNT = 0x6FFFFFFA
-DT_TEXTREL = 22
 
 
 def _read_cstr(blob: bytes, off: int) -> str:
@@ -189,6 +194,10 @@ def verify_built_artifacts(build_dir: Path) -> None:
     tmap = info["tag_map"]
     assert DT_RELCOUNT not in tmap, "FATAL: DT_RELCOUNT present in .so (crashes glibc 2.11.2 ld.so)!"
     assert DT_TEXTREL not in tmap, "FATAL: DT_TEXTREL present in .so!"
+    assert DT_BIND_NOW in tmap, "Expected DT_BIND_NOW in .so for RTLD_NOW readiness!"
+    assert tmap.get(DT_SYMENT) == 16 and tmap.get(DT_RELENT) == 8, "Unexpected DT_SYMENT/DT_RELENT in .so!"
+    if DT_JMPREL in tmap:
+        assert tmap.get(DT_PLTREL) == DT_REL, "Expected DT_PLTREL == DT_REL in .so!"
     assert tmap[DT_REL] + tmap[DT_RELSZ] == tmap[DT_JMPREL], (
         "FATAL: .rel.dyn and .rel.plt must be strictly contiguous for glibc 2.11.2 RTLD_NOW!"
     )
@@ -298,6 +307,15 @@ def verify_built_artifacts(build_dir: Path) -> None:
         assert req_str in so_rel_strings, (
             f"Missing or corrupted relocated string {req_str!r} in {so_path.name}!"
         )
+
+    if DT_JMPREL in tmap and DT_PLTRELSZ in tmap:
+        relplt_foff = v2f(tmap[DT_JMPREL])
+        for pos in range(relplt_foff, relplt_foff + tmap[DT_PLTRELSZ], 8):
+            r_off, r_info = struct.unpack_from("<II", so_raw, pos)
+            assert (r_info & 0xFF) == 22, f"Expected R_ARM_JUMP_SLOT (22) in .rel.plt, got {r_info & 0xFF}!"
+            assert load1_vaddr <= r_off <= load1_vaddr + load1_filesz - 4, (
+                f".rel.plt target {hex(r_off)} outside writable PT_LOAD[1]!"
+            )
 
     # Also verify relocated `.rodata` string pointers in `a7r3_liro_cave_v310.elf`!
     cave_elf_path = build_dir / "a7r3_liro_cave_v310.elf"

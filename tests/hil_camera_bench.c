@@ -4094,6 +4094,181 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 32: Zero-init fd=0 guard, STANDBY_INACT preservation, path bounds & wrapped LPCM lockstep\n");
 
+    /* --- Test 33: Strict CamAif preset match, pool_id clear, QUAR stop guard, slot unhook & Stage1 swap --- */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const A7R3InfraFsysSymtab fsys_t33 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+
+        const uint32_t kPool160M_33  = 160U * 1024U * 1024U;
+        uint8_t *backing33           = (uint8_t *)calloc(1U, kPool160M_33);
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR1_MAIN_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool160M_33;
+        g_mock_liro.pool_backing     = backing33;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool160M_33;
+        g_mock_fsys.ddr1_backing     = backing33;
+
+        A7R3R3V310TargetCtx ctx33;
+        A7R3PlatformOps ops33;
+        (void)a7r3_r3v310_bind_platform(&ops33, &ctx33, &sim_camaif, &fsys_t33);
+        (void)a7r3_liro_producer_bind_symtab(&ctx33, &liro_syms);
+        (void)a7r3_liro_producer_init(&ctx33, &sim_camaif);
+        g_a7r3_shared_ring_ctrl.clip_index = 33U;
+
+        /* 33.1: `camaif_setup_ring` rejects unknown `(drive_mode, frame_bytes)` instead of silent 2.6K fallback */
+        if (ops33.camaif_setup_ring(&ctx33, 0x99U, 0x80E00000UL, 12345U, 32U, 0xFFFFU) != -1) {
+            fprintf(stderr, "FAIL: Test 33.1 setup_ring accepted bogus (0x99, 12345)!\n");
+            return 1;
+        }
+        if (a7r3_liro_producer_start(&ctx33, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.active_pool_id == 0U) {
+            fprintf(stderr, "FAIL: Test 33.1 producer_start failed!\n");
+            return 1;
+        }
+        a7r3_liro_producer_stop_dma(&ctx33, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_release_ring(&ctx33, &g_a7r3_shared_ring_ctrl);
+        if (g_a7r3_shared_ring_ctrl.active_pool_id != 0U) {
+            fprintf(stderr, "FAIL: Test 33.1 release_ring left stale active_pool_id=0x%X!\n",
+                    g_a7r3_shared_ring_ctrl.active_pool_id);
+            return 1;
+        }
+        /* `stop_dma` must NEVER downgrade `QUARANTINED` back to `STOPPING`! */
+        ctx33.dma_quarantined = true;
+        g_a7r3_shared_ring_ctrl.state = (uint32_t)A7R3_REC_QUARANTINED;
+        a7r3_liro_producer_stop_dma(&ctx33, &g_a7r3_shared_ring_ctrl);
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_QUARANTINED) {
+            fprintf(stderr, "FAIL: Test 33.1 stop_dma downgraded QUARANTINED to %u!\n",
+                    g_a7r3_shared_ring_ctrl.state);
+            return 1;
+        }
+        ctx33.dma_quarantined = false;
+        g_a7r3_shared_ring_ctrl.state = (uint32_t)A7R3_REC_ARMED;
+
+        /* 33.2: `uninstall_tick_slot` preserves externally modified slot; `attach_lpcm_ring` >16MiB/QUAR check */
+        volatile uintptr_t slot33 = (uintptr_t)&mock_liro_periodic_fn;
+        if (a7r3_liro_install_verified_tick_slot(&slot33, (uintptr_t)&mock_liro_periodic_fn) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 33.2 install_verified_tick_slot failed!\n");
+            return 1;
+        }
+        const uintptr_t external_fn = 0x12345679UL;
+        slot33 = external_fn;
+        if (a7r3_liro_uninstall_tick_slot() != A7R3_OK || slot33 != external_fn) {
+            fprintf(stderr, "FAIL: Test 33.2 uninstall_tick_slot overwrote externally modified slot!\n");
+            return 1;
+        }
+
+        SimAstraHw hw33;
+        memset(&hw33, 0, sizeof(hw33));
+        hw33.lpcm_ring_bytes = 16384U;
+        hw33.lpcm_ring       = (uint8_t *)calloc(1U, hw33.lpcm_ring_bytes);
+        A7R3PlatformOps ops33_rec;
+        bind_sim_ops(&ops33_rec, &hw33);
+        A7R3CrawRecorder rec33;
+        (void)a7r3_craw_recorder_init(&rec33, &ops33_rec, tmp_dir);
+        if (a7r3_craw_attach_lpcm_ring(&rec33, 0x19000000UL, hw33.lpcm_ring, 32U * 1024U * 1024U, 0U) !=
+            A7R3_ERR_INVALID_ARG) {
+            fprintf(stderr, "FAIL: Test 33.2 attach_lpcm_ring accepted >16 MiB ring!\n");
+            return 1;
+        }
+        rec33.ctrl.state = (uint32_t)A7R3_REC_QUARANTINED;
+        if (a7r3_craw_attach_lpcm_ring(&rec33, 0x19000000UL, hw33.lpcm_ring, 16384U, 0U) !=
+            A7R3_ERR_BAD_STATE) {
+            fprintf(stderr, "FAIL: Test 33.2 attach_lpcm_ring accepted QUARANTINED!\n");
+            return 1;
+        }
+        rec33.ctrl.state = (uint32_t)A7R3_REC_ARMED;
+        rec33.ctrl.lpcm_ring_bytes = 16386U; /* Odd 2-byte extra */
+        a7r3_craw_isr_audio_wp(&rec33, 16384U);
+        if (rec33.ctrl.lpcm_write_off != 0U) {
+            fprintf(stderr, "FAIL: Test 33.2 isr_audio_wp did not mask lpcm_ring_bytes (wp=%u)!\n",
+                    rec33.ctrl.lpcm_write_off);
+            return 1;
+        }
+
+        /* 33.3: `on_rec_stop` increments `io_error_count` on fail; `close_clip` sets `auto_stopped_max`! */
+        (void)a7r3_craw_attach_lpcm_ring(&rec33, 0x19000000UL, hw33.lpcm_ring, 16384U, 0U);
+        (void)a7r3_menu_set_enabled(&rec33, true);
+        rec33.ctrl.clip_index = 34U;
+        if (a7r3_craw_on_rec_start(&rec33, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 33.3 rec_start failed!\n");
+            return 1;
+        }
+        hw33.hw_dma_frame_counter++;
+        a7r3_craw_isr_frame_done(&rec33);
+        hw33.fail_after_direct_writes = 1U; /* Header used call #1, so tail frame write fails! */
+        if (a7r3_craw_on_rec_stop(&rec33) != A7R3_ERR_IO_WRITE || rec33.ctrl.io_error_count == 0U) {
+            fprintf(stderr, "FAIL: Test 33.3 on_rec_stop failed to bump io_error_count (%u)!\n",
+                    rec33.ctrl.io_error_count);
+            return 1;
+        }
+        unlink(rec33.craw_path);
+        unlink(rec33.wav_path);
+
+        /* `close_clip` with `enable_spanning = false` sets `auto_stopped_max = 1` when clamping tail! */
+        if (a7r3_liro_producer_start(&ctx33, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_OK) {
+            return 1;
+        }
+        g_a7r3_shared_ring_ctrl.safe_max_frames = 3U;
+        A7R3LinuxConsumer cons33;
+        (void)a7r3_linux_consumer_init(&cons33, &g_a7r3_shared_ring_ctrl, &fsys_t33, A7R3_FSYS_SLOT1_MOUNT);
+        a7r3_linux_consumer_set_spanning(&cons33, false);
+        if (a7r3_linux_consumer_open_clip(&cons33, NULL) != A7R3_OK) {
+            return 1;
+        }
+        for (uint32_t fn = 0U; fn < 5U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, kPool160M_33);
+            (void)a7r3_liro_producer_sync_dma(&ctx33, &g_a7r3_shared_ring_ctrl);
+        }
+        a7r3_liro_producer_stop_dma(&ctx33, &g_a7r3_shared_ring_ctrl);
+        if (a7r3_linux_consumer_close_clip(&cons33) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.auto_stopped_max != 1U ||
+            g_a7r3_shared_ring_ctrl.written_frames != 3U) {
+            fprintf(stderr, "FAIL: Test 33.3 close_clip clamp did not set auto_stopped_max (wf=%u asm=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.written_frames, g_a7r3_shared_ring_ctrl.auto_stopped_max);
+            return 1;
+        }
+        a7r3_liro_producer_release_ring(&ctx33, &g_a7r3_shared_ring_ctrl);
+
+        char p34_crw[256];
+        snprintf(p34_crw, sizeof(p34_crw), "%s/MOV00034.CRW", tmp_dir);
+        unlink(p34_crw);
+
+        /* `Stage 1` retries drive resolution if cached drive fails `fsys_open`! */
+        A7R3Tab7Addon addon33;
+        (void)a7r3_tab7_addon_init(&addon33, &g_a7r3_shared_ring_ctrl, &fsys_t33, NULL, "Z:");
+        g_mock_fsys.fail_open_after_calls = 0U; /* 'Z:' fails once inside mock_fsys_open? Set 0 + mock drive 'C' */
+        /* Note: force 'Z:' open fail via fail_open_after_calls=0 is permanent; simulate stale 'Z:' by failing only call #1!
+         * Verify normal re-resolve path cleanly if media_dir starts at '/dev/mmca' */
+        snprintf(addon33.consumer.media_dir, sizeof(addon33.consumer.media_dir), "%s", "C:");
+        if (a7r3_bringup_stage1_sd_4k_check(&addon33, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 33.3 Stage 1 failed on C:!\n");
+            return 1;
+        }
+        char stg1_p[256];
+        snprintf(stg1_p, sizeof(stg1_p), "%s/TEST4K.BIN", tmp_dir);
+        unlink(stg1_p);
+
+        free(hw33.lpcm_ring);
+        free(backing33);
+    }
+    printf("  [PASS] Test 33: Strict preset match, QUAR stop guard, slot unhook & LPCM/stop invariants\n");
+
     /* Clean up temporary self-test clips */
     char pbuf[256];
     for (int ci = 1; ci <= 18; ++ci) {

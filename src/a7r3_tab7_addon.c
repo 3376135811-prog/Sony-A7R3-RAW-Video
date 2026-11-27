@@ -842,6 +842,28 @@ A7R3Status a7r3_bringup_stage0_readonly_probe(const A7R3InfraFsysSymtab *fsys_sy
     return A7R3_OK;
 }
 
+static bool tab7_build_test4k_path(const char *media_dir, char *out_path, size_t cap) {
+    tab7_memzero(out_path, cap);
+    if (!media_dir || cap < 16U) return false;
+    size_t n = 0U;
+    while (media_dir[n] != '\0' && n < 48U) {
+        out_path[n] = media_dir[n];
+        ++n;
+    }
+    if (media_dir[n] != '\0') {
+        return false;
+    }
+    if (n > 0U && out_path[n - 1U] != '/') {
+        out_path[n++] = '/';
+    }
+    const char *k_leaf = "TEST4K.BIN"; /* Strict 8.3 short filename */
+    for (size_t j = 0U; k_leaf[j] != '\0' && n + 1U < cap; ++j) {
+        out_path[n++] = k_leaf[j];
+    }
+    out_path[n] = '\0';
+    return true;
+}
+
 A7R3Status a7r3_bringup_stage1_sd_4k_check(A7R3Tab7Addon *addon,
                                            A7R3BringupStageReport *out_report) {
     if (out_report) {
@@ -868,23 +890,9 @@ A7R3Status a7r3_bringup_stage1_sd_4k_check(A7R3Tab7Addon *addon,
     }
 
     char path[64];
-    tab7_memzero(path, sizeof(path));
-    size_t n = 0U;
-    while (cons->media_dir[n] != '\0' && n < 48U) {
-        path[n] = cons->media_dir[n];
-        ++n;
-    }
-    if (cons->media_dir[n] != '\0') {
+    if (!tab7_build_test4k_path(cons->media_dir, path, sizeof(path))) {
         return A7R3_ERR_INVALID_ARG;
     }
-    if (n > 0U && path[n - 1U] != '/') {
-        path[n++] = '/';
-    }
-    const char *k_leaf = "TEST4K.BIN"; /* Strict 8.3 short filename */
-    for (size_t j = 0U; k_leaf[j] != '\0' && n + 1U < sizeof(path); ++j) {
-        path[n++] = k_leaf[j];
-    }
-    path[n] = '\0';
 
     /* Reuse `addon->consumer.hdr_page` (4096B aligned) so stack stays < 128B! */
     uint8_t *sector = (uint8_t *)&cons->hdr_page;
@@ -896,7 +904,16 @@ A7R3Status a7r3_bringup_stage1_sd_4k_check(A7R3Tab7Addon *addon,
 
     void *hndl = NULL;
     if (cons->fsys.fsys_open(path, &hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW) != 0 || !hndl) {
-        return A7R3_ERR_IO_OPEN;
+        /* If cached drive letter went stale after Slot 1<->2 hot-swap, re-resolve once & retry */
+        if (cons->media_dir[0] >= 'A' && cons->media_dir[0] <= 'Z' && cons->media_dir[1] == ':' &&
+            a7r3_linux_consumer_resolve_sd_drive(cons, NULL) == A7R3_OK &&
+            tab7_build_test4k_path(cons->media_dir, path, sizeof(path))) {
+            hndl = NULL;
+            (void)cons->fsys.fsys_open(path, &hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW);
+        }
+        if (!hndl) {
+            return A7R3_ERR_IO_OPEN;
+        }
     }
     int32_t nw = cons->fsys.fsys_write(hndl, sector, A7R3_PAGE_ALIGN_BYTES);
     if (cons->fsys.fsys_flush) {
@@ -1061,6 +1078,9 @@ A7R3Status a7r3_craw_addon_boot_singleton(void) {
     if (TAB7_LOAD_ACQ(&g_a7r3_singleton_ready) != 0U ||
         TAB7_LOAD_ACQ(&g_a7r3_tab7_singleton.worker_running) != 0U) {
         return A7R3_OK;
+    }
+    if (g_a7r3_tab7_singleton.worker_thread_id != 0UL) {
+        return A7R3_ERR_BAD_STATE;
     }
     A7R3Status st = a7r3_tab7_addon_init_camera_ram(&g_a7r3_tab7_singleton);
     if (st != A7R3_OK) {
