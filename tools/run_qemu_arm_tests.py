@@ -53,13 +53,13 @@ def print_install_instructions() -> None:
 
 
 def ensure_alpine_netboot(cache_dir: Path, alpine_ver: str) -> tuple[Path, Path]:
-    """Download official Alpine armv7 `vmlinuz-virt` and `initramfs-virt` if not cached."""
+    """Download official Alpine armv7 `vmlinuz-lts` and `initramfs-lts` if not cached."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     base_url = f"https://dl-cdn.alpinelinux.org/alpine/v{alpine_ver}/releases/armv7/netboot"
-    vmlinuz = cache_dir / f"vmlinuz-virt-{alpine_ver}"
-    initramfs = cache_dir / f"initramfs-virt-{alpine_ver}"
+    vmlinuz = cache_dir / f"vmlinuz-lts-{alpine_ver}"
+    initramfs = cache_dir / f"initramfs-lts-{alpine_ver}"
 
-    for filename, dest in [("vmlinuz-virt", vmlinuz), ("initramfs-virt", initramfs)]:
+    for filename, dest in [("vmlinuz-lts", vmlinuz), ("initramfs-lts", initramfs)]:
         if dest.is_file() and dest.stat().st_size > 1024:
             print(f"[QEMU ARMv7] Using cached {dest}")
             continue
@@ -110,9 +110,11 @@ def build_guest_command(alpine_ver: str) -> str:
     steps = [
         "set -u",
         "uname -a",
+        "modprobe 9pnet_virtio 2>/dev/null || true",
+        "modprobe 9p 2>/dev/null || true",
         "mkdir -p /mnt",
         "mount -t 9p -o trans=virtio,version=9p2000.L,ro hostrepo /mnt",
-        f"grep -q 'alpine' /etc/apk/repositories || echo 'https://dl-cdn.alpinelinux.org/alpine/v{alpine_ver}/main' > /etc/apk/repositories",
+        f"grep -q 'alpine' /etc/apk/repositories || echo 'http://dl-cdn.alpinelinux.org/alpine/v{alpine_ver}/main' > /etc/apk/repositories",
         "apk add --no-cache gcc musl-dev",
         "cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I/mnt/include /mnt/tests/stage2_shm_loopback.c -o /tmp/stage2_shm_loopback",
         "/tmp/stage2_shm_loopback",
@@ -135,14 +137,15 @@ def run_qemu_suite(qemu_bin: str, repo_root: Path, alpine_ver: str, timeout_s: i
 
     append_args = (
         f"console=ttyAMA0 ip=dhcp "
-        f"alpine_repo=https://dl-cdn.alpinelinux.org/alpine/v{alpine_ver}/main "
-        f"modloop=https://dl-cdn.alpinelinux.org/alpine/v{alpine_ver}/releases/armv7/netboot/modloop-virt"
+        f"alpine_repo=http://dl-cdn.alpinelinux.org/alpine/v{alpine_ver}/main "
+        f"modloop=http://dl-cdn.alpinelinux.org/alpine/v{alpine_ver}/releases/armv7/netboot/modloop-lts"
     )
     cmd = [
         qemu_bin,
         "-M", "virt",
         "-cpu", "cortex-a15",
-        "-m", "512",
+        "-smp", "2",
+        "-m", "1024",
         "-nographic",
         "-no-reboot",
         "-kernel", str(vmlinuz),
@@ -168,7 +171,10 @@ def run_qemu_suite(qemu_bin: str, repo_root: Path, alpine_ver: str, timeout_s: i
     passed = False
 
     try:
-        hit = read_until_any(master_fd, ["login:"], deadline, captured)
+        hit = read_until_any(master_fd, ["login:", "Launching emergency recovery shell"], deadline, captured)
+        if hit == "Launching emergency recovery shell":
+            print("\n[QEMU ARMv7] Guest initramfs dropped into emergency recovery shell.", file=sys.stderr)
+            return 1
         if hit != "login:":
             print("\n[QEMU ARMv7] Timed out waiting for guest login prompt.", file=sys.stderr)
             return 1
