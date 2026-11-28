@@ -18,18 +18,18 @@
 | Dimension | NAND Flash Patching (`av-cam.bin`) | Phase-1 Archive (`v1 Research`) | 🔥 Gen-2 (`Sony-A7R3-RAW-Video`) |
 | :--- | :--- | :--- | :--- |
 | **Safety & Reversibility** | Flashes `/dev/nflasha3`; collides with `WBI` hibernation (`warm.mode=2`) | Static feasibility notes only | **100% Pure-RAM + Zero-`.text`-Patch** (`.got` & `vtable` only); power-cycle resets |
-| **Cross-Core Architecture** | Assumed isolated external RTOS chip | Kernel modules unanalyzed | **Proved `/kmod/liro.ko` (`Linux ITRON`) runs in the same ARMv7 SMP coherence domain** + `875.7 KiB` free cave |
-| **SD Write Throughput** | Linux userland (non-NEON Cortex-A5 + slow IPC) bottlenecks far below 98 MB/s | Located `FileWriteDirect` symbol | **Lock-free SPSC in `LIRO` (`64` ring / `8` batch)**: `64 % 8 == 0` guarantees **zero wrap-split DMA writes** |
+| **Cross-Core Architecture** | Assumed isolated external RTOS chip | Kernel modules unanalyzed | **Disassembled `/kmod/liro.ko` (`Linux ITRON`) + `875.7 KiB` static `"ORIL"` tail gap** (runtime ownership, `RWX`, `PL310`, and `I-cache` pending spare-unit proof; see [`docs/10`](docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md)) |
+| **SD Write Throughput** | Linux userland (non-NEON Cortex-A5 + slow IPC) bottlenecks far below 98 MB/s | Located `FileWriteDirect` symbol | **Lock-free SPSC (`64` ring / `8` batch)**: `64 % 8 == 0` avoids wrap-split DMA writes; ADMA2 sustained throughput pending spare hardware test |
 | **Synchronous Audio** | Silent RAW frames | Unmapped | **Taps `CODEC A` `48 kHz 16-bit 2ch` LPCM (`192 KB/s`) -> `MOV00001.WAV`**, auto-married in `.cinemadng` |
-| **Developer SDK** | Scattered disassembly notes | 7 early reports + video-only unpacker | **Clean-Room C11 ABI (`include/a7r3_craw_protocol.h`) + `100+ fps` WAV+CinemaDNG tool + all 8 reports** |
+| **Developer SDK** | Scattered disassembly notes | 7 early reports + video-only unpacker | **Clean-Room C11 ABI (`include/a7r3_craw_protocol.h`) + QEMU ARMv7 suite + `100+ fps` WAV+CinemaDNG tool + all 10 audit/RE reports** |
 
 ---
 
 ## Five Core Gen-2 Architectural Breakthroughs
 
-1. **Single-Kernel SMP `LIRO` (`liro.ko`) & Exact Physical Map ([Report 07](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md))**:
-   - `AV-CAM.BIN` executes as bound Linux `kernel_thread`s (`kliro_%d`) under `/kmod/liro.ko` (`Linux 3.0.27 SMP`), sharing SCU + `cache_l2x0` with `im.elf` (`PA = VMA - 0x60000000`).
-   - Exact `"ORIL"` & `kemco.txt` audit proves **`875.7 KiB` of unused reserved RAM at `PA 0x047eb104 – 0x048c5ffc`**, backed by `632 MiB` DDR0 (`:uc` @ `0x18800000`) and up to `1 GiB` DDR1 (`:uc` @ `0x80000000`) managed by `/kmod/dmm.ko`.
+1. **`/kmod/liro.ko` Static Analysis & `875.7 KiB` Layout Hypothesis ([Report 07](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md) & [Report 10](docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md))**:
+   - `AV-CAM.BIN` runs inside bound Linux `kernel_thread`s (`kliro_%d`) under `/kmod/liro.ko` (`Linux 3.0.27 SMP`), not on an external chip.
+   - `"ORIL"` & `kemco.txt` show a static gap of `875.7 KiB` (`PA 0x047eb104 – 0x048c5ffc`) alongside `kemco.txt` `:uc` pools (`632M@0x18800000:uc`, `14M@0x80000000:uc`, `242M@0x80e00000:uc`). **Exact runtime ownership, page `RWX` permissions, outer `PL310` completion semantics, `I-cache` visibility, and `WBI` overlap remain explicitly marked unverified in [`docs/10`](docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md).**
 2. **Zero-`.text`-Patch & Zero-IRQ Start/Stop Control ([Report 08](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md) & [09](docs/09-R3-3.10-Target-HAL-ABI-and-Linker-Closure.md))**:
    - Maps `DFECore::CamAif` (`vtable @ VMA 0x64691fd0`: `+0x00 = 0x63cd0371` starts autonomous `0xffff`-loop 3D DMA; `+0x04 = 0x63cd031f` masks trigger; `+0x08 = 0x63cd02af` waits sub-DMA idle), polls hardware `AifSubDma::GetCurAddr` (`0x63ccf4ab`) lock-free with zero CPU interrupt hooks, and enforces a read-only `ILCE-7RM3 v3.10` preflight fuse before touching any state.
 3. **Zero-Split Lock-Free SPSC Ring & Crash-Resilient `A7R3CRAW` Container ([Report 06](docs/06-R3-3.10-2.6K-cRAW-Pipeline-Blueprint.md) & [08](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md))**:

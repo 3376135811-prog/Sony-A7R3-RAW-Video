@@ -17,10 +17,10 @@
 | 维度 | 传统改刷固件路线 (`Flash Patch`) | 一期可行性档案 (`v1 Research`) | 🔥 本仓库二期架构 (`Sony-A7R3-RAW-Video`) |
 | :--- | :--- | :--- | :--- |
 | **安全性与可逆性** | 需改写 `/system/av-cam.bin` 闪存，易与 `WBI` 休眠快照冲突导致变砖 | 仅静态图纸，未闭环跨核挂载方式 | **100% 纯内存（Pure-RAM）+ 零 `.text` 指令修改**，重启即恢复原厂 |
-| **跨核架构认知** | 误以为 Linux 与 RTOS 物理隔离需刷固件 | 尚未拆解 Linux 内核模块 | **实锤 `/kmod/liro.ko` (`Linux ITRON`) 同内核 SMP 共享缓存**，锁定 `875.7 KiB` 空闲 RAM |
-| **写卡性能路径** | 若走 Linux 用户态（无 NEON 的 Cortex-A5 + 慢速 IPC）必卡死丢帧 | 仅定位 `FileWriteDirect` 入口 | **锁定 `LIRO` 内核态 `64 帧环 + 8 帧批写` 无锁 SPSC**，`64 % 8 == 0` 物理零折断 |
+| **跨核架构认知** | 误以为 Linux 与 RTOS 物理隔离需刷固件 | 尚未拆解 Linux 内核模块 | **拆解 `/kmod/liro.ko`（`Linux ITRON` 内核线程）与 `ORIL` `875.7 KiB` 静态尾窗**（运行期归属与缓存完成语义仍待备用机实证，见 `docs/10`） |
+| **写卡性能路径** | 若走 Linux 用户态（无 NEON 的 Cortex-A5 + 慢速 IPC）必卡死丢帧 | 仅定位 `FileWriteDirect` 入口 | **设计 `64 帧环 + 8 帧批写` 无锁 SPSC**，`64 % 8 == 0` 消除环尾折断（已通过离线 HIL 与 QEMU Stage 2 环回） |
 | **机内同步录音** | 无音频或音画分离 | 待逆向状态 | **闭环 `CODEC A` `48kHz 16-bit 2ch .WAV` 伴生直录**，达芬奇导入自动音画合一 |
-| **开发者交付物** | 分散笔记 | 7 份早期逆向报告 + 单画面解包脚本 | **1:1 虚拟相机工作台 + C11 机内引擎 + `v3.10` 真机绑定层/链接脚本 + 大满贯 9 份报告** |
+| **开发者交付物** | 分散笔记 | 7 份早期逆向报告 + 单画面解包脚本 | **1:1 虚拟相机工作台 + C11 机内引擎 + `v3.10` HAL/链接脚本 + QEMU ARMv7 套件 + 10 份逆向与审计报告** |
 
 ---
 
@@ -30,18 +30,18 @@
 - [二、全链路硬件与双环音画同步蓝图](#二全链路硬件与双环音画同步蓝图)
 - [三、全档位视频规格矩阵与隐藏的 8-bit 4:2:2 彩蛋](#三全档位视频规格矩阵与隐藏的-8-bit-422-彩蛋)
 - [四、30 秒上手：实测带同步音轨的 2.6K CinemaDNG 达芬奇调色](#四30-秒上手实测带同步音轨的-26k-cinemadng-达芬奇调色)
-- [五、SDK 目录结构与大满贯 8 份逆向报告索引](#五sdk-目录结构与大满贯-8-份逆向报告索引)
-- [六、测试机纯内存联调招募与合规声明](#六测试机纯内存联调招募与合规声明)
+- [五、SDK 目录结构与全套 10 份逆向与审计报告索引](#五sdk-目录结构与全套-10-份逆向与审计报告索引)
+- [六、当前验证状态、联调招募与合规声明](#六当前验证状态联调招募与合规声明)
 
 ---
 
 ## 一、二期架构五大核心技术突破
 
-### 1. 揭开 `/kmod/liro.ko` 真身：同内核 SMP 共享缓存 + `875.7 KiB` 天然内存池
-通过对 `nflasha15` 内核模块与 `kemco.txt` / `DmmConfig.bin` 的逐字节拆解（详见 [`docs/07`](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md)），彻底打消了“双芯片异构隔离”顾虑：
-- **单内核 SMP 架构**：`AV-CAM.BIN` 并非运行在外部独立协处理器上，而是由 `/kmod/liro.ko`（`Linux ITRON`, `Linux 3.0.27 SMP`）创建绑定核心的 `kliro_%d` 内核线程，与用户态 `im.elf` **共享同一套 ARMv7 SCU + `cache_l2x0` 硬件缓存一致性域**，虚实地址恒满足线性映射 `PA = VMA - 0x60000000`。
-- **天然预留空洞与巨量 DMA 内存**：`av-cam.bin` 实际末尾停在 `PA 0x047eb100`，距离内核预留上限 `PA 0x048c5ffc` 天然留有 **`875.7 KiB`（`896,760 B`）干净未使用的连续 RAM**；同时全机在 `0x18800000` (`632 MiB`) 与 `0x80000000` (最高 `1 GiB`) 拥有由 `/kmod/dmm.ko` 统一托管的非缓存 (`:uc`) 高速物理内存池，划拨 `249 MiB`（64 帧环）绰绰有余。
-- **为什么写卡必须留在 `LIRO` 内核态？**：Astra 平台的 Linux 用户态受限于无 NEON 的低频 Cortex-A5 调度与跨层 IPC 存储瓶颈，无法承受近 `100 MB/s` 数据流；而直接在 `LIRO` 侧调用 `FileWriteDirect` (`VMA 0x639149c8`) 可走 SDMMC `ADMA2` 物理页零拷贝直写 Slot 1 UHS-II 卡槽。
+### 1. 拆解 `/kmod/liro.ko` 真身：同内核 SMP 线程模型与 `875.7 KiB` 静态布局假设
+通过对 `nflasha15` 内核模块与 `kemco.txt` / `DmmConfig.bin` 的静态拆解（详见 [`docs/07`](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md) 与严格证据边界审计 [`docs/10`](docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md)）：
+- **同内核 Linux 线程架构**：`AV-CAM.BIN` 并非运行在外部独立芯片上，而是由 `/kmod/liro.ko`（`Linux ITRON`, `Linux 3.0.27 SMP`）创建 `kliro_%d` 内核线程运行。外层 `PL310` 缓存完成语义、`RWX` 页表权限与 `I-cache` 可见性目前仍标记为**未完全证实 / 待平台验证**。
+- **静态空窗假设与 `:uc` DMA 池**：`av-cam.bin` 静态镜像末尾停在 `PA 0x047eb100`，距离 `kemco.txt` 预留上限 `PA 0x048c6000` 留有 `875.7 KiB`（`896,760 B`）静态间隙（运行期归属尚待备用机证实）；同时 `kemco.txt` 声明 `0x18800000` (`632 MiB`) 与 `0x80000000` (`14M + 242M`) 非缓存 (`:uc`) 池由 `/kmod/dmm.ko` 托管。
+- **物理零拷贝写卡设计**：Linux 用户态拟通过 `libInfraMediaCommon.so` (`mcmn_buf_SetDirectFileArea`) + `libInfraFsys.so` (`Fsys_Write`) 走物理页 `ADMA2` 直写，持续写卡吞吐尚待备用机实测。
 
 ### 2. 零 `.text` 代码篡改的启停挂载机制（[`docs/08`](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md) & [`docs/09`](docs/09-R3-3.10-Target-HAL-ABI-and-Linker-Closure.md)）
 - **可写 `.got` 与 `CamAif` 虚表协同**：在 `AV-CAM.BIN` 可写数据段定位到 `Sequence_Movie` 状态机族 **47 个 `.got` 函数指针槽位**（`VMA 0x64727e00–0x6472da00`）、Port 5 `DfeCamAif` 静态单例（`0x641FDC3C`, `GOT 0x6472E928`）及 `DFECore::CamAif` 虚表（`VMA 0x64691fd0`：槽 `+0x00` `0x63cd0371` 开启硬件事件并启动 `0xffff` 轮 3D 环形 DMA，槽 `+0x04` `0x63cd031f` 屏蔽触发，槽 `+0x08` `0x63cd02af` 同步等待子 DMA 排空停稳）。全程无需改动一行只读 `.text` 机器码，且零 CPU 中断向量挂载。
@@ -149,7 +149,7 @@ python3 tools/a7r3_26k_craw_unpacker.py batch --input ./hil_out --output-root ./
 
 ---
 
-## 五、SDK 目录结构与大满贯 9 份逆向报告索引
+## 五、SDK 目录结构与全套 10 份逆向与审计报告索引
 
 ### 核心代码与协议层（Gen-2 SDK）
 | 路径 | 说明 |
