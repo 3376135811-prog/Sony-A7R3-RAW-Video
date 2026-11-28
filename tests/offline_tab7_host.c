@@ -222,16 +222,19 @@ static void *sim_liro_thread(void *arg) {
             HOST_STORE_REL(&c->write_seq, 0U);
             HOST_STORE_REL(&c->state, (uint32_t)A7R3_REC_RUNNING);
             HOST_STORE_REL(&c->host_cmd, (uint32_t)A7R3_CMD_NONE);
+        } else if (cur == (uint32_t)A7R3_REC_STOPPING &&
+                   HOST_LOAD_ACQ(&ctx->addon->clip_open) == 0U) {
+            uint32_t next_st = (hcmd == (uint32_t)A7R3_CMD_STANDBY_INACT)
+                                   ? (uint32_t)A7R3_REC_IDLE
+                                   : (uint32_t)A7R3_REC_ARMED;
+            HOST_STORE_REL(&c->state, next_st);
+            HOST_STORE_REL(&c->host_cmd, (uint32_t)A7R3_CMD_NONE);
         } else if (hcmd == (uint32_t)A7R3_CMD_STOP_REC ||
                    hcmd == (uint32_t)A7R3_CMD_STANDBY_INACT) {
             if (cur == (uint32_t)A7R3_REC_RUNNING || cur == (uint32_t)A7R3_REC_STARTING) {
                 HOST_STORE_REL(&c->state, (uint32_t)A7R3_REC_STOPPING);
-            } else if (cur == (uint32_t)A7R3_REC_STOPPING &&
-                       HOST_LOAD_ACQ(&ctx->addon->clip_open) == 0U) {
-                uint32_t next_st = (hcmd == (uint32_t)A7R3_CMD_STANDBY_INACT)
-                                       ? (uint32_t)A7R3_REC_IDLE
-                                       : (uint32_t)A7R3_REC_ARMED;
-                HOST_STORE_REL(&c->state, next_st);
+            } else if (hcmd == (uint32_t)A7R3_CMD_STANDBY_INACT && cur == (uint32_t)A7R3_REC_ARMED) {
+                HOST_STORE_REL(&c->state, (uint32_t)A7R3_REC_IDLE);
                 HOST_STORE_REL(&c->host_cmd, (uint32_t)A7R3_CMD_NONE);
             }
         } else if (cur == (uint32_t)A7R3_REC_RUNNING) {
@@ -256,10 +259,28 @@ static int32_t dispatch_menu_cycle(SimHostContext *ctx, uint32_t proc_id, int32_
     (void)HOST_ADD_FETCH(&ctx->inflight_callbacks, 1U);
     int32_t r = -1;
     if (HOST_LOAD_ACQ(&ctx->accepting_requests) != 0U) {
-        r = ctx->api.cycle_val(ctx->addon, proc_id, delta);
+        if (ctx->api.owns(proc_id)) {
+            /* Page 3 cRAW switches require LIRO ring magic online before enabling */
+            if (proc_id == A7R3_TAB7_PROC_ENABLE &&
+                HOST_LOAD_ACQ(&ctx->ctrl->magic) != A7R3_RING_CTRL_MAGIC) {
+                r = -1;
+            } else {
+                r = ctx->api.cycle_val(ctx->addon, proc_id, delta);
+            }
+        }
     }
     (void)HOST_SUB_FETCH(&ctx->inflight_callbacks, 1U);
     return r;
+}
+
+static const char *host_ui_status(const SimHostContext *ctx) {
+    if (HOST_LOAD_ACQ(&ctx->ctrl->magic) != A7R3_RING_CTRL_MAGIC) {
+        return "LIRO Offline (Read-Only)";
+    }
+    if (HOST_LOAD_ACQ(&ctx->addon->clip_open) != 0U) {
+        return "cRAW Recording (Page 3)";
+    }
+    return "cRAW Ready (Page 3)";
 }
 
 int main(int argc, char **argv) {
@@ -302,7 +323,8 @@ int main(int argc, char **argv) {
 
     A7R3CrawRingCtrl shared_ctrl;
     memset(&shared_ctrl, 0, sizeof(shared_ctrl));
-    shared_ctrl.magic           = A7R3_RING_CTRL_MAGIC;
+    /* Phase A: Start with LIRO offline (magic == 0) to verify Page 2 isolation & explicit UI state */
+    shared_ctrl.magic           = 0U;
     shared_ctrl.state           = (uint32_t)A7R3_REC_IDLE;
     shared_ctrl.preset_id       = (uint32_t)A7R3_PRESET_26K_16_9_24P;
     shared_ctrl.ring_frames     = 32U;
@@ -333,6 +355,32 @@ int main(int argc, char **argv) {
     ctx.lpcm_buf           = lpcm_buf;
     ctx.addon              = &addon;
     ctx.accepting_requests = 1U;
+
+    /* 0. Verify Page 2 (host items 0x7F01..0x7F04) stays isolated & UI shows LIRO Offline */
+    uint32_t page2_mock_state[4] = { 1U, 0U, 1U, 0U };
+    for (uint32_t idx = 0U; idx < 4U; ++idx) {
+        uint32_t p2_id = 0x7F01U + idx;
+        if (ctx.api.owns(p2_id)) {
+            fprintf(stderr, "FAIL: Page 3 module claimed host Page 2 proc 0x%X\n", p2_id);
+            return 1;
+        }
+        page2_mock_state[idx] ^= 1U;
+    }
+    if (page2_mock_state[0] != 0U ||
+        strcmp(host_ui_status(&ctx), "LIRO Offline (Read-Only)") != 0 ||
+        dispatch_menu_cycle(&ctx, A7R3_TAB7_PROC_ENABLE, +1) != -1 ||
+        ctx.api.on_rec_btn(&addon, NULL) != A7R3_ERR_BAD_STATE ||
+        g_ram_fsys.open_handles != 0U) {
+        fprintf(stderr, "FAIL: LIRO-offline UI state / Page 2 isolation guard failed\n");
+        return 1;
+    }
+
+    /* Phase B: Bring simulated LIRO online before spawning background threads */
+    HOST_STORE_REL(&shared_ctrl.magic, A7R3_RING_CTRL_MAGIC);
+    if (strcmp(host_ui_status(&ctx), "cRAW Ready (Page 3)") != 0) {
+        fprintf(stderr, "FAIL: expected cRAW Ready UI status after LIRO came online\n");
+        return 1;
+    }
 
     pthread_t sim_tid;
     if (pthread_create(&sim_tid, NULL, sim_liro_thread, &ctx) != 0) {
@@ -420,6 +468,7 @@ int main(int argc, char **argv) {
     }
     for (int w = 0; w < 300 &&
          (HOST_LOAD_ACQ(&addon.clip_open) != 0U ||
+          HOST_LOAD_ACQ(&addon.rec_requested) != 0U ||
           HOST_LOAD_ACQ(&shared_ctrl.state) != (uint32_t)A7R3_REC_ARMED);
          ++w) {
         host_sleep_1ms();
@@ -429,7 +478,21 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* 3. Safe teardown ordering: stop accepting requests -> wait inflight == 0 -> standby -> join -> NO dlclose */
+    /* 2B. Start a second active clip and trigger mid-recording standby (`on_power_inact`) */
+    if (ctx.api.on_rec_btn(&addon, NULL) != A7R3_OK) {
+        fprintf(stderr, "FAIL: 2nd MOVIE REC start failed\n");
+        return 1;
+    }
+    for (int w = 0; w < 300 && HOST_LOAD_ACQ(&addon.clip_open) == 0U; ++w) {
+        host_sleep_1ms();
+    }
+    if (HOST_LOAD_ACQ(&addon.clip_open) == 0U ||
+        strcmp(host_ui_status(&ctx), "cRAW Recording (Page 3)") != 0) {
+        fprintf(stderr, "FAIL: 2nd clip did not enter active recording state\n");
+        return 1;
+    }
+
+    /* 3. Safe teardown while recording: stop accepting requests -> wait inflight == 0 -> standby -> join -> NO dlclose */
     HOST_STORE_REL(&ctx.accepting_requests, 0U);
     while (HOST_LOAD_ACQ(&ctx.inflight_callbacks) != 0U) {
         host_sleep_1ms();
@@ -442,8 +505,9 @@ int main(int argc, char **argv) {
     ctx.api.on_power_inact(&addon);
     if (ctx.api.stop_and_join(&addon) != A7R3_OK ||
         HOST_LOAD_ACQ(&addon.worker_running) != 0U ||
+        HOST_LOAD_ACQ(&addon.clip_open) != 0U ||
         g_ram_fsys.open_handles != 0U) {
-        fprintf(stderr, "FAIL: worker stop_and_join failed cleanly\n");
+        fprintf(stderr, "FAIL: worker mid-recording standby stop_and_join failed\n");
         return 1;
     }
 
@@ -451,7 +515,7 @@ int main(int argc, char **argv) {
     pthread_join(sim_tid, NULL);
 
     /* Intentionally DO NOT call dlclose(dl), matching im.elf resident .so safety rule! */
-    printf("  [PASS] Page 3 metadata (count=%u), RAM recording (%u frames, %u batches), safe teardown (NO dlclose)\n",
+    printf("  [PASS] Page 2+3 merged UI (LIRO offline & count=%u), RAM rec (%u frames, %u batches), mid-rec standby teardown (NO dlclose)\n",
            (unsigned)root->sub_count,
            HOST_LOAD_ACQ(&shared_ctrl.written_frames),
            g_ram_fsys.direct_batches);

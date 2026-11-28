@@ -170,6 +170,7 @@ python3 tools/a7r3_26k_craw_unpacker.py batch --input ./hil_out --output-root ./
 | [`docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md`](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md) | `/kmod/liro.ko` (`Linux ITRON`) 单内核 SMP 真身、全机物理内存表 (`PA = VMA - 0x60000000`) 与 `875.7 KiB` 预留空洞闭环 |
 | [`docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md`](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md) | `Sequence_Movie` 可写 `.got`、`DFECore::CamAif` 8 槽虚表、无锁零折断 SPSC 队列与 `48kHz .WAV` 同步录音闭环 |
 | [`docs/09-R3-3.10-Target-HAL-ABI-and-Linker-Closure.md`](docs/09-R3-3.10-Target-HAL-ABI-and-Linker-Closure.md) | **真机全指令级安全复核、双域缓存行隔离、`libInfraFsys.so` (`/dev/mmca`) 零拷贝直写真身与主力机五步安全联调规程 (`PA 0x047EC000`)** |
+| [`docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md`](docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md) | **静态内存归属（`ORIL`/`kemco.txt`/`Dmm`/`WBI` 生命周期与 `RWX` 权限边界）、三级缓存（L1/`PL310`/`I-cache`）与缺口证据总表** |
 
 ### 一期底稿备查档案（BIONZ X 传统 10-bit 硬件终审全记录）
 | 报告路径 | 核心内容 |

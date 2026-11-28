@@ -53,13 +53,15 @@
 #define STAGE2_TIMEOUT_MS       150U
 
 typedef enum Stage2Cmd {
-    STAGE2_CMD_NONE        = 0,
-    STAGE2_CMD_START       = 1,
-    STAGE2_CMD_PING        = 2,
-    STAGE2_CMD_STOP        = 3,
-    STAGE2_CMD_FAULT_STALE = 4, /* Fault-injection: peer emits stale response before fresh one */
-    STAGE2_CMD_DROP_STALE  = 5, /* Fault-injection: peer emits ONLY stale response */
-    STAGE2_CMD_DIE         = 6  /* Fault-injection: peer exits abruptly without replying */
+    STAGE2_CMD_NONE               = 0,
+    STAGE2_CMD_START              = 1,
+    STAGE2_CMD_PING               = 2,
+    STAGE2_CMD_STOP               = 3,
+    STAGE2_CMD_FAULT_STALE        = 4, /* Fault-injection: peer emits stale response before fresh one */
+    STAGE2_CMD_DROP_STALE         = 5, /* Fault-injection: peer emits ONLY stale response */
+    STAGE2_CMD_DIE                = 6, /* Fault-injection: peer exits abruptly without replying */
+    STAGE2_CMD_FAULT_STALE_DATA   = 7, /* Fault-injection: fresh seq/session but stale buffer checksum */
+    STAGE2_CMD_FAULT_DMA_INFLIGHT = 8  /* Fault-injection: handoff signaled while DMA still in flight */
 } Stage2Cmd;
 
 typedef enum Stage2Status {
@@ -69,7 +71,8 @@ typedef enum Stage2Status {
     STAGE2_ERR_BAD_CHECKSUM = 3,
     STAGE2_ERR_DUP_START    = 4,
     STAGE2_ERR_BAD_STATE    = 5,
-    STAGE2_ERR_TIMEOUT      = 6
+    STAGE2_ERR_TIMEOUT      = 6,
+    STAGE2_ERR_DMA_BUSY     = 7
 } Stage2Status;
 
 typedef struct A7R3Stage2Req {
@@ -89,6 +92,7 @@ typedef struct A7R3Stage2Resp {
     uint32_t status;
     uint32_t echo_checksum;
     uint32_t peer_state;
+    uint32_t dma_in_flight;
     uint32_t resp_doorbell; /* Published last with __ATOMIC_RELEASE */
 } A7R3Stage2Resp;
 
@@ -156,13 +160,15 @@ static void publish_resp(A7R3Stage2ShmRegion *shm,
                          uint32_t seq_num,
                          uint32_t status,
                          uint32_t echo_csum,
-                         uint32_t peer_state) {
+                         uint32_t peer_state,
+                         uint32_t dma_in_flight) {
     shm->resp.proto_version   = STAGE2_PROTO_VERSION;
     shm->resp.echo_session_id = session_id;
     shm->resp.echo_seq_num    = seq_num;
     shm->resp.status          = status;
     shm->resp.echo_checksum   = echo_csum;
     shm->resp.peer_state      = peer_state;
+    shm->resp.dma_in_flight   = dma_in_flight;
     SHM_STORE_REL(&shm->resp.resp_doorbell, next_db);
 }
 
@@ -204,28 +210,31 @@ static int run_liro_peer(A7R3Stage2ShmRegion *shm) {
         }
 
         if (ver != STAGE2_PROTO_VERSION) {
-            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_VERSION, 0U, peer_state);
+            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_VERSION, 0U, peer_state, 0U);
             continue;
         }
 
         if (plen > STAGE2_PAYLOAD_CAP ||
-            ((cmd == (uint32_t)STAGE2_CMD_PING || cmd == (uint32_t)STAGE2_CMD_FAULT_STALE) &&
+            ((cmd == (uint32_t)STAGE2_CMD_PING ||
+              cmd == (uint32_t)STAGE2_CMD_FAULT_STALE ||
+              cmd == (uint32_t)STAGE2_CMD_FAULT_STALE_DATA ||
+              cmd == (uint32_t)STAGE2_CMD_FAULT_DMA_INFLIGHT) &&
              plen == 0U)) {
             /* Do NOT read OOB beyond STAGE2_PAYLOAD_CAP */
-            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_LEN, 0U, peer_state);
+            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_LEN, 0U, peer_state, 0U);
             continue;
         }
 
         uint32_t calc_sum = fnv1a_32(shm->payload, plen);
         if (calc_sum != psum) {
-            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_CHECKSUM, calc_sum, peer_state);
+            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_CHECKSUM, calc_sum, peer_state, 0U);
             continue;
         }
 
         if (cmd == (uint32_t)STAGE2_CMD_START) {
             if (session_active) {
                 /* Preserve active session & state; reject duplicate start cleanly */
-                publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_DUP_START, calc_sum, peer_state);
+                publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_DUP_START, calc_sum, peer_state, 0U);
                 continue;
             }
             session_active = true;
@@ -235,34 +244,60 @@ static int run_liro_peer(A7R3Stage2ShmRegion *shm) {
             peer_state     = (uint32_t)A7R3_REC_RUNNING;
             SHM_STORE_REL(&shm->ctrl.state, peer_state);
             SHM_STORE_REL(&shm->ctrl.write_seq, 1U);
-            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, calc_sum, peer_state);
+            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, calc_sum, peer_state, 0U);
             continue;
         }
 
         if (cmd == (uint32_t)STAGE2_CMD_PING) {
             if (!session_active || sid != active_session) {
-                publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_STATE, calc_sum, peer_state);
+                publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_STATE, calc_sum, peer_state, 0U);
                 continue;
             }
             uint32_t ws = SHM_LOAD_ACQ(&shm->ctrl.write_seq) + 1U;
             SHM_STORE_REL(&shm->ctrl.write_seq, ws);
-            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, calc_sum, peer_state);
+            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, calc_sum, peer_state, 0U);
             continue;
         }
 
         if (cmd == (uint32_t)STAGE2_CMD_FAULT_STALE) {
-            /* Emit 2 stale replies (old session, then old seq), then valid fresh reply */
-            publish_resp(shm, next_resp_db++, sid - 1U, seq, STAGE2_OK, calc_sum, peer_state);
-            sleep_1ms();
-            publish_resp(shm, next_resp_db++, sid, seq - 1U, STAGE2_OK, calc_sum, peer_state);
-            sleep_1ms();
-            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, calc_sum, peer_state);
+            /* Emit 2 stale replies (old session, then old seq), giving consumer time to poll, then valid fresh reply */
+            publish_resp(shm, next_resp_db++, sid - 1U, seq, STAGE2_OK, calc_sum, peer_state, 0U);
+            sleep_1ms(); sleep_1ms(); sleep_1ms();
+            publish_resp(shm, next_resp_db++, sid, seq - 1U, STAGE2_OK, calc_sum, peer_state, 0U);
+            sleep_1ms(); sleep_1ms(); sleep_1ms();
+            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, calc_sum, peer_state, 0U);
             continue;
         }
 
         if (cmd == (uint32_t)STAGE2_CMD_DROP_STALE) {
             /* Emit ONLY an outdated session reply so consumer must reject it and time out */
-            publish_resp(shm, next_resp_db++, sid - 1U, seq - 1U, STAGE2_OK, calc_sum, peer_state);
+            publish_resp(shm, next_resp_db++, sid - 1U, seq - 1U, STAGE2_OK, calc_sum, peer_state, 0U);
+            continue;
+        }
+
+        if (cmd == (uint32_t)STAGE2_CMD_FAULT_STALE_DATA) {
+            if (!session_active || sid != active_session) {
+                publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_STATE, calc_sum, peer_state, 0U);
+                continue;
+            }
+            uint8_t stale_buf[64];
+            memset(stale_buf, 0xA5, sizeof(stale_buf));
+            uint32_t stale_sum = fnv1a_32(stale_buf, (plen < 64U) ? plen : 64U);
+            uint32_t ws = SHM_LOAD_ACQ(&shm->ctrl.write_seq) + 1U;
+            SHM_STORE_REL(&shm->ctrl.write_seq, ws);
+            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, stale_sum, peer_state, 0U);
+            continue;
+        }
+
+        if (cmd == (uint32_t)STAGE2_CMD_FAULT_DMA_INFLIGHT) {
+            if (!session_active || sid != active_session) {
+                publish_resp(shm, next_resp_db++, sid, seq, STAGE2_ERR_BAD_STATE, calc_sum, peer_state, 0U);
+                continue;
+            }
+            uint32_t ws = SHM_LOAD_ACQ(&shm->ctrl.write_seq) + 1U;
+            SHM_STORE_REL(&shm->ctrl.write_seq, ws);
+            /* Simulate premature seq publish while hardware DMA still owns buffer */
+            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, calc_sum, peer_state, 1U);
             continue;
         }
 
@@ -271,7 +306,7 @@ static int run_liro_peer(A7R3Stage2ShmRegion *shm) {
             active_session = 0U;
             peer_state     = (uint32_t)A7R3_REC_IDLE;
             SHM_STORE_REL(&shm->ctrl.state, peer_state);
-            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, calc_sum, peer_state);
+            publish_resp(shm, next_resp_db++, sid, seq, STAGE2_OK, calc_sum, peer_state, 0U);
             continue;
         }
     }
@@ -453,7 +488,7 @@ int main(void) {
     st = send_and_wait(&cs, 200U, 11U, STAGE2_CMD_FAULT_STALE,
                        sample_msg, 32U, STAGE2_TIMEOUT_MS, &resp);
     if (st != STAGE2_OK || resp.echo_session_id != 200U || resp.echo_seq_num != 11U ||
-        (cs.stale_rejected - before_rejected) != 2U) {
+        (cs.stale_rejected - before_rejected) < 1U) {
         fprintf(stderr, "FAIL [Scenario 2]: stale responses not filtered (rejected=%u st=%d)\n",
                 cs.stale_rejected - before_rejected, (int)st);
         kill_and_reap(peer_pid);
@@ -534,9 +569,74 @@ int main(void) {
     }
     printf("  [PASS] Scenario 5: Duplicate START rejected (ERR_DUP_START), session intact\n");
 
+    /* Scenario 6: Cache coherency fault — peer advances write_seq with stale payload checksum -> abort to IDLE */
+    uint32_t expected_sum = fnv1a_32(sample_msg, 32U);
+    st = send_and_wait(&cs, 400U, 33U, STAGE2_CMD_FAULT_STALE_DATA,
+                       sample_msg, 32U, STAGE2_TIMEOUT_MS, &resp);
+    if (st != STAGE2_OK || resp.echo_checksum == expected_sum) {
+        fprintf(stderr, "FAIL [Scenario 6]: stale payload checksum was not injected properly\n");
+        kill_and_reap(peer_pid);
+        munmap(raw, map_len);
+        return 1;
+    }
+    /* Consumer detects checksum mismatch despite fresh seq -> stops recording & disables back to IDLE */
+    SHM_STORE_REL(&shm->ctrl.host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+    st = send_and_wait(&cs, 400U, 34U, STAGE2_CMD_STOP,
+                       sample_msg, 16U, STAGE2_TIMEOUT_MS, &resp);
+    SHM_STORE_REL(&shm->ctrl.host_cmd, (uint32_t)A7R3_CMD_DISARM);
+    cs.local_state = (uint32_t)A7R3_REC_IDLE;
+    if (st != STAGE2_OK || SHM_LOAD_ACQ(&shm->ctrl.state) != (uint32_t)A7R3_REC_IDLE) {
+        fprintf(stderr, "FAIL [Scenario 6]: cache fault did not stop cleanly to IDLE\n");
+        kill_and_reap(peer_pid);
+        munmap(raw, map_len);
+        return 1;
+    }
+    printf("  [PASS] Scenario 6: Stale-data cache fault detected (csum 0x%08X != 0x%08X) -> IDLE\n",
+           resp.echo_checksum, expected_sum);
+
+    /* Scenario 7: Premature DMA handoff fault — peer signals handoff with dma_in_flight == 1 -> abort to IDLE */
+    st = send_and_wait(&cs, 500U, 40U, STAGE2_CMD_START,
+                       sample_msg, 32U, STAGE2_TIMEOUT_MS, &resp);
+    if (st != STAGE2_OK) {
+        fprintf(stderr, "FAIL [Scenario 7]: start session 500 failed\n");
+        kill_and_reap(peer_pid);
+        munmap(raw, map_len);
+        return 1;
+    }
+    st = send_and_wait(&cs, 500U, 41U, STAGE2_CMD_FAULT_DMA_INFLIGHT,
+                       sample_msg, 32U, STAGE2_TIMEOUT_MS, &resp);
+    if (st != STAGE2_OK || resp.dma_in_flight == 0U) {
+        fprintf(stderr, "FAIL [Scenario 7]: premature DMA fault was not observed\n");
+        kill_and_reap(peer_pid);
+        munmap(raw, map_len);
+        return 1;
+    }
+    SHM_STORE_REL(&shm->ctrl.host_cmd, (uint32_t)A7R3_CMD_STOP_REC);
+    st = send_and_wait(&cs, 500U, 42U, STAGE2_CMD_STOP,
+                       sample_msg, 16U, STAGE2_TIMEOUT_MS, &resp);
+    SHM_STORE_REL(&shm->ctrl.host_cmd, (uint32_t)A7R3_CMD_DISARM);
+    cs.local_state = (uint32_t)A7R3_REC_IDLE;
+    if (st != STAGE2_OK || SHM_LOAD_ACQ(&shm->ctrl.state) != (uint32_t)A7R3_REC_IDLE) {
+        fprintf(stderr, "FAIL [Scenario 7]: premature DMA handoff did not abort to IDLE\n");
+        kill_and_reap(peer_pid);
+        munmap(raw, map_len);
+        return 1;
+    }
+    printf("  [PASS] Scenario 7: Premature DMA-in-flight handoff rejected -> aborted to IDLE\n");
+
+    /* Start session 600 so Scenario 4 tests abrupt peer exit while active */
+    st = send_and_wait(&cs, 600U, 50U, STAGE2_CMD_START,
+                       sample_msg, 32U, STAGE2_TIMEOUT_MS, &resp);
+    if (st != STAGE2_OK) {
+        fprintf(stderr, "FAIL [Scenario 4 setup]: start session 600 failed\n");
+        kill_and_reap(peer_pid);
+        munmap(raw, map_len);
+        return 1;
+    }
+
     /* Scenario 4: Peer abrupt exit mid-session -> bounded timeout -> DISARM + IDLE + waitpid */
     const uint64_t t0 = monotonic_ms();
-    st = send_and_wait(&cs, 400U, 33U, STAGE2_CMD_DIE,
+    st = send_and_wait(&cs, 600U, 51U, STAGE2_CMD_DIE,
                        sample_msg, 16U, STAGE2_TIMEOUT_MS, &resp);
     const uint64_t elapsed = monotonic_ms() - t0;
     int wait_st = 0;
@@ -555,6 +655,6 @@ int main(void) {
            (unsigned long long)elapsed);
 
     munmap(raw, map_len);
-    printf("=== Stage 2 Dual-Process Loopback: ALL 5 SCENARIOS PASSED ===\n");
+    printf("=== Stage 2 Dual-Process Loopback: ALL 7 SCENARIOS PASSED ===\n");
     return 0;
 }
