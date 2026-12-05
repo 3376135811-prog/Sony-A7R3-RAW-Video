@@ -144,6 +144,23 @@ static uint32_t v310_ctrl_phys_addr(const A7R3CrawRingCtrl *ctrl) {
         (a7r3_liro_virt_to_phys_fn)(uintptr_t)A7R3_VMA_LIRO_VA_TO_PHYS;
     return va_to_pa((const void *)ctrl);
 }
+
+static inline void v310_l1_dcache_inv_line64(const void *va64) {
+    /* Close the Cortex-A9 speculative L1 prefetch-refill window left by `/kmod/liro.ko`
+     * `cache_inv_range @ 0x9a4` (which invalidates L1 BEFORE outer PL310 L2 without a
+     * second L1 pass). Consumer Cache Line 1 (`ctrl + 64`) is 64B-aligned and strictly
+     * read-only from LIRO after init, so DCIMVAC on its two 32B L1 lines is safe. */
+    uintptr_t line0 = (uintptr_t)va64 & ~(uintptr_t)31U;
+    uintptr_t line1 = line0 + 32U;
+    __asm__ volatile(
+        "mcr p15, 0, %0, c7, c6, 1\n\t"
+        "mcr p15, 0, %1, c7, c6, 1\n\t"
+        "dsb sy\n\t"
+        :
+        : "r"(line0), "r"(line1)
+        : "memory"
+    );
+}
 #endif
 
 static void v310_sync_producer_cacheline(const A7R3CrawRingCtrl *ctrl) {
@@ -169,6 +186,7 @@ static void v310_invalidate_consumer_cacheline(const A7R3CrawRingCtrl *ctrl) {
             (a7r3_liro_cache_op_fn)(uintptr_t)A7R3_VMA_LIRO_CACHE_INV;
         __asm__ volatile("dsb sy" ::: "memory");
         inv_fn(pa_cl0 + 64U, 64U);
+        v310_l1_dcache_inv_line64((const uint8_t *)ctrl + 64U);
         __asm__ volatile("dsb sy" ::: "memory");
     }
 #else
@@ -190,6 +208,7 @@ static void v310_init_flush_both_cachelines(const A7R3CrawRingCtrl *ctrl) {
         __asm__ volatile("dsb sy" ::: "memory");
         flush_fn(pa_cl0, 128U);
         inv_fn(pa_cl0 + 64U, 64U);
+        v310_l1_dcache_inv_line64((const uint8_t *)ctrl + 64U);
         __asm__ volatile("dsb sy" ::: "memory");
     }
 #else
