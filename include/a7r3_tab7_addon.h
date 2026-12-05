@@ -1,10 +1,11 @@
 /*
- * a7r3_tab7_addon.h — Clean-Room Linux `im.elf` Consumer Worker & Tab 7 Page 2 Router
+ * a7r3_tab7_addon.h — Clean-Room Linux `im.elf` Consumer Worker & Tab 7 Page 4 Router
  * Target: Sony α7R III (ILCE-7RM3 v3.10) `/tmp_bt` Pure-RAM Extension Module
  * License: MIT License (100% Clean-Room, zero firmware bytes, zero exploit/ptrace code)
  *
  * Bridges the verified Split-OS consumer (`A7R3LinuxConsumer`) to:
- *   1. Native Tab 7 Page 2 (`Route A1` `CmnViewProcessDataMgr` `proc_id 0x7F07..0x7F0A`)
+ *   1. Native Tab 7 Page 4 (`Route A1` `CmnViewProcessDataMgr` `proc_id 0x7F07..0x7F0A`,
+ *      avoiding external Tab 7 Pages 1-3 and `0x7E57..0x7E61` LUT/extension slots)
  *   2. Sony `TextSprite::SetString` synthetic UTF-8 resource IDs (`0x7F020001..0x7F020014`)
  *   3. `/dev/mem` (`O_RDWR | O_SYNC = 0x101002`) mapping of `PA 0x047EC040` (`A7R3CrawRingCtrl`)
  *   4. Background `pthread` ADMA2 SD writer worker (strictly decoupled from `viewUnified2.so`
@@ -25,8 +26,9 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * 1. Native Tab 7 Page 2 `CmnViewProcessDataMgr` Custom `proc_id` Slots
- *    Matches the 4 reserved expansion slots on Page 2 of Route A1 Native Tab 7!
+ * 1. Native Tab 7 Page 4 `CmnViewProcessDataMgr` Custom `proc_id` Slots
+ *    Uses `proc_id 0x7F07..0x7F0A` on dedicated Page 4 (non-overlapping with
+ *    external Tab 7 Pages 1-3 and `0x7E57..0x7E61` control IDs).
  * ============================================================================ */
 
 #define A7R3_TAB7_PROC_ENABLE         0x7F07U  /* 0=OFF, 1=ON (STBY)                    */
@@ -34,13 +36,17 @@ extern "C" {
 #define A7R3_TAB7_PROC_RING_FRAMES    0x7F09U  /* 0=64f, 1=32f, 2=16f                   */
 #define A7R3_TAB7_PROC_WAV_SYNC       0x7F0AU  /* 0=OFF, 1=ON (48kHz 16-bit 2ch .WAV)   */
 #define A7R3_TAB7_PAGE2_ITEM_COUNT    4U
-#define A7R3_TAB7_CRAW_PAGE_INDEX     3U       /* Dedicated Page 3 for single-.so merge */
-#define A7R3_TAB7_PAGE3_ITEM_COUNT    A7R3_TAB7_PAGE2_ITEM_COUNT
+#ifndef A7R3_TAB7_CRAW_PAGE_INDEX
+#define A7R3_TAB7_CRAW_PAGE_INDEX     4U       /* Dedicated Page 4 (avoids v3.0 Pages 1-3) */
+#endif
+#define A7R3_TAB7_PAGE4_ITEM_COUNT    A7R3_TAB7_PAGE2_ITEM_COUNT
+#define A7R3_TAB7_PAGE3_ITEM_COUNT    A7R3_TAB7_PAGE4_ITEM_COUNT /* Legacy alias */
 
 /* Non-overlapping synthetic `TextSprite::SetString(res_id)` IDs (`0x7F02xxxx`) */
 #define A7R3_TAB7_RES_BASE            0x7F020000U
 #define A7R3_TAB7_RES_PAGE2_TITLE     0x7F020001U
-#define A7R3_TAB7_RES_PAGE3_TITLE     A7R3_TAB7_RES_PAGE2_TITLE
+#define A7R3_TAB7_RES_PAGE4_TITLE     A7R3_TAB7_RES_PAGE2_TITLE
+#define A7R3_TAB7_RES_PAGE3_TITLE     A7R3_TAB7_RES_PAGE4_TITLE /* Legacy alias */
 #define A7R3_TAB7_RES_ITEM_ENABLE     0x7F020002U
 #define A7R3_TAB7_RES_ITEM_PRESET     0x7F020003U
 #define A7R3_TAB7_RES_ITEM_RING       0x7F020004U

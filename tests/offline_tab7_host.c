@@ -1,10 +1,10 @@
 /*
- * offline_tab7_host.c — Offline Host Simulator for `dlopen` Plugin Lifecycle & Page 3 Menu
+ * offline_tab7_host.c — Offline Host Simulator for `dlopen` Plugin Lifecycle & Page 4 Menu
  *
  * Exercises the single-`.so` integration pattern recommended for `im.elf` / Tab 7 hosts:
  *   1. Loads `build/liba7r3_tab7_host.so` via `dlopen(..., RTLD_NOW | RTLD_LOCAL)`
  *   2. Resolves `a7r3_tab7_*` & `a7r3_craw_addon_sony_cmn_root` via `dlsym`
- *   3. Validates Page 3 menu metadata, get/set/cycle/grayout, and non-blocking callbacks
+ *   3. Validates Page 4 menu metadata, get/set/cycle/grayout, and non-blocking callbacks
  *   4. Runs background consumer pthread against a simulated producer thread (100% RAM mock)
  *   5. Verifies safe teardown ordering:
  *      stop accepting new requests -> wait in-flight callbacks == 0 ->
@@ -260,7 +260,7 @@ static int32_t dispatch_menu_cycle(SimHostContext *ctx, uint32_t proc_id, int32_
     int32_t r = -1;
     if (HOST_LOAD_ACQ(&ctx->accepting_requests) != 0U) {
         if (ctx->api.owns(proc_id)) {
-            /* Page 3 cRAW switches require LIRO ring magic online before enabling */
+            /* Page 4 cRAW switches require LIRO ring magic online before enabling */
             if (proc_id == A7R3_TAB7_PROC_ENABLE &&
                 HOST_LOAD_ACQ(&ctx->ctrl->magic) != A7R3_RING_CTRL_MAGIC) {
                 r = -1;
@@ -278,16 +278,16 @@ static const char *host_ui_status(const SimHostContext *ctx) {
         return "LIRO Offline (Read-Only)";
     }
     if (HOST_LOAD_ACQ(&ctx->addon->clip_open) != 0U) {
-        return "cRAW Recording (Page 3)";
+        return "cRAW Recording (Page 4)";
     }
-    return "cRAW Ready (Page 3)";
+    return "cRAW Ready (Page 4)";
 }
 
 int main(int argc, char **argv) {
     const char *so_path = (argc > 1 && argv[1][0] != '\0')
                               ? argv[1]
                               : "build/liba7r3_tab7_host.so";
-    printf("=== Sony A7R3 Offline Tab 7 Page 3 Dynamic-Library Host (%s) ===\n", so_path);
+    printf("=== Sony A7R3 Offline Tab 7 Page 4 Dynamic-Library Host (%s) ===\n", so_path);
 
     void *dl = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
     if (!dl) {
@@ -315,9 +315,9 @@ int main(int argc, char **argv) {
     }
 
     const A7R3SonyCmnMenuItem *root = ctx.api.sony_cmn_root();
-    if (!root || root->sub_count != A7R3_TAB7_PAGE3_ITEM_COUNT ||
-        A7R3_TAB7_CRAW_PAGE_INDEX != 3U) {
-        fprintf(stderr, "FAIL: Page 3 root metadata mismatch\n");
+    if (!root || root->sub_count != A7R3_TAB7_PAGE4_ITEM_COUNT ||
+        A7R3_TAB7_CRAW_PAGE_INDEX != 4U) {
+        fprintf(stderr, "FAIL: Page 4 root metadata mismatch\n");
         return 1;
     }
 
@@ -356,28 +356,34 @@ int main(int argc, char **argv) {
     ctx.addon              = &addon;
     ctx.accepting_requests = 1U;
 
-    /* 0. Verify Page 2 (host items 0x7F01..0x7F04) stays isolated & UI shows LIRO Offline */
-    uint32_t page2_mock_state[4] = { 1U, 0U, 1U, 0U };
-    for (uint32_t idx = 0U; idx < 4U; ++idx) {
-        uint32_t p2_id = 0x7F01U + idx;
-        if (ctx.api.owns(p2_id)) {
-            fprintf(stderr, "FAIL: Page 3 module claimed host Page 2 proc 0x%X\n", p2_id);
+    /* 0. Verify Pages 1-3 (host items 0x7F01..0x7F06 & 0x7E57..0x7E61) stay isolated & UI shows LIRO Offline */
+    uint32_t host_mock_state[6] = { 1U, 0U, 1U, 0U, 1U, 0U };
+    for (uint32_t idx = 0U; idx < 6U; ++idx) {
+        uint32_t host_id = 0x7F01U + idx;
+        if (ctx.api.owns(host_id)) {
+            fprintf(stderr, "FAIL: Page 4 module claimed host proc 0x%X\n", host_id);
             return 1;
         }
-        page2_mock_state[idx] ^= 1U;
+        host_mock_state[idx] ^= 1U;
     }
-    if (page2_mock_state[0] != 0U ||
+    for (uint32_t v3_id = 0x7E57U; v3_id <= 0x7E61U; ++v3_id) {
+        if (ctx.api.owns(v3_id)) {
+            fprintf(stderr, "FAIL: Page 4 module claimed external v3.0 control ID 0x%X\n", v3_id);
+            return 1;
+        }
+    }
+    if (host_mock_state[0] != 0U ||
         strcmp(host_ui_status(&ctx), "LIRO Offline (Read-Only)") != 0 ||
         dispatch_menu_cycle(&ctx, A7R3_TAB7_PROC_ENABLE, +1) != -1 ||
         ctx.api.on_rec_btn(&addon, NULL) != A7R3_ERR_BAD_STATE ||
         g_ram_fsys.open_handles != 0U) {
-        fprintf(stderr, "FAIL: LIRO-offline UI state / Page 2 isolation guard failed\n");
+        fprintf(stderr, "FAIL: LIRO-offline UI state / Pages 1-3 isolation guard failed\n");
         return 1;
     }
 
     /* Phase B: Bring simulated LIRO online before spawning background threads */
     HOST_STORE_REL(&shared_ctrl.magic, A7R3_RING_CTRL_MAGIC);
-    if (strcmp(host_ui_status(&ctx), "cRAW Ready (Page 3)") != 0) {
+    if (strcmp(host_ui_status(&ctx), "cRAW Ready (Page 4)") != 0) {
         fprintf(stderr, "FAIL: expected cRAW Ready UI status after LIRO came online\n");
         return 1;
     }
@@ -395,7 +401,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* 1. Validate all 4 Page 3 menu items (0x7F07..0x7F0A) before & after enabling */
+    /* 1. Validate all 4 Page 4 menu items (0x7F07..0x7F0A) before & after enabling */
     const uint32_t procs[4] = {
         A7R3_TAB7_PROC_ENABLE,
         A7R3_TAB7_PROC_PRESET,
@@ -407,30 +413,30 @@ int main(int argc, char **argv) {
         if (!ctx.api.owns(procs[i]) ||
             ctx.api.is_grayout(&addon, procs[i]) != expected_gray ||
             !ctx.api.val_label(&addon, procs[i])) {
-            fprintf(stderr, "FAIL: Page 3 pre-enable proc 0x%X check failed\n", procs[i]);
+            fprintf(stderr, "FAIL: Page 4 pre-enable proc 0x%X check failed\n", procs[i]);
             return 1;
         }
     }
-    if (!ctx.api.utf8_label(A7R3_TAB7_RES_PAGE3_TITLE)) {
-        fprintf(stderr, "FAIL: Page 3 title UTF-8 label missing\n");
+    if (!ctx.api.utf8_label(A7R3_TAB7_RES_PAGE4_TITLE)) {
+        fprintf(stderr, "FAIL: Page 4 title UTF-8 label missing\n");
         return 1;
     }
 
     /* Enable cRAW (0 -> 1) and verify all 4 items are interactive & cycleable */
     if (dispatch_menu_cycle(&ctx, A7R3_TAB7_PROC_ENABLE, +1) != 1 ||
         ctx.api.get_val(&addon, A7R3_TAB7_PROC_ENABLE) != 1) {
-        fprintf(stderr, "FAIL: enabling cRAW on Page 3 failed\n");
+        fprintf(stderr, "FAIL: enabling cRAW on Page 4 failed\n");
         return 1;
     }
     for (size_t i = 0U; i < 4U; ++i) {
         if (ctx.api.is_grayout(&addon, procs[i]) != 0) {
-            fprintf(stderr, "FAIL: Page 3 enabled proc 0x%X still grayed\n", procs[i]);
+            fprintf(stderr, "FAIL: Page 4 enabled proc 0x%X still grayed\n", procs[i]);
             return 1;
         }
     }
     if (dispatch_menu_cycle(&ctx, A7R3_TAB7_PROC_PRESET, +1) != 1 ||
         ctx.api.set_val(&addon, A7R3_TAB7_PROC_PRESET, 0) != 0) {
-        fprintf(stderr, "FAIL: cycling PRESET on Page 3 failed\n");
+        fprintf(stderr, "FAIL: cycling PRESET on Page 4 failed\n");
         return 1;
     }
     for (int w = 0; w < 100 && HOST_LOAD_ACQ(&shared_ctrl.state) != (uint32_t)A7R3_REC_ARMED; ++w) {
@@ -487,7 +493,7 @@ int main(int argc, char **argv) {
         host_sleep_1ms();
     }
     if (HOST_LOAD_ACQ(&addon.clip_open) == 0U ||
-        strcmp(host_ui_status(&ctx), "cRAW Recording (Page 3)") != 0) {
+        strcmp(host_ui_status(&ctx), "cRAW Recording (Page 4)") != 0) {
         fprintf(stderr, "FAIL: 2nd clip did not enter active recording state\n");
         return 1;
     }
@@ -515,7 +521,7 @@ int main(int argc, char **argv) {
     pthread_join(sim_tid, NULL);
 
     /* Intentionally DO NOT call dlclose(dl), matching im.elf resident .so safety rule! */
-    printf("  [PASS] Page 2+3 merged UI (LIRO offline & count=%u), RAM rec (%u frames, %u batches), mid-rec standby teardown (NO dlclose)\n",
+    printf("  [PASS] Pages 1-3 + Page 4 merged UI (LIRO offline & count=%u), RAM rec (%u frames, %u batches), mid-rec standby teardown (NO dlclose)\n",
            (unsigned)root->sub_count,
            HOST_LOAD_ACQ(&shared_ctrl.written_frames),
            g_ram_fsys.direct_batches);
