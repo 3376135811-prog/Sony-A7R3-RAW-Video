@@ -1999,6 +1999,21 @@ static int run_self_tests(const char *tmp_dir) {
             fprintf(stderr, "FAIL: Test 15 uninstall_tick_slot did not restore original pointer!\n");
             return 1;
         }
+
+        /* Simulate a racing caller that fetched `call_slot` before uninstall:
+         * must still forward cleanly to `orig` without firing a cooperative tick! */
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd,
+                         (uint32_t)A7R3_CMD_ARM, __ATOMIC_RELEASE);
+        uintptr_t race_rv = call_slot((uintptr_t)0xAAU, (uintptr_t)0xBBU,
+                                      (uintptr_t)0xCCU, (uintptr_t)0xDDU);
+        if (race_rv != (uintptr_t)0x5AA5C33CUL || g_mock_hook_orig_calls != 3U ||
+            __atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) !=
+                (uint32_t)A7R3_REC_IDLE) {
+            fprintf(stderr, "FAIL: Test 15 in-flight caller after uninstall failed bypass!\n");
+            return 1;
+        }
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd,
+                         (uint32_t)A7R3_CMD_NONE, __ATOMIC_RELEASE);
     }
     printf("  [PASS] Test 15: Zero-.text writable GOT slot passthrough + atomic restore + .so singleton exports\n");
 

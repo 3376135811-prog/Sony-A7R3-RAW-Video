@@ -320,6 +320,10 @@ A7R3Status a7r3_liro_install_verified_tick_slot(volatile uintptr_t *writable_fn_
                                                 uintptr_t expected_orig_fn);
 A7R3Status a7r3_liro_install_tick_slot(volatile uintptr_t *writable_fn_slot);
 A7R3Status a7r3_liro_install_default_v310_tick_slot(void);
+/* Restores the stock slot pointer and disables cooperative ticks (`bypass-only`).
+ * Intentionally preserves the saved original function pointer for racing callers already past
+ * vtable fetch, and does NOT authorize reclaiming/overwriting the resident 36 KiB cave
+ * within the same boot cycle (same residency rule as NO-`dlclose()`). */
 A7R3Status a7r3_liro_uninstall_tick_slot(void);
 A7R3Status a7r3_r3v310_cave_boot_and_hook_default(void);
 

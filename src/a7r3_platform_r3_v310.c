@@ -36,6 +36,7 @@ A7R3_SEC_STATE     A7R3CrawRecorder    g_a7r3_cave_recorder;
 A7R3_SEC_STATE     A7R3R3V310TargetCtx g_a7r3_cave_ctx;
 A7R3_SEC_STATE     static volatile uintptr_t *g_a7r3_hooked_slot_ptr;
 A7R3_SEC_STATE     static volatile uintptr_t  g_a7r3_hooked_orig_fn;
+A7R3_SEC_STATE     static volatile uint32_t   g_a7r3_hook_tick_enabled;
 
 A7R3_SEC_HEADER const A7R3CaveResidentHeader g_a7r3_cave_header = {
     .magic            = A7R3_CAVE_HEADER_MAGIC,
@@ -1306,7 +1307,9 @@ static void v310_flush_slot_cacheline(const volatile uintptr_t *slot_va) {
 
 #if defined(__arm__) && defined(A7R3_FREESTANDING_BUILD) && !defined(__PIC__) && !defined(__pic__)
 static __attribute__((used, noinline)) uintptr_t v310_tick_and_fetch_orig(void) {
-    a7r3_r3v310_cave_periodic_tick();
+    if (V310_LOAD_ACQ(&g_a7r3_hook_tick_enabled) != 0U) {
+        a7r3_r3v310_cave_periodic_tick();
+    }
     return V310_LOAD_ACQ(&g_a7r3_hooked_orig_fn);
 }
 
@@ -1336,7 +1339,9 @@ uintptr_t a7r3_r3v310_hooked_slot_passthrough(__attribute__((unused)) uintptr_t 
 #else
 uintptr_t a7r3_r3v310_hooked_slot_passthrough(uintptr_t a0, uintptr_t a1,
                                               uintptr_t a2, uintptr_t a3) {
-    a7r3_r3v310_cave_periodic_tick();
+    if (V310_LOAD_ACQ(&g_a7r3_hook_tick_enabled) != 0U) {
+        a7r3_r3v310_cave_periodic_tick();
+    }
     uintptr_t orig = V310_LOAD_ACQ(&g_a7r3_hooked_orig_fn);
     if (orig == 0U) {
         return 0U;
@@ -1371,6 +1376,7 @@ A7R3Status a7r3_liro_install_verified_tick_slot(volatile uintptr_t *writable_fn_
         return A7R3_ERR_FW_MISMATCH;
     }
     V310_STORE_REL(&g_a7r3_hooked_orig_fn, cur_fn);
+    V310_STORE_REL(&g_a7r3_hook_tick_enabled, 1U);
     g_a7r3_hooked_slot_ptr = writable_fn_slot;
     V310_STORE_REL(writable_fn_slot, (uintptr_t)&a7r3_r3v310_hooked_slot_passthrough);
     v310_flush_slot_cacheline(writable_fn_slot);
@@ -1396,12 +1402,17 @@ A7R3Status a7r3_liro_uninstall_tick_slot(void) {
     if (!slot || orig == 0U) {
         return A7R3_ERR_BAD_STATE;
     }
+    /* Disable cooperative ticks BEFORE restoring the stock slot pointer so any caller
+     * that already fetched `a7r3_r3v310_hooked_slot_passthrough` behaves as a pure bypass. */
+    V310_STORE_REL(&g_a7r3_hook_tick_enabled, 0U);
     if (V310_LOAD_ACQ(slot) == (uintptr_t)&a7r3_r3v310_hooked_slot_passthrough) {
         V310_STORE_REL(slot, orig);
         v310_flush_slot_cacheline(slot);
     }
     g_a7r3_hooked_slot_ptr = NULL;
-    V310_STORE_REL(&g_a7r3_hooked_orig_fn, 0U);
+    /* Keep `g_a7r3_hooked_orig_fn` intact: `AV-CAM.BIN` (`0x63BFE06E..0x63BFE072`) has no
+     * stop-gate between vtable read and `blx r3`. Returning `A7R3_OK` only marks slot-restored
+     * + tick-bypassed and NEVER authorizes reclaiming/overwriting the resident 36 KiB cave. */
     return A7R3_OK;
 }
 
