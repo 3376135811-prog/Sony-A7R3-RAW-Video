@@ -62,6 +62,30 @@ extern "C" {
 #define A7R3_DMM_RAW_POOL_ALT_2        0x0336U       /* 240.00 MiB fallback :uc pool (`DmmConfig` rec 0x474)*/
 #define A7R3_DMM_RAW_POOL_ALT_3        0x036EU       /* 200.00 MiB fallback :uc pool (`DmmConfig` rec 0x4B0)*/
 #define A7R3_DMM_RAW_POOL_ALT_4        0x0372U       /* 150.00 MiB fallback :uc pool (`DmmConfig` rec 0x4B4)*/
+/* Additional verified `DmmConfig.bin` Tier 3-6 `:uc` candidate pools (100/84/72/64/48/40/32 MiB) */
+#define A7R3_DMM_RAW_POOL_100M_0       0x0307U       /* 100.00 MiB (`DmmConfig` rec 0x430) */
+#define A7R3_DMM_RAW_POOL_100M_1       0x0308U       /* 100.00 MiB (`DmmConfig` rec 0x431) */
+#define A7R3_DMM_RAW_POOL_100M_2       0x0371U       /* 100.00 MiB (`DmmConfig` rec 0x4B3) */
+#define A7R3_DMM_RAW_POOL_84M_0        0x033BU       /*  84.00 MiB (`DmmConfig` rec 0x479) */
+#define A7R3_DMM_RAW_POOL_84M_1        0x033CU       /*  84.00 MiB (`DmmConfig` rec 0x47A) */
+#define A7R3_DMM_RAW_POOL_84M_2        0x01BFU       /*  84.00 MiB (`DmmConfig` rec 0x209) */
+#define A7R3_DMM_RAW_POOL_84M_3        0x0347U       /*  84.00 MiB (`DmmConfig` rec 0x489) */
+#define A7R3_DMM_RAW_POOL_72M_0        0x0121U       /*  72.00 MiB (`DmmConfig` rec 0x15F) */
+#define A7R3_DMM_RAW_POOL_72M_1        0x02BAU       /*  72.00 MiB (`DmmConfig` rec 0x3C8) */
+#define A7R3_DMM_RAW_POOL_72M_2        0x02BBU       /*  72.00 MiB (`DmmConfig` rec 0x3C9) */
+#define A7R3_DMM_RAW_POOL_64M_0        0x0160U       /*  64.00 MiB (`DmmConfig` rec 0x19E) */
+#define A7R3_DMM_RAW_POOL_64M_1        0x03A3U       /*  64.00 MiB (`DmmConfig` rec 0x4E9) */
+#define A7R3_DMM_RAW_POOL_64M_2        0x03A4U       /*  64.00 MiB (`DmmConfig` rec 0x4EA) */
+#define A7R3_DMM_RAW_POOL_48M_0        0x02BEU       /*  48.00 MiB (`DmmConfig` rec 0x3D3) */
+#define A7R3_DMM_RAW_POOL_48M_1        0x0311U       /*  48.00 MiB (`DmmConfig` rec 0x445) */
+#define A7R3_DMM_RAW_POOL_48M_2        0x0392U       /*  48.00 MiB (`DmmConfig` rec 0x4D4) */
+#define A7R3_DMM_RAW_POOL_40M_0        0x02F2U       /*  40.00 MiB (`DmmConfig` rec 0x411) */
+#define A7R3_DMM_RAW_POOL_40M_1        0x02F1U       /*  40.00 MiB (`DmmConfig` rec 0x410) */
+#define A7R3_DMM_RAW_POOL_32M_0        0x0386U       /*  32.00 MiB (`DmmConfig` rec 0x4C8) */
+#define A7R3_DMM_RAW_POOL_32M_1        0x02BFU       /*  32.00 MiB (`DmmConfig` rec 0x3D4) */
+#define A7R3_DMM_RAW_POOL_32M_2        0x0388U       /*  32.00 MiB (`DmmConfig` rec 0x4CA) */
+#define A7R3_DMM_CANDIDATE_POOL_COUNT  27U
+#define A7R3_DMM_MAX_BLOCK_EXTENTS     12U           /* Extents [0..11] fit inside 0x70B DmmBlock */
 #define A7R3_DMM_LEGACY_SMALL_POOL_ID  0x02B4U       /* 12.00 MiB fixed MemQue pool (`DmmConfig` rec 0x3C2)*/
 #define A7R3_DMM_TMO_POLL_NONBLOCK     0             /* Non-blocking poll (safe under 500ms hardware WDT) */
 #define A7R3_HW_WDT_TIMEOUT_MS         500U          /* `kemco.txt`: wdt.timeout=500, wdt.mode=1          */
@@ -239,8 +263,10 @@ extern "C" {
 #define A7R3_CRAW_RING_FRAMES_MAX      64U           /* Upper cap preventing uint32_t overflow */
 #define A7R3_CRAW_RING_FRAMES_DEFAULT  64U           /* 249.0 MiB (auto-steps down to 32f on 242M DDR1) */
 #define A7R3_CRAW_RING_FRAMES_COMPACT  32U           /* 124.5 MiB ring (~1.33s @ 23.976p, fits 242M DDR1) */
-#define A7R3_CRAW_RING_FRAMES_MIN      16U           /* 62.25 MiB emergency fallback ring */
-#define A7R3_CRAW_BATCH_FRAMES         8U            /* 31.125 MiB per ADMA2 direct write */
+#define A7R3_CRAW_RING_FRAMES_MIN       16U          /* 62.25 MiB standard minimum ring */
+#define A7R3_CRAW_RING_FRAMES_EMERGENCY 8U           /* 31.25 MiB @ 2.6K (fits 32 MiB `:uc` pools) */
+#define A7R3_CRAW_BATCH_FRAMES          8U           /* 31.125 MiB per ADMA2 direct write */
+#define A7R3_CRAW_BATCH_FRAMES_COMPACT  4U           /* 15.625 MiB ADMA2 batch when ring_frames == 8 */
 #define A7R3_CRAW_HEADER_BYTES         4096U
 
 #define A7R3_AUDIO_SAMPLE_RATE         48000U        /* Native ProISP / XAVC LPCM rate */

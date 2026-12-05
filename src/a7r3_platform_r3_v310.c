@@ -220,15 +220,151 @@ static void v310_init_flush_both_cachelines(const A7R3CrawRingCtrl *ctrl) {
  * 1. LIRO Kernel-Space Memory (`DmmAlloc` 5-arg Non-Blocking ABI) & CamAif/CamRdc
  * ============================================================================ */
 
-/* Verified 240 MiB / 200 MiB / 150 MiB `:uc` candidate pool IDs from `DmmConfig.bin` */
-static const uint16_t k_r3v310_dmm_pool_candidates[] = {
-    A7R3_DMM_RAW_POOL_ID,    /* 0x0321: 240.00 MiB (rec 0x45C) */
-    A7R3_DMM_RAW_POOL_ALT_0, /* 0x02BC: 240.00 MiB (rec 0x3D1) */
-    A7R3_DMM_RAW_POOL_ALT_1, /* 0x0342: 240.00 MiB (rec 0x483) */
-    A7R3_DMM_RAW_POOL_ALT_2, /* 0x0336: 240.00 MiB (rec 0x474) */
-    A7R3_DMM_RAW_POOL_ALT_3, /* 0x036E: 200.00 MiB (rec 0x4B0) */
-    A7R3_DMM_RAW_POOL_ALT_4  /* 0x0372: 150.00 MiB (rec 0x4B4) */
+typedef struct A7R3DmmPoolCandDesc {
+    uint16_t pool_id;
+    uint16_t reserved;
+    uint32_t static_bytes;
+} A7R3DmmPoolCandDesc;
+
+/* 27 verified `:uc` candidate pool IDs from `DmmConfig.bin` (sorted largest -> smallest). */
+static const A7R3DmmPoolCandDesc k_r3v310_dmm_pool_candidates[A7R3_DMM_CANDIDATE_POOL_COUNT] = {
+    { A7R3_DMM_RAW_POOL_ID,     0U, 0x0F000000UL }, /* 0x0321: 240.00 MiB (rec 0x45C) */
+    { A7R3_DMM_RAW_POOL_ALT_0,  0U, 0x0F000000UL }, /* 0x02BC: 240.00 MiB (rec 0x3D1) */
+    { A7R3_DMM_RAW_POOL_ALT_1,  0U, 0x0F000000UL }, /* 0x0342: 240.00 MiB (rec 0x483) */
+    { A7R3_DMM_RAW_POOL_ALT_2,  0U, 0x0F000000UL }, /* 0x0336: 240.00 MiB (rec 0x474) */
+    { A7R3_DMM_RAW_POOL_ALT_3,  0U, 0x0C800000UL }, /* 0x036E: 200.00 MiB (rec 0x4B0) */
+    { A7R3_DMM_RAW_POOL_ALT_4,  0U, 0x09600000UL }, /* 0x0372: 150.00 MiB (rec 0x4B4) */
+    { A7R3_DMM_RAW_POOL_100M_0, 0U, 0x06400000UL }, /* 0x0307: 100.00 MiB (rec 0x430) */
+    { A7R3_DMM_RAW_POOL_100M_1, 0U, 0x06400000UL }, /* 0x0308: 100.00 MiB (rec 0x431) */
+    { A7R3_DMM_RAW_POOL_100M_2, 0U, 0x06400000UL }, /* 0x0371: 100.00 MiB (rec 0x4B3) */
+    { A7R3_DMM_RAW_POOL_84M_0,  0U, 0x05400000UL }, /* 0x033B:  84.00 MiB (rec 0x479) */
+    { A7R3_DMM_RAW_POOL_84M_1,  0U, 0x05400000UL }, /* 0x033C:  84.00 MiB (rec 0x47A) */
+    { A7R3_DMM_RAW_POOL_84M_2,  0U, 0x05400000UL }, /* 0x01BF:  84.00 MiB (rec 0x209) */
+    { A7R3_DMM_RAW_POOL_84M_3,  0U, 0x05400000UL }, /* 0x0347:  84.00 MiB (rec 0x489) */
+    { A7R3_DMM_RAW_POOL_72M_0,  0U, 0x04800000UL }, /* 0x0121:  72.00 MiB (rec 0x15F) */
+    { A7R3_DMM_RAW_POOL_72M_1,  0U, 0x04800000UL }, /* 0x02BA:  72.00 MiB (rec 0x3C8) */
+    { A7R3_DMM_RAW_POOL_72M_2,  0U, 0x04800000UL }, /* 0x02BB:  72.00 MiB (rec 0x3C9) */
+    { A7R3_DMM_RAW_POOL_64M_0,  0U, 0x04000000UL }, /* 0x0160:  64.00 MiB (rec 0x19E) */
+    { A7R3_DMM_RAW_POOL_64M_1,  0U, 0x04000000UL }, /* 0x03A3:  64.00 MiB (rec 0x4E9) */
+    { A7R3_DMM_RAW_POOL_64M_2,  0U, 0x04000000UL }, /* 0x03A4:  64.00 MiB (rec 0x4EA) */
+    { A7R3_DMM_RAW_POOL_48M_0,  0U, 0x03000000UL }, /* 0x02BE:  48.00 MiB (rec 0x3D3) */
+    { A7R3_DMM_RAW_POOL_48M_1,  0U, 0x03000000UL }, /* 0x0311:  48.00 MiB (rec 0x445) */
+    { A7R3_DMM_RAW_POOL_48M_2,  0U, 0x03000000UL }, /* 0x0392:  48.00 MiB (rec 0x4D4) */
+    { A7R3_DMM_RAW_POOL_40M_0,  0U, 0x02800000UL }, /* 0x02F2:  40.00 MiB (rec 0x411) */
+    { A7R3_DMM_RAW_POOL_40M_1,  0U, 0x02800000UL }, /* 0x02F1:  40.00 MiB (rec 0x410) */
+    { A7R3_DMM_RAW_POOL_32M_0,  0U, 0x02000000UL }, /* 0x0386:  32.00 MiB (rec 0x4C8) */
+    { A7R3_DMM_RAW_POOL_32M_1,  0U, 0x02000000UL }, /* 0x02BF:  32.00 MiB (rec 0x3D4) */
+    { A7R3_DMM_RAW_POOL_32M_2,  0U, 0x02000000UL }  /* 0x0388:  32.00 MiB (rec 0x4CA) */
 };
+
+static a7r3_liro_dmm_alloc_fn r3v310_get_dmm_alloc_fn(const A7R3R3V310TargetCtx *tc) {
+    if (tc && tc->has_custom_liro_syms) {
+        return tc->liro_syms.dmm_alloc;
+    }
+    return (a7r3_liro_dmm_alloc_fn)(uintptr_t)A7R3_VMA_LIRO_DMM_ALLOC;
+}
+
+static a7r3_liro_dmm_free_fn r3v310_get_dmm_free_fn(const A7R3R3V310TargetCtx *tc) {
+    if (tc && tc->has_custom_liro_syms) {
+        return tc->liro_syms.dmm_free;
+    }
+    return (a7r3_liro_dmm_free_fn)(uintptr_t)A7R3_VMA_LIRO_DMM_FREE;
+}
+
+bool a7r3_is_valid_uc_dma_pa(uint32_t phys_addr, uint32_t byte_size) {
+    if (byte_size == 0U || phys_addr > (0xFFFFFFFFUL - byte_size)) {
+        return false;
+    }
+    if (byte_size <= ((uint32_t)A7R3_DDR0_PA_LIMIT - (uint32_t)A7R3_DDR0_UC_PA_BASE) &&
+        phys_addr >= (uint32_t)A7R3_DDR0_UC_PA_BASE &&
+        phys_addr <= ((uint32_t)A7R3_DDR0_PA_LIMIT - byte_size)) {
+        return true;
+    }
+    if (byte_size <= ((uint32_t)A7R3_DDR1_UC_PA_LIMIT - (uint32_t)A7R3_DDR1_UC_PA_BASE) &&
+        phys_addr >= (uint32_t)A7R3_DDR1_UC_PA_BASE &&
+        phys_addr <= ((uint32_t)A7R3_DDR1_UC_PA_LIMIT - byte_size)) {
+        return true;
+    }
+    return false;
+}
+
+static void r3v310_consider_uc_run(uint32_t run_pa,
+                                   uint32_t run_sz,
+                                   uint32_t min_bytes,
+                                   uint32_t align,
+                                   uint32_t *best_pa,
+                                   uint32_t *best_sz) {
+    if (run_sz < min_bytes || !a7r3_is_valid_uc_dma_pa(run_pa, run_sz)) {
+        return;
+    }
+    uint32_t rem_mask = align - 1U;
+    uint32_t mis      = run_pa & rem_mask;
+    uint32_t bump     = (mis != 0U) ? (align - mis) : 0U;
+    if (bump >= run_sz || run_pa > (0xFFFFFFFFUL - bump)) {
+        return;
+    }
+    uint32_t a_pa = run_pa + bump;
+    uint32_t a_sz = run_sz - bump;
+    if (a_sz >= min_bytes && a_sz > *best_sz && a7r3_is_valid_uc_dma_pa(a_pa, a_sz)) {
+        *best_pa = a_pa;
+        *best_sz = a_sz;
+    }
+}
+
+bool a7r3_dmm_block_find_contig_uc_run(const A7R3LiroDmmBlock *blk,
+                                       uint32_t min_bytes,
+                                       uint32_t align,
+                                       uint32_t *out_pa,
+                                       uint32_t *out_bytes) {
+    if (out_pa)    *out_pa    = 0U;
+    if (out_bytes) *out_bytes = 0U;
+    if (!blk || min_bytes == 0U || align == 0U || (align & (align - 1U)) != 0U ||
+        blk->num_extents < 1U) {
+        return false;
+    }
+
+    uint32_t n = (uint32_t)blk->num_extents;
+    if (n > A7R3_DMM_MAX_BLOCK_EXTENTS) {
+        n = A7R3_DMM_MAX_BLOCK_EXTENTS;
+    }
+
+    const uint8_t *ext_base = ((const uint8_t *)blk) + 0x10U;
+    uint32_t cur_pa  = 0U;
+    uint32_t cur_sz  = 0U;
+    uint32_t best_pa = 0U;
+    uint32_t best_sz = 0U;
+
+    for (uint32_t k = 0U; k < n; ++k) {
+        uint32_t ext_pa = 0U;
+        uint32_t ext_sz = 0U;
+        v310_memcpy(&ext_pa, ext_base + (k * 8U),      sizeof(uint32_t));
+        v310_memcpy(&ext_sz, ext_base + (k * 8U) + 4U, sizeof(uint32_t));
+
+        if (!a7r3_is_valid_uc_dma_pa(ext_pa, ext_sz)) {
+            r3v310_consider_uc_run(cur_pa, cur_sz, min_bytes, align, &best_pa, &best_sz);
+            cur_pa = 0U;
+            cur_sz = 0U;
+            continue;
+        }
+        if (cur_sz > 0U && cur_pa <= (0xFFFFFFFFUL - cur_sz) &&
+            (cur_pa + cur_sz) == ext_pa && cur_sz <= (0xFFFFFFFFUL - ext_sz) &&
+            a7r3_is_valid_uc_dma_pa(cur_pa, cur_sz + ext_sz)) {
+            cur_sz += ext_sz;
+        } else {
+            r3v310_consider_uc_run(cur_pa, cur_sz, min_bytes, align, &best_pa, &best_sz);
+            cur_pa = ext_pa;
+            cur_sz = ext_sz;
+        }
+    }
+    r3v310_consider_uc_run(cur_pa, cur_sz, min_bytes, align, &best_pa, &best_sz);
+
+    if (best_pa == 0U || best_sz < min_bytes) {
+        return false;
+    }
+    if (out_pa)    *out_pa    = best_pa;
+    if (out_bytes) *out_bytes = best_sz;
+    return true;
+}
 
 /* Populate default hardware VMA symbol table when running on real `LIRO` (`av-cam.bin`) */
 static void r3v310_get_liro_syms(const A7R3R3V310TargetCtx *tc, A7R3LiroKernelSymtab *out) {
@@ -280,13 +416,37 @@ static void r3v310_extract_camaif_children(const A7R3R3V310TargetCtx *tc,
     v310_memcpy(out_cam_rdc0, aif_bytes + 0x10U, sizeof(void *));
 }
 
+static void *r3v310_resolve_uc_virt(const A7R3R3V310TargetCtx *tc, uint32_t pa) {
+    a7r3_liro_phys_to_virt_fn p2nc =
+        (tc && tc->has_custom_liro_syms)
+            ? tc->liro_syms.phys_to_noncache
+            : (a7r3_liro_phys_to_virt_fn)(uintptr_t)A7R3_VMA_LIRO_PHYS_TO_NONCACHE;
+    a7r3_liro_phys_to_virt_fn p2va =
+        (tc && tc->has_custom_liro_syms)
+            ? tc->liro_syms.phys_to_va
+            : (a7r3_liro_phys_to_virt_fn)(uintptr_t)A7R3_VMA_LIRO_PHYS_TO_VA;
+    a7r3_liro_phys_to_virt_fn p2c =
+        (tc && tc->has_custom_liro_syms)
+            ? tc->liro_syms.phys_to_cache
+            : (a7r3_liro_phys_to_virt_fn)(uintptr_t)A7R3_VMA_LIRO_PHYS_TO_CACHE;
+
+    void *va = p2nc ? p2nc(pa) : NULL;
+    if (!va && p2va) {
+        va = p2va(pa);
+    }
+    if (!va && p2c) {
+        va = p2c(pa);
+    }
+    return va;
+}
+
 static uint32_t r3v310_try_alloc_single_pool(A7R3R3V310TargetCtx *tc,
                                              uint16_t pool_id,
                                              uint32_t bytes,
                                              uint32_t align,
                                              void **out_cpu_ptr) {
-    A7R3LiroKernelSymtab syms;
-    r3v310_get_liro_syms(tc, &syms);
+    a7r3_liro_dmm_alloc_fn dmm_alloc = r3v310_get_dmm_alloc_fn(tc);
+    a7r3_liro_dmm_free_fn  dmm_free  = r3v310_get_dmm_free_fn(tc);
 
     /*
      * SAFETY CRITICAL: Pass `timeout = A7R3_DMM_TMO_POLL_NONBLOCK (0)` — NEVER `-1` (`TMO_FEVR`)!
@@ -299,35 +459,25 @@ static uint32_t r3v310_try_alloc_single_pool(A7R3R3V310TargetCtx *tc,
         v310_memzero(&tc->active_dmm_blk, sizeof(tc->active_dmm_blk));
         tc->active_dmm_blk.blk_handle = A7R3_DMM_INVALID_HANDLE;
 
-        int32_t err = syms.dmm_alloc((uint32_t)pool_id, req_sizes[attempt], 1U,
-                                     A7R3_DMM_TMO_POLL_NONBLOCK, &tc->active_dmm_blk);
+        int32_t err = dmm_alloc((uint32_t)pool_id, req_sizes[attempt], 1U,
+                                A7R3_DMM_TMO_POLL_NONBLOCK, &tc->active_dmm_blk);
         if (err != 0 || tc->active_dmm_blk.blk_handle == A7R3_DMM_INVALID_HANDLE) {
             continue;
         }
 
-        /* `err == 0`: DMM allocated `blk_handle`! ANY validation failure MUST call
-         * `DmmFree(blk_handle, 0)` (`0x63D2601B`) so fragmented/undersized blocks NEVER leak! */
-        uint32_t pa        = tc->active_dmm_blk.phys_addr; /* Verified @ +0x10 (`0x31CDEC`) */
-        uint32_t ext0_size = tc->active_dmm_blk.byte_size; /* Verified @ +0x14 (`0x31CDF4`) */
-
-        if (tc->active_dmm_blk.num_extents < 1U || pa == 0U ||
-            ext0_size < bytes || pa > (0xFFFFFFFFUL - bytes) ||
-            (pa & (align - 1U)) != 0U) {
-            (void)syms.dmm_free((uint32_t)tc->active_dmm_blk.blk_handle, 0U);
+        /* `err == 0`: DMM allocated `blk_handle`! Coalesce adjacent `:uc` extents and reject any
+         * cached DDR0 (`< 0x18800000`), disjoint, or undersized return via `DmmFree(blk_handle, 0)`! */
+        uint32_t pa           = 0U;
+        uint32_t usable_bytes = 0U;
+        if (!a7r3_dmm_block_find_contig_uc_run(&tc->active_dmm_blk, bytes, align,
+                                               &pa, &usable_bytes)) {
+            (void)dmm_free((uint32_t)tc->active_dmm_blk.blk_handle, 0U);
             continue;
         }
 
-        /* Resolve kernel VA: `:uc` noncache (`0x635E497D`) -> `arch_phys_to_va` (`0x635E49D1`)
-         * -> cached (`0x635E4999`, which returns NULL on `:uc` pools!). */
-        void *va = syms.phys_to_noncache ? syms.phys_to_noncache(pa) : NULL;
-        if (!va && syms.phys_to_va) {
-            va = syms.phys_to_va(pa);
-        }
-        if (!va && syms.phys_to_cache) {
-            va = syms.phys_to_cache(pa);
-        }
+        void *va = r3v310_resolve_uc_virt(tc, pa);
         if (!va) {
-            (void)syms.dmm_free((uint32_t)tc->active_dmm_blk.blk_handle, 0U);
+            (void)dmm_free((uint32_t)tc->active_dmm_blk.blk_handle, 0U);
             continue;
         }
 
@@ -335,7 +485,7 @@ static uint32_t r3v310_try_alloc_single_pool(A7R3R3V310TargetCtx *tc,
         tc->active_pool_id    = pool_id;
         tc->active_ring_pa    = pa;
         tc->active_ring_va    = (uint8_t *)va;
-        tc->active_ring_bytes = ext0_size;
+        tc->active_ring_bytes = usable_bytes;
         *out_cpu_ptr          = va;
         return pa;
     }
@@ -369,14 +519,13 @@ static uint32_t r3v310_alloc_ring_uc(void *ctx, uint16_t pool_id, uint32_t bytes
         return pa;
     }
 
-    /* When called with primary RAW pool ID, automatically probe all verified 240/200/150 MiB
-     * `:uc` candidate pools from `DmmConfig.bin` non-blockingly (`TMO_POL = 0`)! */
+    /* When called with primary RAW pool ID, automatically probe all 27 verified
+     * `DmmConfig.bin` `:uc` candidate pools (`240 -> 32 MiB`) non-blockingly (`TMO_POL = 0`),
+     * skipping pools whose static capacity is smaller than the requested `bytes`! */
     if (pool_id == A7R3_DMM_RAW_POOL_ID) {
-        const size_t n_cand = sizeof(k_r3v310_dmm_pool_candidates) /
-                              sizeof(k_r3v310_dmm_pool_candidates[0]);
-        for (size_t i = 0U; i < n_cand; ++i) {
-            uint16_t cand = k_r3v310_dmm_pool_candidates[i];
-            if (cand == pool_id) {
+        for (uint32_t i = 0U; i < A7R3_DMM_CANDIDATE_POOL_COUNT; ++i) {
+            uint16_t cand = k_r3v310_dmm_pool_candidates[i].pool_id;
+            if (cand == pool_id || k_r3v310_dmm_pool_candidates[i].static_bytes < bytes) {
                 continue;
             }
             pa = r3v310_try_alloc_single_pool(tc, cand, bytes, align, out_cpu_ptr);
@@ -1010,18 +1159,17 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     }
 
     /* Allocate full 4KB-page-aligned VSYNC slot size (`4,096,000 B` @ 2.6K, `9,183,232 B` @ 4K)
-     * across 240/200/150 MiB `:uc` pools with automatic `64 -> 32 -> 16` frame step-down! */
+     * across all 27 `:uc` pools (`240 -> 32 MiB`) with `64 -> 32 -> 16 -> 8` frame step-down! */
     const uint32_t raw_bytes  = (uint32_t)preset->sensor_w * (uint32_t)preset->sensor_h;
     const uint32_t slot_bytes = A7R3_HW_SLOT_BYTES(preset->sensor_w, preset->sensor_h);
-    uint32_t try_frames = (preferred_ring_frames >= A7R3_CRAW_RING_FRAMES_MIN &&
+    uint32_t try_frames = (preferred_ring_frames >= A7R3_CRAW_RING_FRAMES_EMERGENCY &&
                            preferred_ring_frames <= A7R3_CRAW_RING_FRAMES_MAX &&
-                           (preferred_ring_frames & (preferred_ring_frames - 1U)) == 0U &&
-                           (preferred_ring_frames % A7R3_CRAW_BATCH_FRAMES) == 0U)
+                           (preferred_ring_frames & (preferred_ring_frames - 1U)) == 0U)
                               ? preferred_ring_frames
                               : A7R3_CRAW_RING_FRAMES_COMPACT;
     uint32_t pa = 0U;
     void    *va = NULL;
-    while (try_frames >= A7R3_CRAW_RING_FRAMES_MIN) {
+    while (try_frames >= A7R3_CRAW_RING_FRAMES_EMERGENCY) {
         pa = r3v310_alloc_ring_uc(liro_ctx, A7R3_DMM_RAW_POOL_ID,
                                   slot_bytes * try_frames,
                                   A7R3_PAGE_ALIGN_BYTES, &va);
@@ -1450,7 +1598,8 @@ A7R3Status a7r3_liro_stage2_dmm_loopback(A7R3R3V310TargetCtx *liro_ctx,
             return pf;
         }
     }
-    uint32_t nf = (test_frames_26k >= 16U && test_frames_26k <= 64U) ? test_frames_26k : 32U;
+    uint32_t nf = (test_frames_26k >= A7R3_CRAW_RING_FRAMES_EMERGENCY &&
+                   test_frames_26k <= A7R3_CRAW_RING_FRAMES_MAX) ? test_frames_26k : 32U;
     uint32_t req_bytes = nf * A7R3_CRAW_HW_SLOT_26K_BYTES;
     void *cpu_va = NULL;
     uint32_t pa = r3v310_alloc_ring_uc(liro_ctx, A7R3_DMM_RAW_POOL_ID,
@@ -1468,6 +1617,197 @@ A7R3Status a7r3_liro_stage2_dmm_loopback(A7R3R3V310TargetCtx *liro_ctx,
     /* Immediately return the `:uc` block via `DmmFree(blk_handle, 0)` (`0x63D2601B`)! */
     r3v310_free_ring_uc(liro_ctx, pa, cpu_va, liro_ctx->active_ring_bytes);
     return A7R3_OK;
+}
+
+uint32_t a7r3_liro_stage2_probe_dmm_pools(A7R3R3V310TargetCtx *liro_ctx,
+                                          A7R3Stage2DmmPoolProbe *out_probes,
+                                          uint32_t max_probes) {
+    if (!liro_ctx || liro_ctx->dmm_allocated || liro_ctx->dma_quarantined) {
+        return 0U;
+    }
+    a7r3_liro_dmm_alloc_fn dmm_alloc = r3v310_get_dmm_alloc_fn(liro_ctx);
+    a7r3_liro_dmm_free_fn  dmm_free  = r3v310_get_dmm_free_fn(liro_ctx);
+    uint32_t usable_cnt = 0U;
+
+    for (uint32_t i = 0U; i < A7R3_DMM_CANDIDATE_POOL_COUNT; ++i) {
+        uint16_t pid    = k_r3v310_dmm_pool_candidates[i].pool_id;
+        uint32_t stat_b = k_r3v310_dmm_pool_candidates[i].static_bytes;
+        int32_t  last_err = -1;
+        uint32_t hit_pa   = 0U;
+        uint32_t hit_sz   = 0U;
+        uint16_t hit_uc   = 0U;
+
+        const uint32_t reqs[2] = { stat_b, 0U };
+        for (uint32_t att = 0U; att < 2U; ++att) {
+            v310_memzero(&liro_ctx->active_dmm_blk, sizeof(liro_ctx->active_dmm_blk));
+            liro_ctx->active_dmm_blk.blk_handle = A7R3_DMM_INVALID_HANDLE;
+            last_err = dmm_alloc((uint32_t)pid, reqs[att], 1U,
+                                 A7R3_DMM_TMO_POLL_NONBLOCK, &liro_ctx->active_dmm_blk);
+            if (last_err == 0 && liro_ctx->active_dmm_blk.blk_handle != A7R3_DMM_INVALID_HANDLE) {
+                uint32_t cand_pa = 0U, cand_sz = 0U;
+                bool ok = a7r3_dmm_block_find_contig_uc_run(&liro_ctx->active_dmm_blk,
+                                                            A7R3_PAGE_ALIGN_BYTES,
+                                                            A7R3_PAGE_ALIGN_BYTES,
+                                                            &cand_pa, &cand_sz);
+                if (ok) {
+                    hit_pa = cand_pa;
+                    hit_sz = cand_sz;
+                    hit_uc = 1U;
+                    usable_cnt++;
+                } else {
+                    hit_pa = liro_ctx->active_dmm_blk.phys_addr;
+                    hit_sz = liro_ctx->active_dmm_blk.byte_size;
+                    hit_uc = 0U;
+                }
+                (void)dmm_free((uint32_t)liro_ctx->active_dmm_blk.blk_handle, 0U);
+                break;
+            }
+        }
+        v310_memzero(&liro_ctx->active_dmm_blk, sizeof(liro_ctx->active_dmm_blk));
+
+        if (out_probes && i < max_probes) {
+            out_probes[i].pool_id      = pid;
+            out_probes[i].is_uc_valid  = hit_uc;
+            out_probes[i].alloc_err    = last_err;
+            out_probes[i].static_bytes = stat_b;
+            out_probes[i].phys_addr    = hit_pa;
+            out_probes[i].alloc_bytes  = hit_sz;
+        }
+    }
+    return usable_cnt;
+}
+
+void a7r3_liro_free_stitched_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3StitchedRing *ring) {
+    if (!ring) {
+        return;
+    }
+    if (liro_ctx && !liro_ctx->dma_quarantined) {
+        a7r3_liro_dmm_free_fn dmm_free = r3v310_get_dmm_free_fn(liro_ctx);
+        uint32_t cnt = ring->num_extents;
+        if (cnt > A7R3_MAX_RING_EXTENTS) {
+            cnt = A7R3_MAX_RING_EXTENTS;
+        }
+        for (uint32_t i = 0U; i < cnt; ++i) {
+            if (ring->extents[i].phys_addr != 0U &&
+                ring->extents[i].blk_handle != A7R3_DMM_INVALID_HANDLE) {
+                (void)dmm_free((uint32_t)ring->extents[i].blk_handle, 0U);
+            }
+        }
+    }
+    v310_memzero(ring, sizeof(*ring));
+}
+
+A7R3Status a7r3_liro_alloc_stitched_ring(A7R3R3V310TargetCtx *liro_ctx,
+                                         uint32_t slot_bytes,
+                                         uint32_t target_frames,
+                                         A7R3StitchedRing *out_ring) {
+    if (!out_ring) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    v310_memzero(out_ring, sizeof(*out_ring));
+    if (!liro_ctx || slot_bytes == 0U || (slot_bytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
+        target_frames < 2U || target_frames > A7R3_CRAW_RING_FRAMES_MAX ||
+        slot_bytes > (0xFFFFFFFFUL / target_frames)) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    if (liro_ctx->dmm_allocated || liro_ctx->dma_quarantined) {
+        return A7R3_ERR_BAD_STATE;
+    }
+
+    a7r3_liro_dmm_alloc_fn dmm_alloc = r3v310_get_dmm_alloc_fn(liro_ctx);
+    a7r3_liro_dmm_free_fn  dmm_free  = r3v310_get_dmm_free_fn(liro_ctx);
+
+    /* Hardware invariant: `is_contiguous == true` (`num_extents == 1`) is required for
+     * autonomous `0xFFFF` `AifSubDma` 3D DMA; `num_extents > 1` stitched rings are strictly
+     * for non-contiguous multi-pool capacity + 8-area scatter-gather `ADMA2` consumer I/O! */
+    out_ring->slot_bytes = slot_bytes;
+    uint32_t acc_frames  = 0U;
+
+    for (uint32_t i = 0U;
+         i < A7R3_DMM_CANDIDATE_POOL_COUNT && acc_frames < target_frames &&
+         out_ring->num_extents < A7R3_MAX_RING_EXTENTS;
+         ++i) {
+        uint32_t stat_b = k_r3v310_dmm_pool_candidates[i].static_bytes;
+        if (stat_b < slot_bytes) {
+            continue;
+        }
+        uint32_t rem_frames  = target_frames - acc_frames;
+        uint32_t pool_frames = v310_udivmod32(stat_b, slot_bytes, NULL);
+        uint32_t want_frames = (pool_frames < rem_frames) ? pool_frames : rem_frames;
+        uint32_t want_bytes  = want_frames * slot_bytes;
+        uint16_t cand_pid    = k_r3v310_dmm_pool_candidates[i].pool_id;
+
+        const uint32_t reqs[2] = { want_bytes, 0U };
+        for (uint32_t att = 0U; att < 2U; ++att) {
+            v310_memzero(&liro_ctx->active_dmm_blk, sizeof(liro_ctx->active_dmm_blk));
+            liro_ctx->active_dmm_blk.blk_handle = A7R3_DMM_INVALID_HANDLE;
+
+            int32_t err = dmm_alloc((uint32_t)cand_pid, reqs[att], 1U,
+                                    A7R3_DMM_TMO_POLL_NONBLOCK, &liro_ctx->active_dmm_blk);
+            if (err != 0 || liro_ctx->active_dmm_blk.blk_handle == A7R3_DMM_INVALID_HANDLE) {
+                continue;
+            }
+
+            uint32_t ext_pa = 0U, ext_sz = 0U;
+            bool ok = a7r3_dmm_block_find_contig_uc_run(&liro_ctx->active_dmm_blk,
+                                                        slot_bytes, A7R3_PAGE_ALIGN_BYTES,
+                                                        &ext_pa, &ext_sz);
+            uint32_t got_frames = ok ? v310_udivmod32(ext_sz, slot_bytes, NULL) : 0U;
+            if (!ok || got_frames == 0U || !r3v310_resolve_uc_virt(liro_ctx, ext_pa)) {
+                (void)dmm_free((uint32_t)liro_ctx->active_dmm_blk.blk_handle, 0U);
+                continue;
+            }
+
+            uint32_t use_frames = (got_frames > rem_frames) ? rem_frames : got_frames;
+            uint32_t use_bytes  = use_frames * slot_bytes;
+            uint32_t eidx       = out_ring->num_extents;
+
+            out_ring->extents[eidx].phys_addr  = ext_pa;
+            out_ring->extents[eidx].byte_size  = use_bytes;
+            out_ring->extents[eidx].first_slot = acc_frames;
+            out_ring->extents[eidx].slot_count = use_frames;
+            out_ring->extents[eidx].pool_id    = cand_pid;
+            out_ring->extents[eidx].blk_handle = liro_ctx->active_dmm_blk.blk_handle;
+            out_ring->num_extents++;
+            out_ring->total_bytes += use_bytes;
+            acc_frames += use_frames;
+            break;
+        }
+    }
+
+    v310_memzero(&liro_ctx->active_dmm_blk, sizeof(liro_ctx->active_dmm_blk));
+    if (acc_frames < target_frames) {
+        a7r3_liro_free_stitched_ring(liro_ctx, out_ring);
+        return A7R3_ERR_NO_MEM;
+    }
+
+    out_ring->total_frames  = acc_frames;
+    out_ring->is_contiguous = (out_ring->num_extents == 1U);
+    return A7R3_OK;
+}
+
+bool a7r3_stitched_ring_slot_to_phys(const A7R3StitchedRing *ring,
+                                     uint32_t logical_slot,
+                                     uint32_t *out_pa) {
+    if (out_pa) {
+        *out_pa = 0U;
+    }
+    if (!ring || ring->num_extents == 0U || ring->num_extents > A7R3_MAX_RING_EXTENTS ||
+        ring->slot_bytes == 0U || logical_slot >= ring->total_frames) {
+        return false;
+    }
+    for (uint32_t i = 0U; i < ring->num_extents; ++i) {
+        const A7R3RingExtent *ext = &ring->extents[i];
+        if (logical_slot >= ext->first_slot &&
+            (logical_slot - ext->first_slot) < ext->slot_count) {
+            uint32_t off = (logical_slot - ext->first_slot) * ring->slot_bytes;
+            if (out_pa) {
+                *out_pa = ext->phys_addr + off;
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 A7R3HostCmd a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl) {
@@ -1627,15 +1967,96 @@ static int32_t v310_write_slots_adma2_sg(const A7R3InfraFsysSymtab *fsys,
         if ((slice & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
             return -1;
         }
+    if (area_cnt > 0U &&
+        (areas[area_cnt - 1U].phys_addr + areas[area_cnt - 1U].size) == slice) {
+        areas[area_cnt - 1U].size += disk_frame_bytes;
+    } else {
+        if (area_cnt >= A7R3_MCMN_MAX_DIRECT_AREAS) {
+            return -1;
+        }
+        areas[area_cnt].phys_addr = slice;
+        areas[area_cnt].size      = disk_frame_bytes;
+        area_cnt++;
+    }
+    total_bytes += disk_frame_bytes;
+    }
+    return v310_write_phys_adma2_areas(fsys, hndl, areas, area_cnt, total_bytes);
+}
+
+uint32_t a7r3_build_stitched_adma2_areas(const A7R3StitchedRing *ring,
+                                         uint32_t slot_off_bytes,
+                                         uint32_t disk_frame_bytes,
+                                         uint32_t start_seq,
+                                         uint32_t frame_cnt,
+                                         A7R3FsysDirectArea out_areas[A7R3_MCMN_MAX_DIRECT_AREAS],
+                                         uint32_t *out_total_bytes) {
+    if (out_total_bytes) {
+        *out_total_bytes = 0U;
+    }
+    if (!ring || !out_areas || ring->total_frames == 0U || ring->slot_bytes == 0U ||
+        frame_cnt == 0U || frame_cnt > A7R3_MCMN_MAX_DIRECT_AREAS ||
+        (slot_off_bytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
+        disk_frame_bytes == 0U ||
+        (disk_frame_bytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
+        slot_off_bytes > ring->slot_bytes ||
+        disk_frame_bytes > (ring->slot_bytes - slot_off_bytes) ||
+        disk_frame_bytes > v310_udivmod32((uint32_t)A7R3_MCMN_MAX_DIRECT_BYTES, frame_cnt, NULL)) {
+        return 0U;
+    }
+
+    uint32_t base_slot = 0U;
+    (void)v310_udivmod32(start_seq, ring->total_frames, &base_slot);
+
+    uint32_t area_cnt    = 0U;
+    uint32_t total_bytes = 0U;
+    for (uint32_t i = 0U; i < frame_cnt; ++i) {
+        uint32_t slot = base_slot + i;
+        if (slot >= ring->total_frames) {
+            (void)v310_udivmod32(slot, ring->total_frames, &slot);
+        }
+        uint32_t slot_pa = 0U;
+        if (!a7r3_stitched_ring_slot_to_phys(ring, slot, &slot_pa) ||
+            slot_pa > (0xFFFFFFFFUL - slot_off_bytes)) {
+            return 0U;
+        }
+        uint32_t slice = slot_pa + slot_off_bytes;
+        if ((slice & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U) {
+            return 0U;
+        }
         if (area_cnt > 0U &&
-            (areas[area_cnt - 1U].phys_addr + areas[area_cnt - 1U].size) == slice) {
-            areas[area_cnt - 1U].size += disk_frame_bytes;
+            out_areas[area_cnt - 1U].phys_addr <= (0xFFFFFFFFUL - out_areas[area_cnt - 1U].size) &&
+            (out_areas[area_cnt - 1U].phys_addr + out_areas[area_cnt - 1U].size) == slice) {
+            out_areas[area_cnt - 1U].size += disk_frame_bytes;
         } else {
-            areas[area_cnt].phys_addr = slice;
-            areas[area_cnt].size      = disk_frame_bytes;
+            if (area_cnt >= A7R3_MCMN_MAX_DIRECT_AREAS) {
+                return 0U;
+            }
+            out_areas[area_cnt].phys_addr = slice;
+            out_areas[area_cnt].size      = disk_frame_bytes;
             area_cnt++;
         }
         total_bytes += disk_frame_bytes;
+    }
+
+    if (out_total_bytes) {
+        *out_total_bytes = total_bytes;
+    }
+    return area_cnt;
+}
+
+int32_t a7r3_write_stitched_slots_adma2(const A7R3InfraFsysSymtab *fsys,
+                                        void *hndl,
+                                        const A7R3StitchedRing *ring,
+                                        uint32_t slot_off_bytes,
+                                        uint32_t disk_frame_bytes,
+                                        uint32_t start_seq,
+                                        uint32_t frame_cnt) {
+    A7R3FsysDirectArea areas[A7R3_MCMN_MAX_DIRECT_AREAS];
+    uint32_t total_bytes = 0U;
+    uint32_t area_cnt = a7r3_build_stitched_adma2_areas(ring, slot_off_bytes, disk_frame_bytes,
+                                                        start_seq, frame_cnt, areas, &total_bytes);
+    if (area_cnt == 0U) {
+        return -1;
     }
     return v310_write_phys_adma2_areas(fsys, hndl, areas, area_cnt, total_bytes);
 }
@@ -2229,8 +2650,8 @@ A7R3Status a7r3_linux_consumer_open_clip(A7R3LinuxConsumer *cons,
     const A7R3CrawPresetDesc *preset =
         a7r3_craw_get_preset((A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->preset_id));
     if (!preset || ring_pa == 0U ||
-        ring_n < A7R3_CRAW_RING_FRAMES_MIN || ring_n > A7R3_CRAW_RING_FRAMES_MAX ||
-        (ring_n & (ring_n - 1U)) != 0U || (ring_n % A7R3_CRAW_BATCH_FRAMES) != 0U ||
+        ring_n < A7R3_CRAW_RING_FRAMES_EMERGENCY || ring_n > A7R3_CRAW_RING_FRAMES_MAX ||
+        (ring_n & (ring_n - 1U)) != 0U ||
         fbytes < preset->frame_bytes || fbytes > 0x01000000UL ||
         (fbytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
         ring_pa > (0xFFFFFFFFUL - (ring_n * fbytes))) {
@@ -2387,14 +2808,18 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
         return A7R3_ERR_INVALID_ARG;
     }
     A7R3CrawRingCtrl *ctrl = cons->shared_ctrl;
-    const uint32_t ring_n    = V310_LOAD_ACQ(&ctrl->ring_frames);
-    const uint32_t ring_mask = ring_n - 1U;
-    const uint32_t fbytes    = V310_LOAD_ACQ(&ctrl->frame_bytes);
-    const uint32_t ring_pa   = V310_LOAD_ACQ(&ctrl->ring_phys_base);
-    const uint32_t batch_n   = A7R3_CRAW_BATCH_FRAMES;
+    const uint32_t ring_n      = V310_LOAD_ACQ(&ctrl->ring_frames);
+    const uint32_t ring_mask   = ring_n - 1U;
+    const uint32_t fbytes      = V310_LOAD_ACQ(&ctrl->frame_bytes);
+    const uint32_t ring_pa     = V310_LOAD_ACQ(&ctrl->ring_phys_base);
+    const uint32_t batch_n     = (ring_n >= A7R3_CRAW_RING_FRAMES_MIN)
+                                     ? A7R3_CRAW_BATCH_FRAMES
+                                     : A7R3_CRAW_BATCH_FRAMES_COMPACT;
+    const uint32_t batch_shift = (batch_n == A7R3_CRAW_BATCH_FRAMES) ? 3U : 2U;
+    const uint32_t batch_mask  = batch_n - 1U;
     const A7R3CrawPresetDesc *preset =
         a7r3_craw_get_preset((A7R3CrawPresetId)V310_LOAD_ACQ(&ctrl->preset_id));
-    if (!preset || ring_pa == 0U || ring_n < A7R3_CRAW_RING_FRAMES_MIN ||
+    if (!preset || ring_pa == 0U || ring_n < A7R3_CRAW_RING_FRAMES_EMERGENCY ||
         ring_n > A7R3_CRAW_RING_FRAMES_MAX || (ring_n & ring_mask) != 0U ||
         fbytes == 0U || fbytes > 0x01000000UL ||
         (fbytes & (A7R3_PAGE_ALIGN_BYTES - 1U)) != 0U ||
@@ -2412,7 +2837,8 @@ A7R3Status a7r3_linux_consumer_step(A7R3LinuxConsumer *cons, uint32_t *out_flush
 
     if ((w - r) > ring_n) {
         uint32_t excess  = (w - r) - (ring_n - batch_n);
-        uint32_t skipped = ((excess >> 3U) + (((excess & 7U) != 0U) ? 1U : 0U)) << 3U;
+        uint32_t skipped = ((excess >> batch_shift) +
+                            (((excess & batch_mask) != 0U) ? 1U : 0U)) << batch_shift;
         r += skipped;
         V310_STORE_REL(&ctrl->read_seq, r);
         V310_STORE_REL(&ctrl->dropped_frames, V310_LOAD_ACQ(&ctrl->dropped_frames) + skipped);

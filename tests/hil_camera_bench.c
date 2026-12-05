@@ -1009,6 +1009,138 @@ static uintptr_t mock_liro_periodic_fn(uintptr_t a0, uintptr_t a1, uintptr_t a2,
     return (uintptr_t)0x5AA5C33CUL;
 }
 
+typedef struct T34DmmMockState {
+    uint32_t scenario;
+    uint32_t open_handles;
+    uint32_t max_concurrent_handles;
+    uint32_t total_alloc_calls;
+    uint32_t total_free_calls;
+    bool     handle_active[32];
+} T34DmmMockState;
+
+static T34DmmMockState g_t34_dmm;
+
+static int32_t t34_dmm_alloc(uint32_t pool_id, uint32_t size, uint32_t mode,
+                             int32_t timeout, A7R3LiroDmmBlock *out_blk) {
+    (void)size;
+    g_t34_dmm.total_alloc_calls++;
+    if (!out_blk || mode != 1U || timeout != A7R3_DMM_TMO_POLL_NONBLOCK) {
+        return -1;
+    }
+    memset(out_blk, 0, sizeof(*out_blk));
+    out_blk->blk_handle = A7R3_DMM_INVALID_HANDLE;
+
+    uint16_t hndl = A7R3_DMM_INVALID_HANDLE;
+    for (uint16_t i = 0U; i < 32U; ++i) {
+        if (!g_t34_dmm.handle_active[i]) {
+            hndl = i;
+            break;
+        }
+    }
+    if (hndl == A7R3_DMM_INVALID_HANDLE) {
+        return -3;
+    }
+
+    if (g_t34_dmm.scenario == 0U) {
+        /* 34.2: Primary 0x0321 returns CACHED DDR0 PA (`< 0x18800000`) -> caller MUST DmmFree!
+         * Fallback 0x02BC returns 2 physically adjacent `:uc` DDR0 extents (16M + 16M = 32M). */
+        if (pool_id == A7R3_DMM_RAW_POOL_ID) {
+            out_blk->cmd_echo    = 0x8001U;
+            out_blk->blk_handle  = hndl;
+            out_blk->magic_55    = 0x0055U;
+            out_blk->num_extents = 1U;
+            out_blk->phys_addr   = 0x0AC00000UL;
+            out_blk->byte_size   = 64U * 1024U * 1024U;
+            g_t34_dmm.handle_active[hndl] = true;
+        } else if (pool_id == A7R3_DMM_RAW_POOL_ALT_0) {
+            uint8_t *eb = ((uint8_t *)out_blk) + 0x10U;
+            uint32_t p0 = 0x18800000UL, s0 = 16U * 1024U * 1024U;
+            uint32_t p1 = 0x19800000UL, s1 = 16U * 1024U * 1024U;
+            memcpy(eb,       &p0, 4U);
+            memcpy(eb + 4U,  &s0, 4U);
+            memcpy(eb + 8U,  &p1, 4U);
+            memcpy(eb + 12U, &s1, 4U);
+            out_blk->cmd_echo    = 0x8001U;
+            out_blk->blk_handle  = hndl;
+            out_blk->magic_55    = 0x0055U;
+            out_blk->num_extents = 2U;
+            g_t34_dmm.handle_active[hndl] = true;
+        } else {
+            return -3;
+        }
+    } else if (g_t34_dmm.scenario == 1U) {
+        /* 34.3: All >=40M pools busy; ONLY 0x0386 (32 MiB) DDR0 `:uc` available -> 8f step-down! */
+        if (pool_id == A7R3_DMM_RAW_POOL_32M_0 && size <= 0x02000000UL) {
+            out_blk->cmd_echo    = 0x8001U;
+            out_blk->blk_handle  = hndl;
+            out_blk->magic_55    = 0x0055U;
+            out_blk->num_extents = 1U;
+            out_blk->phys_addr   = 0x18800000UL;
+            out_blk->byte_size   = 0x02000000UL;
+            g_t34_dmm.handle_active[hndl] = true;
+        } else {
+            return -3;
+        }
+    } else if (g_t34_dmm.scenario == 2U || g_t34_dmm.scenario == 3U) {
+        /* 34.4: 3 disjoint `:uc` pools for stitching (`0x02BE` 6f, `0x02F2` 6f, `0x0386` 4f = 16f).
+         * Scenario 3 drops `0x02F2` & `0x0386` to prove partial-stitch zero-leak rollback! */
+        if (pool_id == A7R3_DMM_RAW_POOL_48M_0) {
+            out_blk->phys_addr = 0x18800000UL;
+            out_blk->byte_size = 6U * A7R3_CRAW_HW_SLOT_26K_BYTES;
+        } else if (g_t34_dmm.scenario == 2U && pool_id == A7R3_DMM_RAW_POOL_40M_0) {
+            out_blk->phys_addr = 0x1A800000UL; /* +32 MiB disjoint gap! */
+            out_blk->byte_size = 6U * A7R3_CRAW_HW_SLOT_26K_BYTES;
+        } else if (g_t34_dmm.scenario == 2U && pool_id == A7R3_DMM_RAW_POOL_32M_0) {
+            out_blk->phys_addr = 0x1C400000UL; /* +60 MiB disjoint gap! */
+            out_blk->byte_size = 4U * A7R3_CRAW_HW_SLOT_26K_BYTES;
+        } else {
+            return -3;
+        }
+        out_blk->cmd_echo    = 0x8001U;
+        out_blk->blk_handle  = hndl;
+        out_blk->magic_55    = 0x0055U;
+        out_blk->num_extents = 1U;
+        g_t34_dmm.handle_active[hndl] = true;
+    } else if (g_t34_dmm.scenario == 4U) {
+        /* 34.5: Stage 2 multi-pool probe across all 27 candidates */
+        if (pool_id == A7R3_DMM_RAW_POOL_ID) {
+            out_blk->phys_addr = 0x0AC00000UL; /* Cached -> is_uc_valid == 0 */
+            out_blk->byte_size = 0x0F000000UL;
+        } else if (pool_id == A7R3_DMM_RAW_POOL_100M_0) {
+            out_blk->phys_addr = 0x80E00000UL; /* DDR1 `:uc` -> is_uc_valid == 1 */
+            out_blk->byte_size = 0x06400000UL;
+        } else if (pool_id == A7R3_DMM_RAW_POOL_32M_0) {
+            out_blk->phys_addr = 0x18800000UL; /* DDR0 `:uc` -> is_uc_valid == 1 */
+            out_blk->byte_size = 0x02000000UL;
+        } else {
+            return -3;
+        }
+        out_blk->cmd_echo    = 0x8001U;
+        out_blk->blk_handle  = hndl;
+        out_blk->magic_55    = 0x0055U;
+        out_blk->num_extents = 1U;
+        g_t34_dmm.handle_active[hndl] = true;
+    } else {
+        return -3;
+    }
+
+    g_t34_dmm.open_handles++;
+    if (g_t34_dmm.open_handles > g_t34_dmm.max_concurrent_handles) {
+        g_t34_dmm.max_concurrent_handles = g_t34_dmm.open_handles;
+    }
+    return 0;
+}
+
+static int32_t t34_dmm_free(uint32_t blk_handle, uint32_t mode_zero) {
+    if (mode_zero != 0U || blk_handle >= 32U || !g_t34_dmm.handle_active[blk_handle]) {
+        return -1;
+    }
+    g_t34_dmm.handle_active[blk_handle] = false;
+    g_t34_dmm.open_handles--;
+    g_t34_dmm.total_free_calls++;
+    return 0;
+}
+
 static int run_self_tests(const char *tmp_dir) {
     printf("[HIL Self-Test] Running automated C11 in-camera recorder verification...\n");
     mkdir(tmp_dir, 0755);
@@ -4283,6 +4415,333 @@ static int run_self_tests(const char *tmp_dir) {
         free(backing33);
     }
     printf("  [PASS] Test 33: Strict preset match, QUAR stop guard, slot unhook & LPCM/stop invariants\n");
+
+    /* --- Test 34: 27-pool DmmConfig fallback, `:uc` PA guard, 8f compact ADMA2 & multi-pool stitch --- */
+    {
+        /* 34.1: `:uc` PA range validation */
+        if (!a7r3_is_valid_uc_dma_pa(0x18800000UL, 0x02000000UL) ||
+            !a7r3_is_valid_uc_dma_pa(0x80E00000UL, 0x0F200000UL) ||
+            a7r3_is_valid_uc_dma_pa(0x0AC00000UL, 0x02000000UL) ||  /* Cached DDR0 MUST fail */
+            a7r3_is_valid_uc_dma_pa(0x187FF000UL, 0x00004000UL) ||  /* Straddles DDR0 :uc base */
+            a7r3_is_valid_uc_dma_pa(0x3FFFF000UL, 0x00004000UL) ||  /* Crosses DDR0 end */
+            a7r3_is_valid_uc_dma_pa(0x8FFFF000UL, 0x00004000UL) ||  /* Crosses DDR1 end */
+            a7r3_is_valid_uc_dma_pa(0x647EC000UL, 0x00004000UL) ||  /* Kernel VA rejected */
+            a7r3_is_valid_uc_dma_pa(0x18800000UL, 0U)) {
+            fprintf(stderr, "FAIL: Test 34.1 :uc PA validation failed!\n");
+            return 1;
+        }
+
+        /* 34.2: Adjacent-extent coalescing & cached PA leak-free rejection */
+        A7R3LiroDmmBlock frag_blk;
+        memset(&frag_blk, 0, sizeof(frag_blk));
+        frag_blk.blk_handle  = 0U;
+        frag_blk.num_extents = 4U;
+        uint8_t *eb = ((uint8_t *)&frag_blk) + 0x10U;
+        uint32_t e_pa[4] = { 0x0AC00000UL, 0x18800800UL, 0x19800800UL, 0x1B000000UL };
+        uint32_t e_sz[4] = { 0x01000000UL, 0x01000000UL, 0x01000000UL, 0x00800000UL };
+        for (uint32_t k = 0U; k < 4U; ++k) {
+            memcpy(eb + k * 8U,      &e_pa[k], 4U);
+            memcpy(eb + k * 8U + 4U, &e_sz[k], 4U);
+        }
+        uint32_t run_pa = 0U, run_sz = 0U;
+        if (!a7r3_dmm_block_find_contig_uc_run(&frag_blk, 31U * 1024U * 1024U,
+                                               A7R3_PAGE_ALIGN_BYTES, &run_pa, &run_sz) ||
+            run_pa != 0x18801000UL || run_sz != (32U * 1024U * 1024U - 0x800U)) {
+            fprintf(stderr, "FAIL: Test 34.2 extent coalesce failed (pa=0x%08X sz=%u)!\n",
+                    run_pa, run_sz);
+            return 1;
+        }
+
+        /* 80 MiB backing simulates DDR0 `:uc` `[0x18800000 .. 0x1D800000)` cleanly! */
+        const uint32_t kBacking80M = 80U * 1024U * 1024U;
+        uint8_t *backing34 = (uint8_t *)calloc(1U, kBacking80M);
+        if (!backing34) {
+            fprintf(stderr, "FAIL: Test 34 OOM backing80M\n");
+            return 1;
+        }
+
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        memset(&g_t34_dmm,   0, sizeof(g_t34_dmm));
+        g_mock_liro.pool_backing     = backing34;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR0_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kBacking80M;
+        g_mock_fsys.ddr1_backing     = backing34;
+        g_mock_fsys.ddr1_base_pa     = (uint32_t)A7R3_DDR0_UC_PA_BASE;
+        g_mock_fsys.ddr1_size        = kBacking80M;
+        for (int fdi = 0; fdi < 4; ++fdi) {
+            g_mock_fsys.fds[fdi] = -1;
+        }
+        g_mock_fsys.mock_slot1_drive = 'C';
+        g_mock_fsys.mock_slot2_drive = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+
+        A7R3HostSimSubDma sim_subdma34 = { NULL, 0U };
+        A7R3HostSimCamAif sim_camaif34 = {
+            (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_subdma34, NULL
+        };
+        const A7R3LiroKernelSymtab syms34 = {
+            .dmm_alloc           = t34_dmm_alloc,
+            .dmm_free            = t34_dmm_free,
+            .phys_to_noncache    = mock_liro_phys_to_noncache,
+            .phys_to_va          = NULL,
+            .phys_to_cache       = NULL,
+            .camrdc_setup        = mock_liro_camrdc_setup,
+            .build_transfer_ring = mock_liro_build_ring,
+            .subdma_set_window   = mock_liro_set_window,
+            .subdma_set_trig     = mock_liro_set_trig,
+            .subdma_set_thresh   = mock_liro_set_thresh,
+            .subdma_get_cur      = mock_liro_get_cur,
+            .camaif_start        = mock_liro_camaif_start,
+            .camaif_stop_trig    = mock_liro_camaif_stop_trig,
+            .camaif_stop         = mock_liro_camaif_stop,
+            .trig_irq_en         = mock_liro_trig_en,
+            .trig_irq_mask       = mock_liro_trig_mask
+        };
+        const A7R3InfraFsysSymtab fsys34 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+
+        A7R3R3V310TargetCtx ctx34;
+        memset(&ctx34, 0, sizeof(ctx34));
+        if (a7r3_liro_producer_bind_symtab(&ctx34, &syms34) != A7R3_OK ||
+            a7r3_liro_producer_init(&ctx34, &sim_camaif34) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 34.2 producer_init failed!\n");
+            free(backing34);
+            return 1;
+        }
+
+        /* Test Stage 2 loopback under Scenario 0: rejects cached 0x0321, coalesces 0x02BC, frees cleanly! */
+        g_t34_dmm.scenario = 0U;
+        A7R3Stage2DmmReport rep34;
+        if (a7r3_liro_stage2_dmm_loopback(&ctx34, 8U, &rep34) != A7R3_OK ||
+            rep34.winning_pool_id != A7R3_DMM_RAW_POOL_ALT_0 ||
+            rep34.phys_addr != (uint32_t)A7R3_DDR0_UC_PA_BASE ||
+            rep34.allocated_bytes != (32U * 1024U * 1024U) ||
+            g_t34_dmm.open_handles != 0U || g_t34_dmm.total_free_calls < 2U) {
+            fprintf(stderr, "FAIL: Test 34.2 Stage 2 coalesce/free mismatch (pool=0x%X open=%u frees=%u)!\n",
+                    rep34.winning_pool_id, g_t34_dmm.open_handles, g_t34_dmm.total_free_calls);
+            free(backing34);
+            return 1;
+        }
+
+        /* 34.3: All >=40M pools busy -> ONLY 0x0386 (32 MiB) free -> auto 8f ring + 4f ADMA2 batch! */
+        memset(&g_t34_dmm, 0, sizeof(g_t34_dmm));
+        g_t34_dmm.scenario = 1U;
+        g_a7r3_shared_ring_ctrl.clip_index = 34U;
+        if (a7r3_liro_producer_start(&ctx34, &g_a7r3_shared_ring_ctrl, A7R3_PRESET_26K_16_9_24P, 64U) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.ring_frames != A7R3_CRAW_RING_FRAMES_EMERGENCY ||
+            g_a7r3_shared_ring_ctrl.active_pool_id != A7R3_DMM_RAW_POOL_32M_0 ||
+            g_t34_dmm.open_handles != 1U) {
+            fprintf(stderr, "FAIL: Test 34.3 8f emergency step-down failed (rf=%u pool=0x%X open=%u)!\n",
+                    g_a7r3_shared_ring_ctrl.ring_frames, g_a7r3_shared_ring_ctrl.active_pool_id,
+                    g_t34_dmm.open_handles);
+            free(backing34);
+            return 1;
+        }
+
+        A7R3LinuxConsumer cons34;
+        if (a7r3_linux_consumer_init(&cons34, &g_a7r3_shared_ring_ctrl, &fsys34, A7R3_FSYS_SLOT1_MOUNT) != A7R3_OK ||
+            a7r3_linux_consumer_open_clip(&cons34, NULL) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 34.3 consumer open_clip failed for 8f ring!\n");
+            free(backing34);
+            return 1;
+        }
+        uint32_t step34_flushed = 0U;
+        for (uint32_t fn = 0U; fn < 10U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, 8U * A7R3_CRAW_HW_SLOT_26K_BYTES);
+            (void)a7r3_liro_producer_sync_dma(&ctx34, &g_a7r3_shared_ring_ctrl);
+            uint32_t f_once = 0U;
+            if (a7r3_linux_consumer_step(&cons34, &f_once) != A7R3_OK) {
+                fprintf(stderr, "FAIL: Test 34.3 consumer_step failed at frame %u!\n", fn);
+                free(backing34);
+                return 1;
+            }
+            step34_flushed += f_once;
+        }
+        a7r3_liro_producer_stop_dma(&ctx34, &g_a7r3_shared_ring_ctrl);
+        if (a7r3_linux_consumer_close_clip(&cons34) != A7R3_OK ||
+            step34_flushed != 8U || /* Two 4-frame batches (at f3 and f7), plus 2f wrap tail! */
+            g_a7r3_shared_ring_ctrl.written_frames != 10U) {
+            fprintf(stderr, "FAIL: Test 34.3 4f batch/close mismatch (step=%u total=%u)!\n",
+                    step34_flushed, g_a7r3_shared_ring_ctrl.written_frames);
+            free(backing34);
+            return 1;
+        }
+        a7r3_liro_producer_release_ring(&ctx34, &g_a7r3_shared_ring_ctrl);
+        if (g_t34_dmm.open_handles != 0U) {
+            fprintf(stderr, "FAIL: Test 34.3 DMM handle leaked after release_ring!\n");
+            free(backing34);
+            return 1;
+        }
+        /* Verify all 10 frames landed byte-exact in `MOV00035.CRW` */
+        char p34_crw[256];
+        snprintf(p34_crw, sizeof(p34_crw), "%s/MOV00035.CRW", tmp_dir);
+        FILE *fp34 = fopen(p34_crw, "rb");
+        if (!fp34) {
+            fprintf(stderr, "FAIL: Test 34.3 missing MOV00035.CRW!\n");
+            free(backing34);
+            return 1;
+        }
+        for (uint32_t fn = 0U; fn < 10U; ++fn) {
+            uint8_t marker[2] = { 0U, 0U };
+            if (fseek(fp34, (long)(A7R3_CRAW_HEADER_BYTES + (fn * A7R3_CRAW_HW_SLOT_26K_BYTES)), SEEK_SET) != 0 ||
+                fread(marker, 1U, 2U, fp34) != 2U ||
+                marker[0] != (uint8_t)(0x40U + (fn & 0x3FU)) || marker[1] != 0U) {
+                fprintf(stderr, "FAIL: Test 34.3 frame %u marker mismatch (0x%02X,0x%02X)!\n",
+                        fn, marker[0], marker[1]);
+                fclose(fp34);
+                free(backing34);
+                return 1;
+            }
+        }
+        fclose(fp34);
+        unlink(p34_crw);
+
+        /* 34.4: Multi-block stitched ring (`0x02BE` 6f + `0x02F2` 6f + `0x0386` 4f = 16f) + 8-area ADMA2 */
+        memset(&g_t34_dmm, 0, sizeof(g_t34_dmm));
+        g_t34_dmm.scenario = 2U;
+        A7R3StitchedRing sring;
+        if (a7r3_liro_alloc_stitched_ring(&ctx34, A7R3_CRAW_HW_SLOT_26K_BYTES, 16U, &sring) != A7R3_OK ||
+            sring.is_contiguous || sring.num_extents != 3U || sring.total_frames != 16U ||
+            sring.total_bytes != (16U * A7R3_CRAW_HW_SLOT_26K_BYTES) ||
+            g_t34_dmm.open_handles != 3U) {
+            fprintf(stderr, "FAIL: Test 34.4 alloc_stitched_ring mismatch (exts=%u tf=%u open=%u)!\n",
+                    sring.num_extents, sring.total_frames, g_t34_dmm.open_handles);
+            free(backing34);
+            return 1;
+        }
+        /* Stamp every slot `[0..15]` cleanly through its resolved physical address */
+        for (uint32_t sl = 0U; sl < 16U; ++sl) {
+            uint32_t spa = 0U;
+            if (!a7r3_stitched_ring_slot_to_phys(&sring, sl, &spa)) {
+                fprintf(stderr, "FAIL: Test 34.4 slot_to_phys(%u) failed!\n", sl);
+                free(backing34);
+                return 1;
+            }
+            uint8_t *vp = (uint8_t *)mock_liro_phys_to_noncache(spa);
+            vp[0] = (uint8_t)(0xA0U + sl);
+            vp[A7R3_CRAW_HW_SLOT_26K_BYTES - 1U] = (uint8_t)(0x50U + sl);
+        }
+        uint32_t oob_pa = 0U;
+        if (a7r3_stitched_ring_slot_to_phys(&sring, 16U, &oob_pa)) {
+            fprintf(stderr, "FAIL: Test 34.4 slot_to_phys(16) should return false!\n");
+            free(backing34);
+            return 1;
+        }
+
+        /* Build & write two 8-frame batches crossing disjoint extent boundaries AND wrap-around! */
+        A7R3FsysDirectArea sg_areas[A7R3_MCMN_MAX_DIRECT_AREAS];
+        uint32_t sg_tot = 0U;
+        uint32_t n_areas = a7r3_build_stitched_adma2_areas(&sring, 0U, A7R3_CRAW_HW_SLOT_26K_BYTES,
+                                                           12U, 8U, sg_areas, &sg_tot);
+        /* Slots 12..15 coalesce across ext2 (`0x1C400000`) and slots 0..3 across ext0 (`0x18800000`). */
+        if (n_areas != 2U || sg_tot != (8U * A7R3_CRAW_HW_SLOT_26K_BYTES) ||
+            sg_areas[0].phys_addr != 0x1C400000UL ||
+            sg_areas[0].size != (4U * A7R3_CRAW_HW_SLOT_26K_BYTES) ||
+            sg_areas[1].phys_addr != 0x18800000UL ||
+            sg_areas[1].size != (4U * A7R3_CRAW_HW_SLOT_26K_BYTES)) {
+            fprintf(stderr, "FAIL: Test 34.4 stitched wrap areas mismatch (n=%u a0=0x%X/%u a1=0x%X/%u)!\n",
+                    n_areas, sg_areas[0].phys_addr, sg_areas[0].size,
+                    sg_areas[1].phys_addr, sg_areas[1].size);
+            free(backing34);
+            return 1;
+        }
+
+        void *st_hndl = NULL;
+        if (fsys34.fsys_open("C:/STITCH34.CRW", &st_hndl, A7R3_FSYS_OPEN_MODE_CREATE_RW) != 0 ||
+            !st_hndl) {
+            fprintf(stderr, "FAIL: Test 34.4 fsys_open STITCH34.CRW failed!\n");
+            free(backing34);
+            return 1;
+        }
+        int32_t exp8 = (int32_t)(8U * A7R3_CRAW_HW_SLOT_26K_BYTES);
+        if (a7r3_write_stitched_slots_adma2(&fsys34, st_hndl, &sring, 0U,
+                                            A7R3_CRAW_HW_SLOT_26K_BYTES, 4U, 8U) != exp8 ||
+            a7r3_write_stitched_slots_adma2(&fsys34, st_hndl, &sring, 0U,
+                                            A7R3_CRAW_HW_SLOT_26K_BYTES, 12U, 8U) != exp8) {
+            fprintf(stderr, "FAIL: Test 34.4 write_stitched_slots_adma2 failed!\n");
+            fsys34.fsys_close(st_hndl);
+            free(backing34);
+            return 1;
+        }
+        fsys34.fsys_close(st_hndl);
+
+        char p34_st[256];
+        snprintf(p34_st, sizeof(p34_st), "%s/STITCH34.CRW", tmp_dir);
+        FILE *fp_st = fopen(p34_st, "rb");
+        if (!fp_st) {
+            fprintf(stderr, "FAIL: Test 34.4 missing STITCH34.CRW!\n");
+            free(backing34);
+            return 1;
+        }
+        for (uint32_t idx = 0U; idx < 16U; ++idx) {
+            uint32_t exp_sl = (4U + idx) & 15U;
+            uint8_t b_head = 0U, b_tail = 0U;
+            if (fseek(fp_st, (long)(idx * A7R3_CRAW_HW_SLOT_26K_BYTES), SEEK_SET) != 0 ||
+                fread(&b_head, 1U, 1U, fp_st) != 1U ||
+                fseek(fp_st, (long)(((idx + 1U) * A7R3_CRAW_HW_SLOT_26K_BYTES) - 1U), SEEK_SET) != 0 ||
+                fread(&b_tail, 1U, 1U, fp_st) != 1U ||
+                b_head != (uint8_t)(0xA0U + exp_sl) || b_tail != (uint8_t)(0x50U + exp_sl)) {
+                fprintf(stderr, "FAIL: Test 34.4 stitched slot %u (exp %u) verify failed (0x%02X/0x%02X)!\n",
+                        idx, exp_sl, b_head, b_tail);
+                fclose(fp_st);
+                unlink(p34_st);
+                free(backing34);
+                return 1;
+            }
+        }
+        fclose(fp_st);
+        unlink(p34_st);
+
+        a7r3_liro_free_stitched_ring(&ctx34, &sring);
+        if (g_t34_dmm.open_handles != 0U || sring.num_extents != 0U) {
+            fprintf(stderr, "FAIL: Test 34.4 free_stitched_ring leaked handles (%u)!\n",
+                    g_t34_dmm.open_handles);
+            free(backing34);
+            return 1;
+        }
+
+        /* Partial stitch failure rollback MUST free partial extent(s) with 0 leaks! */
+        memset(&g_t34_dmm, 0, sizeof(g_t34_dmm));
+        g_t34_dmm.scenario = 3U;
+        if (a7r3_liro_alloc_stitched_ring(&ctx34, A7R3_CRAW_HW_SLOT_26K_BYTES, 16U, &sring) != A7R3_ERR_NO_MEM ||
+            g_t34_dmm.open_handles != 0U || g_t34_dmm.total_free_calls != 1U || sring.num_extents != 0U) {
+            fprintf(stderr, "FAIL: Test 34.4 partial-stitch rollback leaked (%u open, %u frees)!\n",
+                    g_t34_dmm.open_handles, g_t34_dmm.total_free_calls);
+            free(backing34);
+            return 1;
+        }
+
+        /* 34.5: Stage 2 multi-pool probe across all 27 DmmConfig candidates */
+        memset(&g_t34_dmm, 0, sizeof(g_t34_dmm));
+        g_t34_dmm.scenario = 4U;
+        A7R3Stage2DmmPoolProbe probes[A7R3_DMM_CANDIDATE_POOL_COUNT];
+        uint32_t usable34 = a7r3_liro_stage2_probe_dmm_pools(&ctx34, probes,
+                                                             A7R3_DMM_CANDIDATE_POOL_COUNT);
+        if (usable34 != 2U || g_t34_dmm.open_handles != 0U ||
+            probes[0].pool_id != A7R3_DMM_RAW_POOL_ID || probes[0].is_uc_valid != 0U ||
+            probes[0].alloc_err != 0 || probes[1].alloc_err != -3 ||
+            probes[6].pool_id != A7R3_DMM_RAW_POOL_100M_0 || probes[6].is_uc_valid != 1U ||
+            probes[24].pool_id != A7R3_DMM_RAW_POOL_32M_0 || probes[24].is_uc_valid != 1U) {
+            fprintf(stderr, "FAIL: Test 34.5 stage2_probe_dmm_pools failed (usable=%u open=%u)!\n",
+                    usable34, g_t34_dmm.open_handles);
+            free(backing34);
+            return 1;
+        }
+
+        free(backing34);
+    }
+    printf("  [PASS] Test 34: 27-pool DmmConfig fallback, :uc PA guard, 8f/4f ADMA2 & multi-pool stitching\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

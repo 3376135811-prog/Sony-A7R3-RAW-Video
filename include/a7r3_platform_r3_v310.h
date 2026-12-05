@@ -172,6 +172,39 @@ typedef struct A7R3HostSimCamAif {
 } A7R3HostSimCamAif;
 
 #define A7R3_MAX_FSYS_HANDLES 4U
+#define A7R3_MAX_RING_EXTENTS A7R3_MCMN_MAX_DIRECT_AREAS
+
+/* Non-blocking (`TMO_POL=0`) DmmConfig pool probe report entry */
+typedef struct A7R3Stage2DmmPoolProbe {
+    uint16_t pool_id;
+    uint16_t is_uc_valid;
+    int32_t  alloc_err;
+    uint32_t static_bytes;
+    uint32_t phys_addr;
+    uint32_t alloc_bytes;
+} A7R3Stage2DmmPoolProbe;
+
+/* Single contiguous `:uc` physical extent allocated for a stitched ring */
+typedef struct A7R3RingExtent {
+    uint32_t phys_addr;
+    uint32_t byte_size;
+    uint32_t first_slot;
+    uint32_t slot_count;
+    uint16_t pool_id;
+    uint16_t blk_handle;
+} A7R3RingExtent;
+
+/* Frame-aligned multi-block stitched ring descriptor (`num_extents <= 8`):
+ *   - `is_contiguous == true` (`num_extents == 1`): valid for autonomous `0xFFFF` `AifSubDma` 3D DMA.
+ *   - `num_extents > 1`: strictly for segmented / 8-area scatter-gather `ADMA2` consumer streaming! */
+typedef struct A7R3StitchedRing {
+    A7R3RingExtent extents[A7R3_MAX_RING_EXTENTS];
+    uint32_t       num_extents;
+    uint32_t       slot_bytes;
+    uint32_t       total_frames;
+    uint32_t       total_bytes;
+    bool           is_contiguous;
+} A7R3StitchedRing;
 
 typedef struct A7R3R3V310TargetCtx {
     /* Live runtime object pointer for `DFECore::CamAif` Port 5 (`0x641FDC3C` via GOT `0x6472E928`) */
@@ -229,6 +262,9 @@ _Static_assert(sizeof(A7R3CaveResidentHeader) == 64,
                "A7R3CaveResidentHeader must be 64 bytes so RingCtrl lands at +0x40");
 _Static_assert((offsetof(A7R3R3V310TargetCtx, active_dmm_blk) % 8U) == 0U,
                "active_dmm_blk must be 8-byte aligned for ARMv7 kernel DmmAlloc STM/STRD!");
+_Static_assert(_Alignof(A7R3Stage2DmmPoolProbe) >= 4, "A7R3Stage2DmmPoolProbe must be >=4B aligned");
+_Static_assert(_Alignof(A7R3RingExtent)         >= 4, "A7R3RingExtent must be >=4B aligned");
+_Static_assert(_Alignof(A7R3StitchedRing)       >= 4, "A7R3StitchedRing must be >=4B aligned");
 #endif
 
 extern const A7R3CaveResidentHeader g_a7r3_cave_header;
@@ -341,6 +377,49 @@ typedef struct A7R3Stage2DmmReport {
 A7R3Status a7r3_liro_stage2_dmm_loopback(A7R3R3V310TargetCtx *liro_ctx,
                                          uint32_t test_frames_26k,
                                          A7R3Stage2DmmReport *out_report);
+
+/* Returns true iff `[phys_addr, phys_addr + byte_size)` fits without 32-bit wrap inside
+ * verified `:uc` uncached DDR0 (`0x18800000..0x40000000`) or DDR1 (`0x80000000..0x90000000`). */
+bool a7r3_is_valid_uc_dma_pa(uint32_t phys_addr, uint32_t byte_size);
+
+/* Scans `blk->num_extents` (up to `A7R3_DMM_MAX_BLOCK_EXTENTS = 12`), coalesces physically
+ * adjacent `:uc` extents, aligns up to `align`, and outputs the largest run `>= min_bytes`. */
+bool a7r3_dmm_block_find_contig_uc_run(const A7R3LiroDmmBlock *blk,
+                                       uint32_t min_bytes,
+                                       uint32_t align,
+                                       uint32_t *out_pa,
+                                       uint32_t *out_bytes);
+
+/* Non-blocking (`TMO_POL=0`) Stage 2 diagnostic probe across all 27 verified `DmmConfig.bin`
+ * candidate `:uc` pools; immediately frees every successful handle (zero leaks!).
+ * Populates up to `max_probes` entries in `out_probes` and returns the count of usable `:uc` pools. */
+uint32_t a7r3_liro_stage2_probe_dmm_pools(A7R3R3V310TargetCtx *liro_ctx,
+                                          A7R3Stage2DmmPoolProbe *out_probes,
+                                          uint32_t max_probes);
+
+/* Frame-aligned multi-pool stitcher & 8-area scatter-gather ADMA2 consumer helpers */
+A7R3Status a7r3_liro_alloc_stitched_ring(A7R3R3V310TargetCtx *liro_ctx,
+                                         uint32_t slot_bytes,
+                                         uint32_t target_frames,
+                                         A7R3StitchedRing *out_ring);
+void a7r3_liro_free_stitched_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3StitchedRing *ring);
+bool a7r3_stitched_ring_slot_to_phys(const A7R3StitchedRing *ring,
+                                     uint32_t logical_slot,
+                                     uint32_t *out_pa);
+uint32_t a7r3_build_stitched_adma2_areas(const A7R3StitchedRing *ring,
+                                         uint32_t slot_off_bytes,
+                                         uint32_t disk_frame_bytes,
+                                         uint32_t start_seq,
+                                         uint32_t frame_cnt,
+                                         A7R3FsysDirectArea out_areas[A7R3_MCMN_MAX_DIRECT_AREAS],
+                                         uint32_t *out_total_bytes);
+int32_t a7r3_write_stitched_slots_adma2(const A7R3InfraFsysSymtab *fsys,
+                                        void *hndl,
+                                        const A7R3StitchedRing *ring,
+                                        uint32_t slot_off_bytes,
+                                        uint32_t disk_frame_bytes,
+                                        uint32_t start_seq,
+                                        uint32_t frame_cnt);
 
 /* Invalidates L1 + PL310 L2 on Consumer Cache Line 1 (+0x40..+0x7F) and reads `host_cmd` / `consumer_ack_st` */
 A7R3HostCmd  a7r3_liro_producer_poll_cmd(A7R3CrawRingCtrl *ctrl);

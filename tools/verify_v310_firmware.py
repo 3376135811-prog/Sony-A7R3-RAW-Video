@@ -632,6 +632,73 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
             "Fsys_Open 0x0E ('w+') trunc, pf2_sync FreeAllCaches, FSYS_FREE_SPACE 40B, Fsys_Seek strd & 8-area ADMA2 verified!"
         )
 
+        # 4. Read-only `firmware.tar -> 0800_appli/setting/DmmConfig.bin` (27 tiered `:uc` pools)
+        with tarfile.open(fw_tar, "r") as tf:
+            dmm_cfg = tf.extractfile("0800_appli/setting/DmmConfig.bin").read()
+        pid_to_rec: dict[int, int] = {}
+        pos = 0x100E0
+        while pos + 16 <= len(dmm_cfg):
+            w0, w1, w2, w3 = struct.unpack_from("<4I", dmm_cfg, pos)
+            if w0 == 0xFFFFFFFF and w2 == 0 and 0 < w1 < 0x10000 and 0 < w3 < 0x1000:
+                pid_to_rec[w1] = w3
+                pos += 16
+            else:
+                pos += 4
+
+        rec_to_sz: dict[int, int] = {}
+        pos = 0
+        while True:
+            idx = dmm_cfg.find(b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF", pos)
+            if idx < 0:
+                break
+            bstart = idx - 0x1C
+            if bstart >= 0 and bstart + 0x38 <= len(dmm_cfg):
+                w = struct.unpack_from("<14I", dmm_cfg, bstart)
+                if w[0] == 0 and w[7] == 0xFFFFFFFF and w[8] == 0xFFFFFFFF and 0 < w[3] < 0x40000000:
+                    rec_to_sz[w[2]] = w[3]
+            pos = idx + 8
+
+        expected_dmm_pools = [
+            (0x0321, 0x45C, 0x0F000000),
+            (0x02BC, 0x3D1, 0x0F000000),
+            (0x0342, 0x483, 0x0F000000),
+            (0x0336, 0x474, 0x0F000000),
+            (0x036E, 0x4B0, 0x0C800000),
+            (0x0372, 0x4B4, 0x09600000),
+            (0x0307, 0x430, 0x06400000),
+            (0x0308, 0x431, 0x06400000),
+            (0x0371, 0x4B3, 0x06400000),
+            (0x033B, 0x479, 0x05400000),
+            (0x033C, 0x47A, 0x05400000),
+            (0x01BF, 0x209, 0x05400000),
+            (0x0347, 0x489, 0x05400000),
+            (0x0121, 0x15F, 0x04800000),
+            (0x02BA, 0x3C8, 0x04800000),
+            (0x02BB, 0x3C9, 0x04800000),
+            (0x0160, 0x19E, 0x04000000),
+            (0x03A3, 0x4E9, 0x04000000),
+            (0x03A4, 0x4EA, 0x04000000),
+            (0x02BE, 0x3D3, 0x03000000),
+            (0x0311, 0x445, 0x03000000),
+            (0x0392, 0x4D4, 0x03000000),
+            (0x02F2, 0x411, 0x02800000),
+            (0x02F1, 0x410, 0x02800000),
+            (0x0386, 0x4C8, 0x02000000),
+            (0x02BF, 0x3D4, 0x02000000),
+            (0x0388, 0x4CA, 0x02000000),
+        ]
+        for pid, exp_rec, exp_sz in expected_dmm_pools:
+            assert pid in pid_to_rec and pid_to_rec[pid] == exp_rec, (
+                f"DmmConfig.bin pool {hex(pid)} rec mismatch: {pid_to_rec.get(pid)} != {hex(exp_rec)}"
+            )
+            assert rec_to_sz.get(exp_rec) == exp_sz, (
+                f"DmmConfig.bin rec {hex(exp_rec)} size mismatch: {rec_to_sz.get(exp_rec)} != {hex(exp_sz)}"
+            )
+        print(
+            f"  [PASS] DmmConfig.bin (firmware.tar): All {len(expected_dmm_pools)} tiered `:uc` "
+            "candidate pools (240 -> 32 MiB) & record sizes verified exact!"
+        )
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Read-only ILCE-7RM3 v3.10 firmware & artifact cross-verifier")
