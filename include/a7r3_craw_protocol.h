@@ -135,6 +135,7 @@ extern "C" {
 #define A7R3_AIF_SUBDMA_CH_STRIDE      0x080U
 #define A7R3_AIF_SUBDMA_OFF_CTRL       0x000U
 #define A7R3_AIF_SUBDMA_OFF_STATUS     0x004U
+#define A7R3_AIF_SUBDMA_OFF_FIFO_STAT  0x008U        /* bits [4:0] = pending FIFO entries (0x709186) */
 #define A7R3_AIF_SUBDMA_OFF_CUR_PA     0x010U
 #define A7R3_AIF_SUBDMA_OFF_START_PA   0x020U
 #define A7R3_AIF_SUBDMA_OFF_LINE_BYTES 0x024U
@@ -191,11 +192,14 @@ extern "C" {
 #define A7R3_VMA_CAMAIF_VTABLE         0x64691FD0UL  /* PA: 0x04691FD0 */
 #define A7R3_VMA_SUBDMA_VTABLE         0x64691ED0UL  /* PA: 0x04691ED0 (AifSubDma vtable) */
 #define A7R3_VMA_CAMRDC0_VTABLE        0x64692378UL  /* PA: 0x04692378 (CamRdc0 vtable)   */
-#define A7R3_VMA_CAMAIF_START          0x63CD0371UL  /* slot 0 (+0x00, 0x70A370): Enable IRQ & Start SubDMA+CamRdc */
-#define A7R3_VMA_CAMAIF_STOP_TRIG_MASK 0x63CD031FUL  /* slot 1 (+0x04, 0x70A31E): Stop trigger & Mask IRQ 0x0F     */
-#define A7R3_VMA_CAMAIF_STOP           0x63CD02AFUL  /* slot 2 (+0x08, 0x70A2AE): Abort & wait SubDMA+CamRdc idle  */
+#define A7R3_VMA_CAMAIF_START          0x63CD0371UL  /* slot 0 (+0x00, 0x70A370): Enable IRQ, clear latches, set [+0x14]=1 */
+#define A7R3_VMA_CAMAIF_STOP_TRIG_MASK 0x63CD031FUL  /* slot 1 (+0x04, 0x70A31E): Stop CamRdc0+SubDma (En=0, wait Run==0) & Mask IRQ */
+#define A7R3_VMA_CAMAIF_KICK_EN        0x63CD02AFUL  /* slot 2 (+0x08, 0x70A2AE): If [+0x14]!=0, SubDma::StartCh (sets En=1 @ 0x1CEB24) */
+#define A7R3_VMA_CAMAIF_STOP           A7R3_VMA_CAMAIF_KICK_EN /* legacy vtable slot 2 alias (preflight word[2]) */
 #define A7R3_VMA_CAMAIF_NOP_SLOT3      0x63CCF015UL  /* slot 3 (+0x0C, 0x709014): `bx lr` no-op                    */
 #define A7R3_VMA_CAMAIF_PREPARE_CTX    0x637966E5UL  /* slot 4 (+0x10, 0x1D06E4): 2-arg Prepare(this, mode_ctx)    */
+#define A7R3_VMA_CAMAIF_IS_ENABLED     0x63CD02CBUL  /* slot 5 (+0x14, 0x70A2CA): Returns 1 if SubDma CTRL[0] (En) != 0 */
+#define A7R3_VMA_CAMAIF_IS_RUNNING     0x63CD02E9UL  /* slot 6 (+0x18, 0x70A2E8): Returns 1 if SubDma STATUS[31] (Run) != 0 */
 #define A7R3_VMA_DFECAMAIF_SETUP       0x6379678DUL  /* 0x1D078C: Full 3-arg DfeCamAif::Setup(this, ctx, ring_cfg) */
 #define A7R3_VMA_DFECORE_LOOKUP_MODEROW 0x63CCED7BUL /* 0x708D7A: `ldr r0,[r0,#4]; bx lr` on `dfe+0x10`            */
 #define A7R3_VMA_CAMAIF_LOOKUP_DESC    0x63CD03F3UL  /* 0x70A3F2: LookupPortDesc(camaif, mode_row) -> [desc+6/+8]  */

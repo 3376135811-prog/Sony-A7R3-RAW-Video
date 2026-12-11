@@ -78,14 +78,20 @@ typedef void     (*a7r3_aif_subdma_set_thresh_fn)(void *subdma_this,
                                                   uint32_t thresh_a,
                                                   uint32_t thresh_b);
 
-/* Verified DFECore::CamAif vtable methods (0x63CD0371 Start, 0x63CD031F StopTrig, 0x63CD02AF Stop) */
+/* Verified DFECore::CamAif vtable methods:
+ *   +0x00 (0x63CD0371 Start), +0x04 (0x63CD031F Stop+Wait+MaskIrq), +0x08 (0x63CD02AF KickEn),
+ *   +0x14 (0x63CD02CB IsEnabled -> CTRL[0]), +0x18 (0x63CD02E9 IsRunning -> STATUS[31]) */
 typedef void     (*a7r3_camaif_method_void_fn)(void *camaif_this);
+typedef uint32_t (*a7r3_camaif_query_u32_fn)(void *camaif_this);
 typedef const uint16_t *(*a7r3_camaif_lookup_desc_fn)(void *camaif_this, const void *mode_row);
 
 /* Verified WriteLpcm0 (`0x63606289(1) -> 0x641A3514`, `0x63C01B0B`) & optional host overrides */
 typedef void    *(*a7r3_lpcm_get_mgr_fn)(uint32_t lpcm_ch_id);
 typedef int32_t  (*a7r3_lpcm_query_status_fn)(void *lpcm_mgr, void *out_info104);
 typedef bool     (*a7r3_query_sensor_geom_fn)(uint16_t *out_sensor_w, uint16_t *out_sensor_h);
+typedef bool     (*a7r3_query_sensor_desc_fn)(uint16_t *out_sensor_w,
+                                              uint16_t *out_sensor_h,
+                                              uint32_t *out_port5_desc_vma);
 typedef bool     (*a7r3_query_lpcm_ring_fn)(uint32_t *out_ring_pa,
                                             uint32_t *out_ring_bytes,
                                             uint32_t *out_wp_off);
@@ -151,10 +157,15 @@ typedef struct A7R3LiroKernelSymtab {
     a7r3_camaif_method_void_fn      camaif_start;
     a7r3_camaif_method_void_fn      camaif_stop_trig;
     a7r3_camaif_method_void_fn      camaif_stop;
+    /* Hardware quiescence witnesses (default-bound on ARMv7 hardware to 0x63CD02CB / 0x63CD02E9;
+     * fail-closed if NULL when verifying DMA stop/release!) */
+    a7r3_camaif_query_u32_fn        camaif_is_enabled;
+    a7r3_camaif_query_u32_fn        camaif_is_running;
     a7r3_dfecore_irq_ctl_fn         trig_irq_en;
     a7r3_dfecore_irq_ctl_fn         trig_irq_mask;
-    /* Optional live `DFECore` sensor geometry & `WriteLpcm0` hooks (`NULL`-safe) */
+    /* Optional live `DFECore` sensor geometry/descriptor & `WriteLpcm0` hooks (`NULL`-safe) */
     a7r3_query_sensor_geom_fn       query_sensor_geom;
+    a7r3_query_sensor_desc_fn       query_sensor_desc;
     a7r3_query_lpcm_ring_fn         query_lpcm_ring;
     /* Optional read-only MMIO sampler for `SPY_ONLY` host HIL tests (`NULL`-safe) */
     a7r3_spy_read_mmio32_fn         spy_read_mmio32;
@@ -223,6 +234,7 @@ typedef struct A7R3R3V310TargetCtx {
     uint32_t              active_raw_bytes;
     uint32_t              last_hw_slot;
     uint32_t              stop_settled_cur_pa;
+    bool                  dma_armed;
     bool                  stop_cur_valid;
     bool                  dma_quarantined;
     bool                  start_cmd_latched;
@@ -305,6 +317,15 @@ uint32_t a7r3_calc_hw_ring_delta(uint32_t cur_pa,
 A7R3CrawPresetId a7r3_adapt_preset_to_sensor_geom(A7R3CrawPresetId requested,
                                                   uint16_t live_sw,
                                                   uint16_t live_sh);
+
+/* Descriptor-aware preset adapter: first adapts `(live_sw, live_sh)` geometry, then enforces
+ * PAL (`0x63E0569C` -> `25.00p`) vs NTSC (`0x63E02DDC` -> `23.98p`/`59.94p`) consistency across
+ * direct requests AND geometry fallbacks (e.g., 3.7K or 59.94p requested under PAL `0x18`!).
+ * Rejects contradictory known descriptor+geometry pairs with `A7R3_PRESET_COUNT`. */
+A7R3CrawPresetId a7r3_adapt_preset_to_sensor_desc(A7R3CrawPresetId requested,
+                                                  uint16_t live_sw,
+                                                  uint16_t live_sh,
+                                                  uint32_t port5_desc_vma);
 
 /* Validates that `vma` is aligned to `align_bytes` and `[vma .. vma + min_bytes)` lies strictly
  * inside `av-cam.bin`'s mapped image (`[0x635C6000 .. 0x647EB100)`), preventing Kernel Data Aborts

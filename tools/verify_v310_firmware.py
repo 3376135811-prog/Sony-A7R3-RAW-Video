@@ -401,9 +401,17 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
     assert bss_tail + bss_tail_sz <= 0x647EC000, f"ORIL bss_tail {hex(bss_tail)} overlaps cave 0x647EC000!"
     assert memrsv_limit == 0x648C5FFC, f"ORIL memrsv_limit mismatch: {hex(memrsv_limit)}"
 
-    # Verify DFECore::CamAif vtable @ 0x64691FD0 (5 slots checked by `a7r3_check_v310_preflight_words`)
-    vtbl = read_u32(0x64691FD0, 5)
-    expected_vtbl = (0x63CD0371, 0x63CD031F, 0x63CD02AF, 0x63CCF015, 0x637966E5)
+    # Verify DFECore::CamAif vtable @ 0x64691FD0 (slots 0..6 including IsEnabled & IsRunning)
+    vtbl = read_u32(0x64691FD0, 7)
+    expected_vtbl = (
+        0x63CD0371,  # +0x00 Start (IRQ enable + set [+0x14]=1)
+        0x63CD031F,  # +0x04 Stop (CamRdc0 stop + SubDma En=0/wait Run==0 + mask IRQ)
+        0x63CD02AF,  # +0x08 KickEn (if [+0x14]!=0, SubDma::StartCh En=1)
+        0x63CCF015,  # +0x0C nop
+        0x637966E5,  # +0x10 PrepareCtx
+        0x63CD02CB,  # +0x14 IsEnabled (SubDma CTRL[0])
+        0x63CD02E9,  # +0x18 IsRunning (SubDma STATUS[31])
+    )
     assert vtbl == expected_vtbl, f"CamAif vtable mismatch: {[hex(x) for x in vtbl]}"
 
     # Verify GOT static singletons (DFECore, Port 5 DfeCamAif, Port 5 AifSubDma, CamRdc0)
@@ -412,8 +420,11 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
     assert read_u32(0x6472D1FC)[0] == 0x641FDD20, "Port 5 AifSubDma GOT mismatch"
     assert read_u32(0x6472F11C)[0] == 0x641FDC90, "CamRdc0 GOT mismatch"
 
-    # Verify AifSubDma & CamRdc0 vtables used by SPY_ONLY read-only telemetry
-    assert read_u32(0x64691ED0)[0] == 0x63CCF05D, "AifSubDma vtable mismatch"
+    # Verify AifSubDma & CamRdc0 vtables used by SPY_ONLY read-only telemetry & quiescence witness
+    subdma_vtbl = read_u32(0x64691ED0, 7)
+    assert subdma_vtbl[0] == 0x63CCF05D, "AifSubDma vtable Start slot mismatch"
+    assert subdma_vtbl[5] == 0x63CCF0C5, "AifSubDma vtable IsEnabled (+0x14) mismatch"
+    assert subdma_vtbl[6] == 0x63CCF16F, "AifSubDma vtable IsRunning (+0x18) mismatch"
     assert read_u32(0x64692378 + 40)[0] == 0x6379B5E5, "CamRdc0 vtable Setup slot 10 mismatch"
 
     # Verify CamRdc0 silicon companding literal pool @ 0x6379B79C (`[mmio + 0xA8720..0xA872C]`)

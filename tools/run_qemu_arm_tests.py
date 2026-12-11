@@ -114,6 +114,7 @@ def build_source_tarball(repo_root: Path, dest_tar: Path) -> Path:
         Path("src"),
         Path("tests/stage2_shm_loopback.c"),
         Path("tests/offline_tab7_host.c"),
+        Path("tests/hil_camera_bench.c"),
     ]
     with tarfile.open(tmp_tar, "w", format=tarfile.USTAR_FORMAT) as tf:
         for rel in rel_paths:
@@ -143,9 +144,14 @@ def build_guest_command(alpine_ver: str) -> str:
         "apk add --no-cache gcc musl-dev",
         "cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I/mnt/include /mnt/tests/stage2_shm_loopback.c -o /tmp/stage2_shm_loopback",
         "/tmp/stage2_shm_loopback",
-        "cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC -shared -I/mnt/include /mnt/src/a7r3_craw_recorder.c /mnt/src/a7r3_platform_r3_v310.c /mnt/src/a7r3_tab7_addon.c -o /tmp/liba7r3_tab7_host.so -lm",
+        "cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC -I/mnt/include -c /mnt/src/a7r3_craw_recorder.c -o /tmp/rec.o",
+        "cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC -I/mnt/include -c /mnt/src/a7r3_platform_r3_v310.c -o /tmp/plat.o",
+        "cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC -I/mnt/include -c /mnt/src/a7r3_tab7_addon.c -o /tmp/tab7.o",
+        "cc -shared -pthread /tmp/rec.o /tmp/plat.o /tmp/tab7.o -o /tmp/liba7r3_tab7_host.so -lm",
         "cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I/mnt/include /mnt/tests/offline_tab7_host.c -o /tmp/offline_tab7_host -ldl",
         "/tmp/offline_tab7_host /tmp/liba7r3_tab7_host.so",
+        "cc -std=c11 -O0 -Wall -Wextra -Werror -pthread -I/mnt/include /mnt/tests/hil_camera_bench.c /tmp/rec.o /tmp/plat.o /tmp/tab7.o -o /tmp/hil_camera_bench -lm",
+        "/tmp/hil_camera_bench --arm-regression --out-dir /tmp/arm_hil",
     ]
     joined = "; ".join(steps)
     return (
@@ -266,8 +272,8 @@ def main() -> int:
     parser.add_argument(
         "--timeout",
         type=int,
-        default=300,
-        help="Overall VM boot, compile, and test timeout in seconds (default: 300).",
+        default=420,
+        help="Overall VM boot, compile, and test timeout in seconds (default: 420).",
     )
     args = parser.parse_args()
 

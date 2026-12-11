@@ -297,13 +297,40 @@ def evaluate_stage3_fuses(snap: dict) -> dict:
 
     if (hdr["sample_flags"] & (1 << 4)) != 0:
         geom = (dl["sensor_w"], dl["sensor_h"])
-        if geom not in VALID_SENSOR_GEOMS or dl["recommended_preset_id"] >= 6:
+        rec_p = dl["recommended_preset_id"]
+        desc_vma = dl["port5_desc_vma"]
+        geom_presets = {
+            (2656, 1542): {0, 1, 2},
+            (2656, 1022): {5},
+            (4032, 2277): {3, 4},
+        }
+        desc_rules = {
+            0x63E02DDC: ((2656, 1542), {0, 2}, "FUSE_PAL_NTSC_PRESET_MISMATCH"),
+            0x63E0569C: ((2656, 1542), {1}, "FUSE_PAL_NTSC_PRESET_MISMATCH"),
+            0x63E07C78: ((2656, 1022), {5}, "FUSE_DESC_PRESET_MISMATCH"),
+            0x63E0C518: ((4032, 2277), {3, 4}, "FUSE_DESC_PRESET_MISMATCH"),
+        }
+        if geom not in VALID_SENSOR_GEOMS or rec_p >= 6:
             fuses.append(
-                f"FUSE_UNSUPPORTED_SENSOR_GEOM: {geom[0]}x{geom[1]} preset={dl['recommended_preset_id']}"
+                f"FUSE_UNSUPPORTED_SENSOR_GEOM: {geom[0]}x{geom[1]} preset={rec_p}"
             )
         elif dl["hw_slot_bytes"] != VALID_SENSOR_GEOMS[geom]:
             fuses.append(
                 f"FUSE_HW_SLOT_MISMATCH: got={dl['hw_slot_bytes']} expected={VALID_SENSOR_GEOMS[geom]}"
+            )
+        elif rec_p not in geom_presets[geom]:
+            fuses.append(
+                f"FUSE_GEOM_PRESET_MISMATCH: {geom[0]}x{geom[1]} preset={rec_p}"
+            )
+        elif desc_vma in desc_rules:
+            exp_geom, allowed_presets, fuse_code = desc_rules[desc_vma]
+            if geom != exp_geom or rec_p not in allowed_presets:
+                fuses.append(
+                    f"{fuse_code}: desc=0x{desc_vma:08X} ({dl['port5_desc_mode']}) geom={geom[0]}x{geom[1]} preset={rec_p}"
+                )
+        elif desc_vma != 0:
+            warnings.append(
+                f"WARN_UNKNOWN_PORT5_DESC: desc=0x{desc_vma:08X} geom={geom[0]}x{geom[1]} preset={rec_p}"
             )
 
     if dl["lpcm_valid"]:
@@ -533,7 +560,34 @@ def run_self_test() -> int:
     ev_pf = evaluate_stage3_fuses(bad_pf)
     assert ev_pf["verdict"] == "FUSE_ABORT" and any("FUSE_PREFLIGHT_FAIL" in f for f in ev_pf["fuses"])
 
-    print("[SPY Snapshot Inspector] ALL 7 SELF-TEST CASES PASSED!")
+    # 7. PAL descriptor (0x63E0569C) paired with NTSC preset 0 -> FUSE_ABORT
+    bad_pal = parse_snapshot(
+        _build_synthetic_snapshot(port5_desc_vma=0x63E0569C, rec_preset=0)
+    )
+    ev_bpal = evaluate_stage3_fuses(bad_pal)
+    assert ev_bpal["verdict"] == "FUSE_ABORT" and any(
+        "FUSE_PAL_NTSC_PRESET_MISMATCH" in f for f in ev_bpal["fuses"]
+    )
+
+    # 8. NTSC descriptor (0x63E02DDC) paired with PAL preset 1 -> FUSE_ABORT
+    bad_ntsc = parse_snapshot(
+        _build_synthetic_snapshot(port5_desc_vma=0x63E02DDC, rec_preset=1)
+    )
+    ev_bntsc = evaluate_stage3_fuses(bad_ntsc)
+    assert ev_bntsc["verdict"] == "FUSE_ABORT" and any(
+        "FUSE_PAL_NTSC_PRESET_MISMATCH" in f for f in ev_bntsc["fuses"]
+    )
+
+    # 9. Unknown non-zero port5_desc_vma with valid 2656x1542 -> PASS + WARN_UNKNOWN_PORT5_DESC
+    unk_desc = parse_snapshot(
+        _build_synthetic_snapshot(port5_desc_vma=0x63E09998, rec_preset=0)
+    )
+    ev_unk = evaluate_stage3_fuses(unk_desc)
+    assert ev_unk["verdict"] == "PASS" and any(
+        "WARN_UNKNOWN_PORT5_DESC" in w for w in ev_unk["warnings"]
+    )
+
+    print("[SPY Snapshot Inspector] ALL 10 SELF-TEST CASES PASSED!")
     return 0
 
 

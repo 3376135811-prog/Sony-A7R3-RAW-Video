@@ -707,8 +707,11 @@ typedef struct MockLiroKernelState {
     volatile uint32_t    live_cur_pa;
     bool                 camaif_started;
     bool                 inject_runaway_dma_after_stop;
+    bool                 inject_channel_still_enabled;
+    bool                 inject_channel_still_running;
     uint16_t             mock_live_sw;
     uint16_t             mock_live_sh;
+    uint32_t             mock_live_desc_vma;
     uint32_t             mock_lpcm_pa;
     uint32_t             mock_lpcm_bytes;
     uint32_t             mock_lpcm_wp;
@@ -868,6 +871,16 @@ static void mock_liro_camaif_stop(void *camaif_this) {
     g_mock_liro.camaif_started = false;
 }
 
+static uint32_t mock_liro_camaif_is_enabled(void *camaif_this) {
+    (void)camaif_this;
+    return (g_mock_liro.camaif_started || g_mock_liro.inject_channel_still_enabled) ? 1U : 0U;
+}
+
+static uint32_t mock_liro_camaif_is_running(void *camaif_this) {
+    (void)camaif_this;
+    return (g_mock_liro.camaif_started || g_mock_liro.inject_channel_still_running) ? 1U : 0U;
+}
+
 static void mock_liro_trig_en(uint32_t irq)   { g_mock_liro.trig_en_mask |=  (1UL << irq); }
 static void mock_liro_trig_mask(uint32_t irq) { g_mock_liro.trig_en_mask &= ~(1UL << irq); }
 
@@ -877,6 +890,19 @@ static bool mock_liro_query_sensor_geom(uint16_t *out_sw, uint16_t *out_sh) {
     }
     *out_sw = g_mock_liro.mock_live_sw;
     *out_sh = g_mock_liro.mock_live_sh;
+    return true;
+}
+
+static bool mock_liro_query_sensor_desc(uint16_t *out_sw, uint16_t *out_sh,
+                                        uint32_t *out_desc_vma) {
+    if (g_mock_liro.mock_live_sw == 0U || g_mock_liro.mock_live_sh == 0U) {
+        return false;
+    }
+    *out_sw = g_mock_liro.mock_live_sw;
+    *out_sh = g_mock_liro.mock_live_sh;
+    if (out_desc_vma) {
+        *out_desc_vma = g_mock_liro.mock_live_desc_vma;
+    }
     return true;
 }
 
@@ -1260,6 +1286,9 @@ static void *t35_seqlock_writer_thread(void *arg) {
     }
     return NULL;
 }
+
+static int run_test_36_fail_closed_dma(void);
+static int run_test_37_pal_ntsc_desc_matrix(const char *tmp_dir);
 
 static int run_self_tests(const char *tmp_dir) {
     printf("[HIL Self-Test] Running automated C11 in-camera recorder verification...\n");
@@ -1692,6 +1721,8 @@ static int run_self_tests(const char *tmp_dir) {
         .camaif_start        = mock_liro_camaif_start,
         .camaif_stop_trig    = mock_liro_camaif_stop_trig,
         .camaif_stop         = mock_liro_camaif_stop,
+        .camaif_is_enabled   = mock_liro_camaif_is_enabled,
+        .camaif_is_running   = mock_liro_camaif_is_running,
         .trig_irq_en         = mock_liro_trig_en,
         .trig_irq_mask       = mock_liro_trig_mask
     };
@@ -2996,12 +3027,34 @@ static int run_self_tests(const char *tmp_dir) {
             nanosleep(&ts, NULL);
         }
 
-        /* Inject runaway-DMA `QUARANTINED` state on `LIRO` while `addon21.clip_open == true`! */
-        __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_QUARANTINED, __ATOMIC_RELEASE);
+        /* Trigger a REAL producer stop fault (`STATUS[31]` Run stays 1 after CamAif::Stop!)
+         * while `addon21.clip_open == true`: producer enters `STOPPING` with `dma_quarantined=true`,
+         * consumer thread finishes salvaging all 8 frames and clears busy, and the next producer
+         * tick publishes `QUARANTINED` with 0 `DmmFree` calls! */
+        uint32_t frees_before21 = g_mock_liro.free_calls;
+        g_mock_liro.inject_channel_still_running = true;
+        (void)a7r3_tab7_on_movie_rec_button(&addon21, NULL);
+        a7r3_liro_producer_tick(&ctx21, &g_a7r3_shared_ring_ctrl);
+        if (!ctx21.dma_quarantined ||
+            __atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_STOPPING ||
+            g_mock_liro.free_calls != frees_before21) {
+            fprintf(stderr, "FAIL: Test 21.2 producer fault did not quarantine into STOPPING!\n");
+            return 1;
+        }
+        /* Wait for background consumer thread to salvage & close clip, then tick producer -> QUARANTINED */
+        for (int wait_it = 0; wait_it < 200; ++wait_it) {
+            if (!a7r3_liro_producer_is_consumer_busy(&g_a7r3_shared_ring_ctrl)) {
+                break;
+            }
+            struct timespec ts = { 0, 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        a7r3_liro_producer_tick(&ctx21, &g_a7r3_shared_ring_ctrl);
         if (a7r3_tab7_addon_stop_and_join(&addon21) != A7R3_OK || addon21.clip_open) {
             fprintf(stderr, "FAIL: Test 21.2 stop_and_join after QUARANTINED failed!\n");
             return 1;
         }
+        a7r3_liro_producer_tick(&ctx21, &g_a7r3_shared_ring_ctrl);
 
         char c22[256];
         snprintf(c22, sizeof(c22), "%s/MOV00022.CRW", tmp_dir);
@@ -3014,11 +3067,16 @@ static int run_self_tests(const char *tmp_dir) {
         }
         unlink(c22);
         snprintf(c22, sizeof(c22), "%s/MOV00022.WAV", tmp_dir); unlink(c22);
-        if (h22.total_frames != 8U) {
-            fprintf(stderr, "FAIL: Test 21.2 QUARANTINED emergency salvage lost frames (tf=%u)!\n", h22.total_frames);
+        if (h22.total_frames != 8U ||
+            __atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_QUARANTINED ||
+            !ctx21.dmm_allocated || g_mock_liro.free_calls != frees_before21) {
+            fprintf(stderr, "FAIL: Test 21.2 QUARANTINED salvage/lease check failed (tf=%u st=%u alloc=%d frees=%u)!\n",
+                    h22.total_frames, g_a7r3_shared_ring_ctrl.state,
+                    (int)ctx21.dmm_allocated, g_mock_liro.free_calls - frees_before21);
             return 1;
         }
         /* Clean up simulated DMM buffer manually since `QUARANTINED` intentionally retains lease */
+        g_mock_liro.inject_channel_still_running = false;
         ctx21.dma_quarantined = false;
         __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_RUNNING, __ATOMIC_RELEASE);
         a7r3_liro_producer_stop_dma(&ctx21, &g_a7r3_shared_ring_ctrl);
@@ -3026,7 +3084,7 @@ static int run_self_tests(const char *tmp_dir) {
         free(lpcm21);
         free(g_mock_liro.pool_backing);
     }
-    printf("  [PASS] Test 21: Zero-deadlock QUARANTINED pthread salvage + prctl-proof /proc/self/cmdline check\n");
+    printf("  [PASS] Test 21: Producer-fault QUARANTINED pthread salvage + prctl-proof /proc/self/cmdline check\n");
 
     /* --- Test 22: 5-Pass Nitpick Audit (Zero 60Hz DmmAlloc Retry Storm + <16ms Double-Tap + S&Q Audio-Off) --- */
     {
@@ -4616,6 +4674,8 @@ static int run_self_tests(const char *tmp_dir) {
             .camaif_start        = mock_liro_camaif_start,
             .camaif_stop_trig    = mock_liro_camaif_stop_trig,
             .camaif_stop         = mock_liro_camaif_stop,
+            .camaif_is_enabled   = mock_liro_camaif_is_enabled,
+            .camaif_is_running   = mock_liro_camaif_is_running,
             .trig_irq_en         = mock_liro_trig_en,
             .trig_irq_mask       = mock_liro_trig_mask
         };
@@ -5155,102 +5215,15 @@ static int run_self_tests(const char *tmp_dir) {
     }
     printf("  [PASS] Test 35: SPY_ONLY read-only telemetry, MMIO whitelist, edge DMM probe & page seqlock\n");
 
-    /* --- Test 36: Strict Fail-Closed DMA Stop/Release on CurAddr Readback Failure --- */
-    {
-        const uint32_t kPool80M = 80U * 1024U * 1024U;
-        uint8_t *backing36 = (uint8_t *)calloc(1U, kPool80M);
-        if (!backing36) {
-            fprintf(stderr, "FAIL: Test 36 OOM\n");
-            return 1;
-        }
-        for (int sub = 0; sub < 4; ++sub) {
-            memset(&g_mock_liro, 0, sizeof(g_mock_liro));
-            g_mock_liro.pool_backing     = backing36;
-            g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR0_UC_PA_BASE;
-            g_mock_liro.pool_total_bytes = kPool80M;
-
-            A7R3HostSimSubDma sim_sd36  = { NULL, 0U, (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA };
-            A7R3HostSimCamAif sim_aif36 = {
-                (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_sd36, NULL
-            };
-            const A7R3LiroKernelSymtab syms36 = {
-                .dmm_alloc           = mock_liro_dmm_alloc,
-                .dmm_free            = mock_liro_dmm_free,
-                .phys_to_noncache    = mock_liro_phys_to_noncache,
-                .camrdc_setup        = mock_liro_camrdc_setup,
-                .build_transfer_ring = mock_liro_build_ring,
-                .subdma_set_window   = mock_liro_set_window,
-                .subdma_set_trig     = mock_liro_set_trig,
-                .subdma_set_thresh   = mock_liro_set_thresh,
-                .subdma_get_cur      = mock_liro_get_cur,
-                .camaif_start        = mock_liro_camaif_start,
-                .camaif_stop_trig    = mock_liro_camaif_stop_trig,
-                .camaif_stop         = mock_liro_camaif_stop,
-                .trig_irq_en         = mock_liro_trig_en,
-                .trig_irq_mask       = mock_liro_trig_mask
-            };
-
-            A7R3R3V310TargetCtx ctx36;
-            memset(&ctx36, 0, sizeof(ctx36));
-            if (a7r3_liro_producer_bind_symtab(&ctx36, &syms36) != A7R3_OK ||
-                a7r3_liro_producer_init(&ctx36, &sim_aif36) != A7R3_OK ||
-                a7r3_liro_producer_start(&ctx36, &g_a7r3_shared_ring_ctrl,
-                                         A7R3_PRESET_26K_16_9_24P, 16U) != A7R3_OK) {
-                fprintf(stderr, "FAIL: Test 36.%d start failed!\n", sub);
-                free(backing36);
-                return 1;
-            }
-            uint32_t frees_before = g_mock_liro.free_calls;
-            if (sub == 0) {
-                /* 36.0: stop_dma sees CurAddr == 0 (readback failure) -> quarantine & never DmmFree! */
-                __atomic_store_n(&g_mock_liro.live_cur_pa, 0U, __ATOMIC_RELEASE);
-                a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
-                if (!ctx36.dma_quarantined || ctx36.stop_cur_valid) {
-                    fprintf(stderr, "FAIL: Test 36.0 stop_dma did not quarantine on CurAddr==0!\n");
-                    free(backing36);
-                    return 1;
-                }
-                a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
-            } else if (sub == 1) {
-                /* 36.1: stop_dma sees NULL sub_dma -> quarantine & never DmmFree! */
-                sim_aif36.sub_dma = NULL;
-                a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
-                if (!ctx36.dma_quarantined || ctx36.stop_cur_valid) {
-                    fprintf(stderr, "FAIL: Test 36.1 stop_dma did not quarantine on NULL sub_dma!\n");
-                    free(backing36);
-                    return 1;
-                }
-                a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
-            } else if (sub == 2) {
-                /* 36.2: stop_dma settled ok, then release_ring fails to read CurAddr -> quarantine! */
-                a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
-                if (ctx36.dma_quarantined || !ctx36.stop_cur_valid) {
-                    fprintf(stderr, "FAIL: Test 36.2 normal stop_dma failed!\n");
-                    free(backing36);
-                    return 1;
-                }
-                __atomic_store_n(&g_mock_liro.live_cur_pa, 0U, __ATOMIC_RELEASE);
-                a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
-            } else {
-                /* 36.3: release_ring called directly WITHOUT stop_dma witness -> quarantine! */
-                a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
-            }
-
-            if (!ctx36.dma_quarantined || !ctx36.dmm_allocated ||
-                g_mock_liro.free_calls != frees_before ||
-                g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_QUARANTINED ||
-                g_a7r3_shared_ring_ctrl.last_hw_err != -70) {
-                fprintf(stderr, "FAIL: Test 36.%d failed Fail-Closed check (quar=%d alloc=%d frees=%u st=%u err=%d)!\n",
-                        sub, ctx36.dma_quarantined, ctx36.dmm_allocated,
-                        g_mock_liro.free_calls - frees_before,
-                        g_a7r3_shared_ring_ctrl.state, g_a7r3_shared_ring_ctrl.last_hw_err);
-                free(backing36);
-                return 1;
-            }
-        }
-        free(backing36);
+    /* --- Test 36: Strict Fail-Closed DMA Stop/Release, Hardware Quiescence, HAL & STANDBY_INACT --- */
+    if (run_test_36_fail_closed_dma() != 0) {
+        return 1;
     }
-    printf("  [PASS] Test 36: Strict Fail-Closed quarantine on CurAddr readback failure or missing stop witness\n");
+
+    /* --- Test 37: PAL (0x63E0569C) vs NTSC (0x63E02DDC) End-to-End Descriptor & Header Matrix --- */
+    if (run_test_37_pal_ntsc_desc_matrix(tmp_dir) != 0) {
+        return 1;
+    }
 
     /* Clean up temporary self-test clips */
     char pbuf[256];
@@ -5261,6 +5234,604 @@ static int run_self_tests(const char *tmp_dir) {
     }
     free(hw.lpcm_ring);
     printf("[HIL Self-Test] ALL C11 RECORDER TESTS PASSED!\n");
+    return 0;
+}
+
+static int run_test_36_fail_closed_dma(void) {
+    const uint32_t kPool80M = 80U * 1024U * 1024U;
+    uint8_t *backing36 = (uint8_t *)calloc(1U, kPool80M);
+    if (!backing36) {
+        fprintf(stderr, "FAIL: Test 36 OOM\n");
+        return 1;
+    }
+    const A7R3LiroKernelSymtab syms36 = {
+        .dmm_alloc           = mock_liro_dmm_alloc,
+        .dmm_free            = mock_liro_dmm_free,
+        .phys_to_noncache    = mock_liro_phys_to_noncache,
+        .camrdc_setup        = mock_liro_camrdc_setup,
+        .build_transfer_ring = mock_liro_build_ring,
+        .subdma_set_window   = mock_liro_set_window,
+        .subdma_set_trig     = mock_liro_set_trig,
+        .subdma_set_thresh   = mock_liro_set_thresh,
+        .subdma_get_cur      = mock_liro_get_cur,
+        .camaif_start        = mock_liro_camaif_start,
+        .camaif_stop_trig    = mock_liro_camaif_stop_trig,
+        .camaif_stop         = mock_liro_camaif_stop,
+        .camaif_is_enabled   = mock_liro_camaif_is_enabled,
+        .camaif_is_running   = mock_liro_camaif_is_running,
+        .trig_irq_en         = mock_liro_trig_en,
+        .trig_irq_mask       = mock_liro_trig_mask
+    };
+
+    /* Subcases 0..6: Negative Fail-Closed quarantine scenarios (all must preserve lease, 0 DmmFree,
+     * and finish in shared state A7R3_REC_QUARANTINED with last_hw_err == -70). */
+    for (int sub = 0; sub < 7; ++sub) {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        g_mock_liro.pool_backing     = backing36;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR0_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool80M;
+
+        A7R3HostSimSubDma sim_sd36  = { NULL, 0U, (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA };
+        A7R3HostSimCamAif sim_aif36 = {
+            (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_sd36, NULL
+        };
+        A7R3R3V310TargetCtx ctx36;
+        memset(&ctx36, 0, sizeof(ctx36));
+        if (a7r3_liro_producer_bind_symtab(&ctx36, &syms36) != A7R3_OK ||
+            a7r3_liro_producer_init(&ctx36, &sim_aif36) != A7R3_OK ||
+            a7r3_liro_producer_start(&ctx36, &g_a7r3_shared_ring_ctrl,
+                                     A7R3_PRESET_26K_16_9_24P, 16U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 36.%d start failed!\n", sub);
+            free(backing36);
+            return 1;
+        }
+        uint32_t frees_before = g_mock_liro.free_calls;
+        uint32_t saved_pa     = ctx36.active_ring_pa;
+        uint32_t saved_bytes  = ctx36.active_ring_bytes;
+        uint16_t saved_hndl   = ctx36.active_dmm_blk.blk_handle;
+
+        if (sub == 0) {
+            /* 36.0: stop_dma sees CurAddr == 0 (readback failure) -> quarantine & never DmmFree! */
+            __atomic_store_n(&g_mock_liro.live_cur_pa, 0U, __ATOMIC_RELEASE);
+            a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
+            if (!ctx36.dma_quarantined || ctx36.stop_cur_valid) {
+                fprintf(stderr, "FAIL: Test 36.0 stop_dma did not quarantine on CurAddr==0!\n");
+                free(backing36);
+                return 1;
+            }
+            a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+        } else if (sub == 1) {
+            /* 36.1: stop_dma sees NULL sub_dma -> quarantine & never DmmFree! */
+            sim_aif36.sub_dma = NULL;
+            a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
+            if (!ctx36.dma_quarantined || ctx36.stop_cur_valid) {
+                fprintf(stderr, "FAIL: Test 36.1 stop_dma did not quarantine on NULL sub_dma!\n");
+                free(backing36);
+                return 1;
+            }
+            a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+        } else if (sub == 2) {
+            /* 36.2: stop_dma settled ok, then release_ring fails to read CurAddr -> quarantine! */
+            a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
+            if (ctx36.dma_quarantined || !ctx36.stop_cur_valid) {
+                fprintf(stderr, "FAIL: Test 36.2 normal stop_dma failed!\n");
+                free(backing36);
+                return 1;
+            }
+            __atomic_store_n(&g_mock_liro.live_cur_pa, 0U, __ATOMIC_RELEASE);
+            a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+        } else if (sub == 3) {
+            /* 36.3: release_ring called directly WITHOUT stop_dma witness -> quarantine! */
+            a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+        } else if (sub == 4) {
+            /* 36.4: Non-zero constant in-ring CurAddr across all 3 reads, BUT hardware channel
+             *       is STILL enabled (`CTRL[0] == 1`) -> MUST quarantine & never DmmFree! */
+            g_mock_liro.inject_channel_still_enabled = true;
+            __atomic_store_n(&g_mock_liro.live_cur_pa, saved_pa + 4096U, __ATOMIC_RELEASE);
+            a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
+            if (!ctx36.dma_quarantined || ctx36.stop_cur_valid) {
+                fprintf(stderr, "FAIL: Test 36.4 constant in-ring CurAddr with En=1 was not quarantined!\n");
+                free(backing36);
+                return 1;
+            }
+            a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+        } else if (sub == 5) {
+            /* 36.5: stop_dma settled ok, then CurAddr shifts before release_ring -> quarantine! */
+            a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
+            if (ctx36.dma_quarantined || !ctx36.stop_cur_valid) {
+                fprintf(stderr, "FAIL: Test 36.5 normal stop_dma failed!\n");
+                free(backing36);
+                return 1;
+            }
+            __atomic_store_n(&g_mock_liro.live_cur_pa, saved_pa + 8192U, __ATOMIC_RELEASE);
+            a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+        } else {
+            /* 36.6: Persistent STANDBY_INACT while consumer is initially busy, after stop_dma
+             *       quarantine (`STATUS[31]` Run==1): MUST hold STOPPING while busy, then
+             *       transition to QUARANTINED once consumer clears busy! */
+            g_mock_liro.inject_channel_still_running = true;
+            __atomic_store_n(&g_a7r3_shared_ring_ctrl.consumer_ack_st, (uint32_t)A7R3_REC_RUNNING, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_STANDBY_INACT, __ATOMIC_RELEASE);
+            a7r3_liro_producer_tick(&ctx36, &g_a7r3_shared_ring_ctrl);
+            if (!ctx36.dma_quarantined ||
+                g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_STOPPING ||
+                g_mock_liro.free_calls != frees_before) {
+                fprintf(stderr, "FAIL: Test 36.6 tick 1 under busy STANDBY_INACT wrong state=%u!\n",
+                        g_a7r3_shared_ring_ctrl.state);
+                free(backing36);
+                return 1;
+            }
+            /* Consumer still busy on tick 2 -> remains STOPPING */
+            a7r3_liro_producer_tick(&ctx36, &g_a7r3_shared_ring_ctrl);
+            if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_STOPPING) {
+                fprintf(stderr, "FAIL: Test 36.6 tick 2 transitioned while consumer busy!\n");
+                free(backing36);
+                return 1;
+            }
+            /* Consumer finishes & clears busy while STANDBY_INACT remains asserted -> QUARANTINED! */
+            __atomic_store_n(&g_a7r3_shared_ring_ctrl.consumer_ack_st, (uint32_t)A7R3_REC_IDLE, __ATOMIC_RELEASE);
+            a7r3_liro_producer_tick(&ctx36, &g_a7r3_shared_ring_ctrl);
+        }
+
+        if (!ctx36.dma_quarantined || !ctx36.dmm_allocated ||
+            ctx36.active_ring_pa != saved_pa ||
+            ctx36.active_ring_bytes != saved_bytes ||
+            ctx36.active_dmm_blk.blk_handle != saved_hndl ||
+            g_mock_liro.free_calls != frees_before ||
+            g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_QUARANTINED ||
+            g_a7r3_shared_ring_ctrl.last_hw_err != -70) {
+            fprintf(stderr, "FAIL: Test 36.%d Fail-Closed check failed (quar=%d alloc=%d frees=%u st=%u err=%d)!\n",
+                    sub, ctx36.dma_quarantined, ctx36.dmm_allocated,
+                    g_mock_liro.free_calls - frees_before,
+                    g_a7r3_shared_ring_ctrl.state, g_a7r3_shared_ring_ctrl.last_hw_err);
+            free(backing36);
+            return 1;
+        }
+    }
+
+    /* 36.7: Generic HAL direct free_ring_uc bypass & duplicate alloc_ring_uc while active! */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        g_mock_liro.pool_backing     = backing36;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR0_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool80M;
+
+        A7R3HostSimSubDma sim_sd36  = { NULL, 0U, (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA };
+        A7R3HostSimCamAif sim_aif36 = {
+            (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_sd36, NULL
+        };
+        A7R3PlatformOps hal_ops;
+        A7R3R3V310TargetCtx ctx_hal;
+        memset(&ctx_hal, 0, sizeof(ctx_hal));
+        if (a7r3_r3v310_bind_platform(&hal_ops, &ctx_hal, &sim_aif36, NULL) != A7R3_OK ||
+            a7r3_liro_producer_bind_symtab(&ctx_hal, &syms36) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 36.7 bind_platform failed!\n");
+            free(backing36);
+            return 1;
+        }
+        void *va1 = NULL, *va2 = NULL;
+        uint32_t pa1 = hal_ops.alloc_ring_uc(hal_ops.user_ctx, A7R3_DMM_RAW_POOL_ID,
+                                             16U * 4096000U, 4096U, &va1);
+        if (pa1 == 0U || !va1 || !ctx_hal.dmm_allocated) {
+            fprintf(stderr, "FAIL: Test 36.7 initial HAL alloc failed!\n");
+            free(backing36);
+            return 1;
+        }
+        if (hal_ops.camaif_setup_ring(hal_ops.user_ctx, A7R3_DRIVEMODE_26K_NTSC,
+                                      pa1, 4096000U, 16U, A7R3_CAMAIF_OUTER_REPEAT_INF) != 0 ||
+            hal_ops.camaif_start(hal_ops.user_ctx) != 0) {
+            fprintf(stderr, "FAIL: Test 36.7 HAL setup/start failed!\n");
+            free(backing36);
+            return 1;
+        }
+        uint32_t frees_before = g_mock_liro.free_calls;
+        /* Duplicate HAL alloc while active MUST fail closed (return 0) and preserve existing lease! */
+        uint32_t pa2 = hal_ops.alloc_ring_uc(hal_ops.user_ctx, A7R3_DMM_RAW_POOL_ID,
+                                             16U * 4096000U, 4096U, &va2);
+        if (pa2 != 0U || !ctx_hal.dmm_allocated || ctx_hal.active_ring_pa != pa1 ||
+            g_mock_liro.free_calls != frees_before) {
+            fprintf(stderr, "FAIL: Test 36.7 duplicate HAL alloc freed or clobbered active lease!\n");
+            free(backing36);
+            return 1;
+        }
+        /* Direct HAL free_ring_uc WITHOUT stop witness MUST quarantine & NEVER call DmmFree! */
+        hal_ops.free_ring_uc(hal_ops.user_ctx, pa1, va1, 16U * 4096000U);
+        if (!ctx_hal.dma_quarantined || !ctx_hal.dmm_allocated ||
+            ctx_hal.active_ring_pa != pa1 || g_mock_liro.free_calls != frees_before) {
+            fprintf(stderr, "FAIL: Test 36.7 direct HAL free bypassed stop witness!\n");
+            free(backing36);
+            return 1;
+        }
+    }
+
+    /* 36.8: Clean happy path: stop_dma succeeds (En=0, Run=0, stable CurAddr), consumer idle ->
+     *       release_ring calls DmmFree EXACTLY ONCE and transitions ctrl->state -> ARMED! */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        g_mock_liro.pool_backing     = backing36;
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR0_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool80M;
+
+        A7R3HostSimSubDma sim_sd36  = { NULL, 0U, (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA };
+        A7R3HostSimCamAif sim_aif36 = {
+            (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_sd36, NULL
+        };
+        A7R3R3V310TargetCtx ctx_ok;
+        memset(&ctx_ok, 0, sizeof(ctx_ok));
+        if (a7r3_liro_producer_bind_symtab(&ctx_ok, &syms36) != A7R3_OK ||
+            a7r3_liro_producer_init(&ctx_ok, &sim_aif36) != A7R3_OK ||
+            a7r3_liro_producer_start(&ctx_ok, &g_a7r3_shared_ring_ctrl,
+                                     A7R3_PRESET_26K_16_9_24P, 16U) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 36.8 start failed!\n");
+            free(backing36);
+            return 1;
+        }
+        uint32_t frees_before = g_mock_liro.free_calls;
+        a7r3_liro_producer_stop_dma(&ctx_ok, &g_a7r3_shared_ring_ctrl);
+        if (ctx_ok.dma_quarantined || !ctx_ok.stop_cur_valid ||
+            g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_STOPPING ||
+            g_mock_liro.free_calls != frees_before) {
+            fprintf(stderr, "FAIL: Test 36.8 clean stop_dma failed!\n");
+            free(backing36);
+            return 1;
+        }
+        a7r3_liro_producer_release_ring(&ctx_ok, &g_a7r3_shared_ring_ctrl);
+        if (ctx_ok.dma_quarantined || ctx_ok.dmm_allocated || ctx_ok.dma_armed ||
+            g_mock_liro.free_calls != frees_before + 1U ||
+            g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_ARMED ||
+            g_a7r3_shared_ring_ctrl.ring_phys_base != 0U) {
+            fprintf(stderr, "FAIL: Test 36.8 clean release_ring failed (frees=%u st=%u)!\n",
+                    g_mock_liro.free_calls - frees_before, g_a7r3_shared_ring_ctrl.state);
+            free(backing36);
+            return 1;
+        }
+    }
+    free(backing36);
+    printf("  [PASS] Test 36: Strict Fail-Closed DMA quarantine (En/Run/CurAddr/HAL/STANDBY_INACT) & clean release\n");
+    return 0;
+}
+
+static int run_test_37_pal_ntsc_desc_matrix(const char *tmp_dir) {
+    /* 37.1: Pure descriptor adapter matrix on identical `2656x1542` sensor readout */
+    if (a7r3_adapt_preset_to_sensor_desc(A7R3_PRESET_26K_16_9_24P, 2656U, 1542U,
+                                         (uint32_t)A7R3_VMA_PORT5_DESC_26K_PAL) != A7R3_PRESET_26K_16_9_25P ||
+        a7r3_adapt_preset_to_sensor_desc(A7R3_PRESET_37K_SCOPE_24P, 2656U, 1542U,
+                                         (uint32_t)A7R3_VMA_PORT5_DESC_26K_PAL) != A7R3_PRESET_26K_16_9_25P ||
+        a7r3_adapt_preset_to_sensor_desc(A7R3_PRESET_26K_SCOPE_60P, 2656U, 1542U,
+                                         (uint32_t)A7R3_VMA_PORT5_DESC_26K_PAL) != A7R3_PRESET_26K_16_9_25P ||
+        a7r3_adapt_preset_to_sensor_desc(A7R3_PRESET_26K_16_9_25P, 2656U, 1542U,
+                                         (uint32_t)A7R3_VMA_PORT5_DESC_26K) != A7R3_PRESET_26K_16_9_24P ||
+        a7r3_adapt_preset_to_sensor_desc(A7R3_PRESET_37K_SCOPE_24P, 2656U, 1542U,
+                                         (uint32_t)A7R3_VMA_PORT5_DESC_26K) != A7R3_PRESET_26K_16_9_24P ||
+        a7r3_adapt_preset_to_sensor_desc(A7R3_PRESET_26K_SCOPE_60P, 2656U, 1542U,
+                                         (uint32_t)A7R3_VMA_PORT5_DESC_26K) != A7R3_PRESET_26K_SCOPE_60P ||
+        a7r3_adapt_preset_to_sensor_desc(A7R3_PRESET_37K_SCOPE_24P, 2656U, 1542U,
+                                         0x63E09998UL) != A7R3_PRESET_26K_16_9_24P ||
+        a7r3_adapt_preset_to_sensor_desc(A7R3_PRESET_26K_16_9_24P, 2656U, 1542U,
+                                         (uint32_t)A7R3_VMA_PORT5_DESC_4K_FULL) != (A7R3CrawPresetId)A7R3_PRESET_COUNT) {
+        fprintf(stderr, "FAIL: Test 37.1 a7r3_adapt_preset_to_sensor_desc matrix failed!\n");
+        return 1;
+    }
+
+    /* 37.2: End-to-end producer + SPY_ONLY + consumer `.CRW` header verification for
+     *       PAL (`0x63E0569C`), NTSC (`0x63E02DDC`), and unknown descriptor (`0x63E09998`)! */
+    const struct {
+        uint32_t         desc_vma;
+        A7R3CrawPresetId req_preset;
+        A7R3CrawPresetId exp_start_preset;
+        A7R3CrawPresetId exp_spy_rec;
+        uint32_t         exp_fps_num;
+        uint32_t         exp_fps_den;
+    } cases[] = {
+        { (uint32_t)A7R3_VMA_PORT5_DESC_26K_PAL, A7R3_PRESET_37K_SCOPE_24P,
+          A7R3_PRESET_26K_16_9_25P, A7R3_PRESET_26K_16_9_25P, 25000U, 1000U },
+        { (uint32_t)A7R3_VMA_PORT5_DESC_26K_PAL, A7R3_PRESET_26K_SCOPE_60P,
+          A7R3_PRESET_26K_16_9_25P, A7R3_PRESET_26K_16_9_25P, 25000U, 1000U },
+        { (uint32_t)A7R3_VMA_PORT5_DESC_26K, A7R3_PRESET_26K_16_9_25P,
+          A7R3_PRESET_26K_16_9_24P, A7R3_PRESET_26K_16_9_24P, 24000U, 1001U },
+        { (uint32_t)A7R3_VMA_PORT5_DESC_26K, A7R3_PRESET_26K_SCOPE_60P,
+          A7R3_PRESET_26K_SCOPE_60P, A7R3_PRESET_26K_16_9_24P, 60000U, 1001U },
+        { 0x63E09998UL, A7R3_PRESET_37K_SCOPE_24P,
+          A7R3_PRESET_26K_16_9_24P, A7R3_PRESET_26K_16_9_24P, 24000U, 1001U }
+    };
+
+    const uint32_t kPool80M = 80U * 1024U * 1024U;
+    uint8_t *backing37 = (uint8_t *)calloc(1U, kPool80M);
+    if (!backing37) {
+        fprintf(stderr, "FAIL: Test 37 OOM\n");
+        return 1;
+    }
+    const A7R3InfraFsysSymtab fsys37 = {
+        .fsys_open         = mock_fsys_open,
+        .fsys_write        = mock_fsys_write,
+        .fsys_seek         = mock_fsys_seek,
+        .fsys_flush        = mock_fsys_flush,
+        .fsys_close        = mock_fsys_close,
+        .set_direct_area   = mock_mcmn_set_direct,
+        .clear_direct_area = mock_mcmn_clear_direct,
+        .get_drive_letter  = mock_fsys_get_drive_letter,
+        .get_free_space    = mock_fsys_get_free_space,
+        .pf2_sync          = mock_pf2_sync
+    };
+    const A7R3LiroKernelSymtab syms37 = {
+        .dmm_alloc           = mock_liro_dmm_alloc,
+        .dmm_free            = mock_liro_dmm_free,
+        .phys_to_noncache    = mock_liro_phys_to_noncache,
+        .camrdc_setup        = mock_liro_camrdc_setup,
+        .build_transfer_ring = mock_liro_build_ring,
+        .subdma_set_window   = mock_liro_set_window,
+        .subdma_set_trig     = mock_liro_set_trig,
+        .subdma_set_thresh   = mock_liro_set_thresh,
+        .subdma_get_cur      = mock_liro_get_cur,
+        .camaif_start        = mock_liro_camaif_start,
+        .camaif_stop_trig    = mock_liro_camaif_stop_trig,
+        .camaif_stop         = mock_liro_camaif_stop,
+        .camaif_is_enabled   = mock_liro_camaif_is_enabled,
+        .camaif_is_running   = mock_liro_camaif_is_running,
+        .trig_irq_en         = mock_liro_trig_en,
+        .trig_irq_mask       = mock_liro_trig_mask,
+        .query_sensor_desc   = mock_liro_query_sensor_desc
+    };
+
+    for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        g_mock_liro.pool_backing       = backing37;
+        g_mock_liro.pool_base_pa       = (uint32_t)A7R3_DDR0_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes   = kPool80M;
+        g_mock_liro.mock_live_sw       = 2656U;
+        g_mock_liro.mock_live_sh       = 1542U;
+        g_mock_liro.mock_live_desc_vma = cases[ci].desc_vma;
+        g_mock_fsys.ddr1_base_pa       = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size          = kPool80M;
+        g_mock_fsys.ddr1_backing       = backing37;
+
+        A7R3HostSimSubDma sim_sd37  = { NULL, 0U, (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA };
+        A7R3HostSimCamAif sim_aif37 = {
+            (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_sd37, NULL
+        };
+        A7R3R3V310TargetCtx ctx37;
+        memset(&ctx37, 0, sizeof(ctx37));
+        if (a7r3_liro_producer_bind_symtab(&ctx37, &syms37) != A7R3_OK ||
+            a7r3_liro_producer_init(&ctx37, &sim_aif37) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 37.%zu init failed!\n", ci);
+            free(backing37);
+            return 1;
+        }
+        /* Check SPY_ONLY telemetry recommendation first */
+        if (a7r3_liro_spy_sample(&ctx37, &g_a7r3_shared_ring_ctrl, &g_a7r3_spy_snapshot, false) != A7R3_OK ||
+            g_a7r3_spy_snapshot.port5_desc_vma != cases[ci].desc_vma ||
+            g_a7r3_spy_snapshot.recommended_preset_id != (uint32_t)cases[ci].exp_spy_rec) {
+            fprintf(stderr, "FAIL: Test 37.%zu SPY recommendation mismatch (desc=0x%08X rec=%u exp=%u)!\n",
+                    ci, g_a7r3_spy_snapshot.port5_desc_vma,
+                    g_a7r3_spy_snapshot.recommended_preset_id, (uint32_t)cases[ci].exp_spy_rec);
+            free(backing37);
+            return 1;
+        }
+        /* Start recording via Tab7 menu + producer tick, emit 1 frame, stop & verify `.CRW` fps! */
+        uint32_t clip_no = 370U + (uint32_t)ci;
+        g_a7r3_shared_ring_ctrl.clip_index = clip_no;
+        A7R3Tab7Addon addon37;
+        (void)a7r3_tab7_addon_init(&addon37, &g_a7r3_shared_ring_ctrl, &fsys37, NULL, A7R3_FSYS_SLOT1_MOUNT);
+        if (a7r3_tab7_set_value(&addon37, A7R3_TAB7_PROC_ENABLE, 1) != 0 ||
+            a7r3_tab7_set_value(&addon37, A7R3_TAB7_PROC_PRESET, (int32_t)cases[ci].req_preset) != 0 ||
+            a7r3_tab7_set_value(&addon37, A7R3_TAB7_PROC_RING_FRAMES, 1) != 0) {
+            fprintf(stderr, "FAIL: Test 37.%zu tab7 set_value failed!\n", ci);
+            free(backing37);
+            return 1;
+        }
+        (void)a7r3_tab7_on_movie_rec_button(&addon37, NULL);
+        a7r3_liro_producer_tick(&ctx37, &g_a7r3_shared_ring_ctrl);
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_RUNNING ||
+            g_a7r3_shared_ring_ctrl.preset_id != (uint32_t)cases[ci].exp_start_preset) {
+            fprintf(stderr, "FAIL: Test 37.%zu start preset mismatch (st=%u got=%u exp=%u)!\n",
+                    ci, g_a7r3_shared_ring_ctrl.state,
+                    g_a7r3_shared_ring_ctrl.preset_id, (uint32_t)cases[ci].exp_start_preset);
+            free(backing37);
+            return 1;
+        }
+        (void)a7r3_tab7_addon_worker_step(&addon37, NULL);
+        mock_liro_step_one_3d_dma_frame(0U, kPool80M);
+        (void)a7r3_liro_producer_sync_dma(&ctx37, &g_a7r3_shared_ring_ctrl);
+        a7r3_liro_producer_stop_dma(&ctx37, &g_a7r3_shared_ring_ctrl);
+        (void)a7r3_tab7_addon_worker_step(&addon37, NULL);
+        a7r3_liro_producer_release_ring(&ctx37, &g_a7r3_shared_ring_ctrl);
+
+        char crw_path[256];
+        snprintf(crw_path, sizeof(crw_path), "%s/MOV%05u.CRW", tmp_dir, clip_no + 1U);
+        FILE *fp = fopen(crw_path, "rb");
+        A7R3CrawHeaderV1 hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        if (fp) {
+            (void)fread(&hdr, 1U, sizeof(hdr), fp);
+            fclose(fp);
+        }
+        unlink(crw_path);
+        if (hdr.total_frames != 1U || hdr.fps_num != cases[ci].exp_fps_num ||
+            hdr.fps_den != cases[ci].exp_fps_den) {
+            fprintf(stderr, "FAIL: Test 37.%zu CRW header fps mismatch (tf=%u fps=%u/%u exp=%u/%u)!\n",
+                    ci, hdr.total_frames, hdr.fps_num, hdr.fps_den,
+                    cases[ci].exp_fps_num, cases[ci].exp_fps_den);
+            free(backing37);
+            return 1;
+        }
+    }
+
+    /* 37.3: Contradictory known desc (4K desc on 2656x1542 geometry) MUST fail start cleanly! */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        g_mock_liro.pool_backing       = backing37;
+        g_mock_liro.pool_base_pa       = (uint32_t)A7R3_DDR0_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes   = kPool80M;
+        g_mock_liro.mock_live_sw       = 2656U;
+        g_mock_liro.mock_live_sh       = 1542U;
+        g_mock_liro.mock_live_desc_vma = (uint32_t)A7R3_VMA_PORT5_DESC_4K_FULL;
+
+        A7R3HostSimSubDma sim_sd37  = { NULL, 0U, (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA };
+        A7R3HostSimCamAif sim_aif37 = {
+            (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_sd37, NULL
+        };
+        A7R3R3V310TargetCtx ctx_bad;
+        memset(&ctx_bad, 0, sizeof(ctx_bad));
+        (void)a7r3_liro_producer_bind_symtab(&ctx_bad, &syms37);
+        (void)a7r3_liro_producer_init(&ctx_bad, &sim_aif37);
+        if (a7r3_liro_producer_start(&ctx_bad, &g_a7r3_shared_ring_ctrl,
+                                     A7R3_PRESET_26K_16_9_24P, 16U) != A7R3_ERR_HW_START ||
+            ctx_bad.dmm_allocated) {
+            fprintf(stderr, "FAIL: Test 37.3 contradictory desc+geom did not fail cleanly!\n");
+            free(backing37);
+            return 1;
+        }
+    }
+    free(backing37);
+    printf("  [PASS] Test 37: PAL (0x63E0569C) vs NTSC (0x63E02DDC) preset/header/SPY descriptor matrix\n");
+    return 0;
+}
+
+static int run_arm_regression_tests(const char *tmp_dir) {
+    mkdir(tmp_dir, 0755);
+    printf("[HIL ARMv7 Regression] Running Test 21.2 (producer-fault salvage), Test 36 (DMA quarantine) & Test 37 (PAL/NTSC)...\n");
+
+    /* Standalone Test 21.2 on ARMv7 Linux */
+    {
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        for (int i = 0; i < 4; ++i) g_mock_fsys.fds[i] = -1;
+        snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
+        g_mock_fsys.mock_slot1_drive = 'C';
+
+        const uint32_t kPool80M = 80U * 1024U * 1024U;
+        uint8_t *backing21      = (uint8_t *)calloc(1U, kPool80M);
+        uint8_t *lpcm21         = (uint8_t *)calloc(1U, 32768U);
+        if (!backing21 || !lpcm21) {
+            free(backing21);
+            free(lpcm21);
+            return 1;
+        }
+        g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR0_UC_PA_BASE;
+        g_mock_liro.pool_total_bytes = kPool80M;
+        g_mock_liro.pool_backing     = backing21;
+        g_mock_fsys.ddr1_base_pa     = g_mock_liro.pool_base_pa;
+        g_mock_fsys.ddr1_size        = kPool80M;
+        g_mock_fsys.ddr1_backing     = backing21;
+
+        A7R3HostSimSubDma sim_sd  = { NULL, 0U, (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA };
+        A7R3HostSimCamAif sim_aif = {
+            (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_sd, NULL
+        };
+        const A7R3LiroKernelSymtab syms21 = {
+            .dmm_alloc           = mock_liro_dmm_alloc,
+            .dmm_free            = mock_liro_dmm_free,
+            .phys_to_noncache    = mock_liro_phys_to_noncache,
+            .camrdc_setup        = mock_liro_camrdc_setup,
+            .build_transfer_ring = mock_liro_build_ring,
+            .subdma_set_window   = mock_liro_set_window,
+            .subdma_set_trig     = mock_liro_set_trig,
+            .subdma_set_thresh   = mock_liro_set_thresh,
+            .subdma_get_cur      = mock_liro_get_cur,
+            .camaif_start        = mock_liro_camaif_start,
+            .camaif_stop_trig    = mock_liro_camaif_stop_trig,
+            .camaif_stop         = mock_liro_camaif_stop,
+            .camaif_is_enabled   = mock_liro_camaif_is_enabled,
+            .camaif_is_running   = mock_liro_camaif_is_running,
+            .trig_irq_en         = mock_liro_trig_en,
+            .trig_irq_mask       = mock_liro_trig_mask
+        };
+        const A7R3InfraFsysSymtab fsys21 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+        A7R3R3V310TargetCtx ctx21;
+        memset(&ctx21, 0, sizeof(ctx21));
+        (void)a7r3_liro_producer_bind_symtab(&ctx21, &syms21);
+        (void)a7r3_liro_producer_init(&ctx21, &sim_aif);
+        g_a7r3_shared_ring_ctrl.clip_index      = 21U;
+        g_a7r3_shared_ring_ctrl.lpcm_ring_bytes = 32768U;
+
+        A7R3Tab7Addon addon21;
+        (void)a7r3_tab7_addon_init(&addon21, &g_a7r3_shared_ring_ctrl, &fsys21, lpcm21, A7R3_FSYS_SLOT1_MOUNT);
+        (void)a7r3_tab7_set_value(&addon21, A7R3_TAB7_PROC_ENABLE, 1);
+        (void)a7r3_tab7_set_value(&addon21, A7R3_TAB7_PROC_RING_FRAMES, 1);
+        if (a7r3_tab7_addon_start_worker(&addon21) != A7R3_OK) {
+            free(lpcm21);
+            free(backing21);
+            return 1;
+        }
+        (void)a7r3_tab7_on_movie_rec_button(&addon21, NULL);
+        a7r3_liro_producer_tick(&ctx21, &g_a7r3_shared_ring_ctrl);
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.consumer_ack_st, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_RUNNING) {
+            struct timespec ts = { 0, 500000L };
+            nanosleep(&ts, NULL);
+        }
+        for (uint32_t fn = 0U; fn < 8U; ++fn) {
+            mock_liro_step_one_3d_dma_frame(fn, kPool80M);
+            (void)a7r3_liro_producer_sync_dma(&ctx21, &g_a7r3_shared_ring_ctrl);
+        }
+        while (__atomic_load_n(&g_a7r3_shared_ring_ctrl.written_frames, __ATOMIC_ACQUIRE) < 8U) {
+            struct timespec ts = { 0, 500000L };
+            nanosleep(&ts, NULL);
+        }
+        uint32_t frees_before = g_mock_liro.free_calls;
+        g_mock_liro.inject_channel_still_running = true;
+        (void)a7r3_tab7_on_movie_rec_button(&addon21, NULL);
+        a7r3_liro_producer_tick(&ctx21, &g_a7r3_shared_ring_ctrl);
+        for (int wait_it = 0; wait_it < 200; ++wait_it) {
+            if (!a7r3_liro_producer_is_consumer_busy(&g_a7r3_shared_ring_ctrl)) {
+                break;
+            }
+            struct timespec ts = { 0, 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        a7r3_liro_producer_tick(&ctx21, &g_a7r3_shared_ring_ctrl);
+        if (a7r3_tab7_addon_stop_and_join(&addon21) != A7R3_OK || addon21.clip_open) {
+            free(lpcm21);
+            free(backing21);
+            return 1;
+        }
+        a7r3_liro_producer_tick(&ctx21, &g_a7r3_shared_ring_ctrl);
+        char c22[256];
+        snprintf(c22, sizeof(c22), "%s/MOV00022.CRW", tmp_dir);
+        FILE *f22 = fopen(c22, "rb");
+        A7R3CrawHeaderV1 h22;
+        memset(&h22, 0, sizeof(h22));
+        if (f22) {
+            (void)fread(&h22, 1U, sizeof(h22), f22);
+            fclose(f22);
+        }
+        unlink(c22);
+        snprintf(c22, sizeof(c22), "%s/MOV00022.WAV", tmp_dir); unlink(c22);
+        if (h22.total_frames != 8U ||
+            __atomic_load_n(&g_a7r3_shared_ring_ctrl.state, __ATOMIC_ACQUIRE) != (uint32_t)A7R3_REC_QUARANTINED ||
+            !ctx21.dmm_allocated || g_mock_liro.free_calls != frees_before) {
+            fprintf(stderr, "FAIL: ARMv7 Test 21.2 failed (tf=%u st=%u alloc=%d frees=%u)!\n",
+                    h22.total_frames, g_a7r3_shared_ring_ctrl.state,
+                    (int)ctx21.dmm_allocated, g_mock_liro.free_calls - frees_before);
+            free(lpcm21);
+            free(backing21);
+            return 1;
+        }
+        free(lpcm21);
+        free(backing21);
+        printf("  [PASS] Test 21.2 (ARMv7): Producer-fault QUARANTINED pthread salvage (8 frames)\n");
+    }
+
+    if (run_test_36_fail_closed_dma() != 0 ||
+        run_test_37_pal_ntsc_desc_matrix(tmp_dir) != 0) {
+        return 1;
+    }
+    printf("[HIL ARMv7 Regression] ALL ARMv7 REGRESSION TESTS PASSED!\n");
     return 0;
 }
 
@@ -5370,10 +5941,13 @@ int main(int argc, char **argv) {
     uint32_t frames       = 24U;
     int preset            = 0;
     bool self_test        = false;
+    bool arm_regression   = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--self-test") == 0) {
             self_test = true;
+        } else if (strcmp(argv[i], "--arm-regression") == 0) {
+            arm_regression = true;
         } else if (strcmp(argv[i], "--donor-arw") == 0 && i + 1 < argc) {
             donor_arw = argv[++i];
         } else if (strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) {
@@ -5384,10 +5958,14 @@ int main(int argc, char **argv) {
             preset = atoi(argv[++i]);
         } else {
             fprintf(stderr,
-                    "Usage: %s [--self-test] [--donor-arw DSC.ARW --out-dir DIR --frames 24 --preset 0..5]\n",
+                    "Usage: %s [--self-test] [--arm-regression] [--donor-arw DSC.ARW --out-dir DIR --frames 24 --preset 0..5]\n",
                     argv[0]);
             return 1;
         }
+    }
+
+    if (arm_regression) {
+        return run_arm_regression_tests(out_dir);
     }
 
     if (self_test) {
