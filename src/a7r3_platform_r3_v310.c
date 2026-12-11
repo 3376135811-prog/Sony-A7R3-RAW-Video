@@ -139,10 +139,14 @@ static size_t v310_append_u32_pad(char *dst, size_t cap, size_t pos, uint32_t va
 #if defined(__GNUC__) || defined(__clang__)
 #define V310_LOAD_ACQ(ptr)       __atomic_load_n((ptr), __ATOMIC_ACQUIRE)
 #define V310_STORE_REL(ptr, val) __atomic_store_n((ptr), (val), __ATOMIC_RELEASE)
+#define V310_LOAD_RLX(ptr)       __atomic_load_n((ptr), __ATOMIC_RELAXED)
+#define V310_STORE_RLX(ptr, val) __atomic_store_n((ptr), (val), __ATOMIC_RELAXED)
 #define V310_FENCE_SEQ()         __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #else
 #define V310_LOAD_ACQ(ptr)       (*(ptr))
 #define V310_STORE_REL(ptr, val) (*(ptr) = (val))
+#define V310_LOAD_RLX(ptr)       (*(ptr))
+#define V310_STORE_RLX(ptr, val) (*(ptr) = (val))
 #define V310_FENCE_SEQ()         ((void)0)
 #endif
 
@@ -1514,8 +1518,8 @@ void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ct
                 if (cmd == A7R3_CMD_START_REC) {
                     liro_ctx->start_cmd_latched = true;
                 }
-                g_a7r3_spy_snapshot.rejected_write_cmds =
-                    g_a7r3_spy_snapshot.rejected_write_cmds + 1U;
+                uint32_t rej = V310_LOAD_RLX(&g_a7r3_spy_snapshot.rejected_write_cmds);
+                V310_STORE_RLX(&g_a7r3_spy_snapshot.rejected_write_cmds, rej + 1U);
             }
             V310_STORE_REL(&ctrl->last_hw_err, (int32_t)A7R3_ERR_BAD_STATE);
             v310_sync_producer_cacheline(ctrl);
@@ -1714,7 +1718,7 @@ A7R3Status a7r3_liro_uninstall_tick_slot(void) {
     g_a7r3_hooked_slot_ptr = NULL;
     /* Keep `g_a7r3_hooked_orig_fn` intact: `AV-CAM.BIN` (`0x63BFE06E..0x63BFE072`) has no
      * stop-gate between vtable read and `blx r3`. Returning `A7R3_OK` only marks slot-restored
-     * + tick-bypassed and NEVER authorizes reclaiming/overwriting the resident 36 KiB cave. */
+     * + tick-bypassed and NEVER authorizes reclaiming/overwriting the resident 48 KiB cave. */
     return A7R3_OK;
 }
 
@@ -1868,22 +1872,22 @@ static uint32_t v310_spy_sample_camaif(const A7R3R3V310TargetCtx *tc,
     *out_sub_dma  = NULL;
     *out_cam_rdc0 = NULL;
     void *camaif_this = tc ? tc->camaif_port5_this : NULL;
-    snap->camaif_this_vma     = (uint32_t)(uintptr_t)camaif_this;
-    snap->camaif_vptr         = 0U;
-    snap->camaif_port_id      = 0U;
-    snap->camaif_started_flag = 0U;
-    snap->subdma_this_vma     = 0U;
-    snap->subdma_mmio_base    = 0U;
-    snap->subdma_ch_idx       = 0U;
-    snap->subdma_cur_pa       = 0U;
-    snap->subdma_ch_ctrl      = 0U;
-    snap->subdma_ch_status    = 0U;
-    snap->subdma_start_pa     = 0U;
-    snap->subdma_line_bytes   = 0U;
-    snap->subdma_lines_minus_1        = 0U;
-    snap->subdma_frame_step_bytes     = 0U;
-    snap->subdma_ring_frames_minus_1  = 0U;
-    snap->subdma_outer_repeat_minus_1 = 0U;
+    V310_STORE_RLX(&snap->camaif_this_vma,     (uint32_t)(uintptr_t)camaif_this);
+    V310_STORE_RLX(&snap->camaif_vptr,         0U);
+    V310_STORE_RLX(&snap->camaif_port_id,      0U);
+    V310_STORE_RLX(&snap->camaif_started_flag, 0U);
+    V310_STORE_RLX(&snap->subdma_this_vma,     0U);
+    V310_STORE_RLX(&snap->subdma_mmio_base,    0U);
+    V310_STORE_RLX(&snap->subdma_ch_idx,       0U);
+    V310_STORE_RLX(&snap->subdma_cur_pa,       0U);
+    V310_STORE_RLX(&snap->subdma_ch_ctrl,      0U);
+    V310_STORE_RLX(&snap->subdma_ch_status,    0U);
+    V310_STORE_RLX(&snap->subdma_start_pa,     0U);
+    V310_STORE_RLX(&snap->subdma_line_bytes,   0U);
+    V310_STORE_RLX(&snap->subdma_lines_minus_1,        0U);
+    V310_STORE_RLX(&snap->subdma_frame_step_bytes,     0U);
+    V310_STORE_RLX(&snap->subdma_ring_frames_minus_1,  0U);
+    V310_STORE_RLX(&snap->subdma_outer_repeat_minus_1, 0U);
 
     if (!camaif_this) {
         return 0U;
@@ -1897,25 +1901,25 @@ static uint32_t v310_spy_sample_camaif(const A7R3R3V310TargetCtx *tc,
 #if UINTPTR_MAX > 0xFFFFFFFFUL
     if (tc && tc->has_custom_liro_syms) {
         const A7R3HostSimCamAif *sim = (const A7R3HostSimCamAif *)camaif_this;
-        snap->camaif_vptr         = sim->vptr;
-        snap->camaif_port_id      = (uint32_t)sim->port_id;
-        snap->camaif_started_flag = (uint32_t)sim->started_flag;
-        *out_sub_dma              = (void *)sim->sub_dma;
-        *out_cam_rdc0             = sim->cam_rdc0;
+        V310_STORE_RLX(&snap->camaif_vptr,         sim->vptr);
+        V310_STORE_RLX(&snap->camaif_port_id,      (uint32_t)sim->port_id);
+        V310_STORE_RLX(&snap->camaif_started_flag, (uint32_t)sim->started_flag);
+        *out_sub_dma                               = (void *)sim->sub_dma;
+        *out_cam_rdc0                              = sim->cam_rdc0;
     } else
 #endif
     {
         const uint8_t *aif = (const uint8_t *)camaif_this;
         uint32_t vptr = 0U;
         v310_memcpy(&vptr, aif + 0x00U, sizeof(uint32_t));
-        snap->camaif_vptr         = vptr;
-        snap->camaif_port_id      = (uint32_t)aif[0x08U];
-        snap->camaif_started_flag = (uint32_t)aif[0x14U];
+        V310_STORE_RLX(&snap->camaif_vptr,         vptr);
+        V310_STORE_RLX(&snap->camaif_port_id,      (uint32_t)aif[0x08U]);
+        V310_STORE_RLX(&snap->camaif_started_flag, (uint32_t)aif[0x14U]);
         r3v310_extract_camaif_children(tc, camaif_this, out_sub_dma, out_cam_rdc0);
     }
 
     void *sub_dma = *out_sub_dma;
-    snap->subdma_this_vma = (uint32_t)(uintptr_t)sub_dma;
+    V310_STORE_RLX(&snap->subdma_this_vma, (uint32_t)(uintptr_t)sub_dma);
     if (!sub_dma) {
         return flags;
     }
@@ -1941,39 +1945,39 @@ static uint32_t v310_spy_sample_camaif(const A7R3R3V310TargetCtx *tc,
         v310_memcpy(&sd_mmio, sd + 0x04U, sizeof(uint32_t));
         sd_ch = (uint32_t)sd[0x08U];
     }
-    snap->subdma_mmio_base = sd_mmio;
-    snap->subdma_ch_idx    = sd_ch;
+    V310_STORE_RLX(&snap->subdma_mmio_base, sd_mmio);
+    V310_STORE_RLX(&snap->subdma_ch_idx,    sd_ch);
     if (sd_mmio != 0U && sd_ch < 16U) {
         uint32_t ch_base = sd_mmio + A7R3_AIF_SUBDMA_CH_BASE_OFF +
                            (sd_ch * A7R3_AIF_SUBDMA_CH_STRIDE);
         uint32_t v = 0U;
         if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_CUR_PA, &v)) {
-            snap->subdma_cur_pa = v;
+            V310_STORE_RLX(&snap->subdma_cur_pa, v);
             flags |= A7R3_SPY_HAS_SUBDMA;
         }
         if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_CTRL, &v)) {
-            snap->subdma_ch_ctrl = v;
+            V310_STORE_RLX(&snap->subdma_ch_ctrl, v);
         }
         if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_STATUS, &v)) {
-            snap->subdma_ch_status = v;
+            V310_STORE_RLX(&snap->subdma_ch_status, v);
         }
         if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_START_PA, &v)) {
-            snap->subdma_start_pa = v;
+            V310_STORE_RLX(&snap->subdma_start_pa, v);
         }
         if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_LINE_BYTES, &v)) {
-            snap->subdma_line_bytes = v;
+            V310_STORE_RLX(&snap->subdma_line_bytes, v);
         }
         if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_LINES_M1, &v)) {
-            snap->subdma_lines_minus_1 = v;
+            V310_STORE_RLX(&snap->subdma_lines_minus_1, v);
         }
         if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_FRAME_STEP, &v)) {
-            snap->subdma_frame_step_bytes = v;
+            V310_STORE_RLX(&snap->subdma_frame_step_bytes, v);
         }
         if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_RING_FM1, &v)) {
-            snap->subdma_ring_frames_minus_1 = v;
+            V310_STORE_RLX(&snap->subdma_ring_frames_minus_1, v);
         }
         if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_OUTER_RPT, &v)) {
-            snap->subdma_outer_repeat_minus_1 = v;
+            V310_STORE_RLX(&snap->subdma_outer_repeat_minus_1, v);
         }
     }
     return flags;
@@ -1982,16 +1986,16 @@ static uint32_t v310_spy_sample_camaif(const A7R3R3V310TargetCtx *tc,
 static uint32_t v310_spy_sample_camrdc0(const A7R3R3V310TargetCtx *tc,
                                         void *cam_rdc0,
                                         A7R3SpyTelemetrySnapshot *snap) {
-    snap->camrdc0_this_vma     = (uint32_t)(uintptr_t)cam_rdc0;
-    snap->camrdc0_vptr         = 0U;
-    snap->camrdc0_mmio_base    = 0U;
-    snap->camrdc0_enc_mode     = 0U;
-    snap->camrdc0_curve_ctrl   = 0U;
-    snap->camrdc0_block_cnt_m1 = 0U;
-    snap->camrdc0_size_reg     = 0U;
-    snap->camrdc0_ctrl_mode    = 0U;
+    V310_STORE_RLX(&snap->camrdc0_this_vma,     (uint32_t)(uintptr_t)cam_rdc0);
+    V310_STORE_RLX(&snap->camrdc0_vptr,         0U);
+    V310_STORE_RLX(&snap->camrdc0_mmio_base,    0U);
+    V310_STORE_RLX(&snap->camrdc0_enc_mode,     0U);
+    V310_STORE_RLX(&snap->camrdc0_curve_ctrl,   0U);
+    V310_STORE_RLX(&snap->camrdc0_block_cnt_m1, 0U);
+    V310_STORE_RLX(&snap->camrdc0_size_reg,     0U);
+    V310_STORE_RLX(&snap->camrdc0_ctrl_mode,    0U);
     for (uint32_t i = 0U; i < 4U; ++i) {
-        snap->camrdc0_curve_regs[i] = 0U;
+        V310_STORE_RLX(&snap->camrdc0_curve_regs[i], 0U);
     }
     if (!cam_rdc0) {
         return 0U;
@@ -2015,32 +2019,32 @@ static uint32_t v310_spy_sample_camrdc0(const A7R3R3V310TargetCtx *tc,
         v310_memcpy(&raw_base, rdc + 0x04U, sizeof(uint32_t));
     }
     uint32_t rdc_mmio = (raw_base == 0xFC000000UL) ? (uint32_t)A7R3_MMIO_CAMRDC0_BASE : raw_base;
-    snap->camrdc0_vptr      = rdc_vptr;
-    snap->camrdc0_mmio_base = rdc_mmio;
+    V310_STORE_RLX(&snap->camrdc0_vptr,      rdc_vptr);
+    V310_STORE_RLX(&snap->camrdc0_mmio_base, rdc_mmio);
     if (rdc_mmio == 0U) {
         return 0U;
     }
 
     uint32_t flags = 0U, v = 0U;
     if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_ENC_MODE, &v)) {
-        snap->camrdc0_enc_mode = v;
+        V310_STORE_RLX(&snap->camrdc0_enc_mode, v);
         flags |= A7R3_SPY_HAS_CAMRDC0;
     }
     if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_MODE0, &v)) {
-        snap->camrdc0_ctrl_mode = v;
+        V310_STORE_RLX(&snap->camrdc0_ctrl_mode, v);
     }
     if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_CURVE_CTL, &v)) {
-        snap->camrdc0_curve_ctrl = v;
+        V310_STORE_RLX(&snap->camrdc0_curve_ctrl, v);
     }
     if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_BLK_CNT_M1, &v)) {
-        snap->camrdc0_block_cnt_m1 = v;
+        V310_STORE_RLX(&snap->camrdc0_block_cnt_m1, v);
     }
     if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_OUT_DIM_M1, &v)) {
-        snap->camrdc0_size_reg = v;
+        V310_STORE_RLX(&snap->camrdc0_size_reg, v);
     }
     for (uint32_t i = 0U; i < 4U; ++i) {
         if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_CURVE0 + (i * 4U), &v)) {
-            snap->camrdc0_curve_regs[i] = v;
+            V310_STORE_RLX(&snap->camrdc0_curve_regs[i], v);
         }
     }
     return flags;
@@ -2053,62 +2057,75 @@ static uint32_t v310_spy_sample_dfecore_lpcm(A7R3R3V310TargetCtx *tc,
     uint32_t dfe_vma = 0U, row_vma = 0U, desc_vma = 0U;
     bool got_geom = r3v310_read_live_sensor_geom_ptrs(tc, &sw, &sh,
                                                      &dfe_vma, &row_vma, &desc_vma);
-    snap->dfe_core_inst_vma = dfe_vma;
-    snap->dfe_mode_row_vma  = row_vma;
-    snap->port5_desc_vma    = desc_vma;
-    snap->sensor_w          = sw;
-    snap->sensor_h          = sh;
+    V310_STORE_RLX(&snap->dfe_core_inst_vma, dfe_vma);
+    V310_STORE_RLX(&snap->dfe_mode_row_vma,  row_vma);
+    V310_STORE_RLX(&snap->port5_desc_vma,    desc_vma);
+    V310_STORE_RLX((volatile uint32_t *)(volatile void *)&snap->sensor_w,
+                   ((uint32_t)sh << 16) | (uint32_t)sw);
     if (got_geom) {
         A7R3CrawPresetId rec = a7r3_adapt_preset_to_sensor_geom(A7R3_PRESET_26K_16_9_24P, sw, sh);
-        snap->recommended_preset_id = (uint32_t)rec;
-        snap->hw_slot_bytes         = A7R3_HW_SLOT_BYTES(sw, sh);
+        V310_STORE_RLX(&snap->recommended_preset_id, (uint32_t)rec);
+        V310_STORE_RLX(&snap->hw_slot_bytes,         A7R3_HW_SLOT_BYTES(sw, sh));
         flags |= A7R3_SPY_HAS_DFECORE;
     } else {
-        snap->recommended_preset_id = (uint32_t)A7R3_PRESET_COUNT;
-        snap->hw_slot_bytes         = 0U;
+        V310_STORE_RLX(&snap->recommended_preset_id, (uint32_t)A7R3_PRESET_COUNT);
+        V310_STORE_RLX(&snap->hw_slot_bytes,         0U);
     }
 
     uint32_t mgr_vma = 0U, mgr_st = 0U, lpcm_pa = 0U, lpcm_sz = 0U, lpcm_wp = 0U;
     bool got_lpcm = r3v310_query_live_lpcm_normalized(tc, &mgr_vma, &mgr_st,
                                                      &lpcm_pa, &lpcm_sz, &lpcm_wp);
-    snap->lpcm_mgr_vma    = mgr_vma;
-    snap->lpcm_mgr_state  = mgr_st;
-    snap->lpcm_valid      = got_lpcm ? 1U : 0U;
-    snap->lpcm_phys_base  = lpcm_pa;
-    snap->lpcm_ring_bytes = lpcm_sz;
-    snap->lpcm_write_off  = lpcm_wp;
+    V310_STORE_RLX(&snap->lpcm_mgr_vma,    mgr_vma);
+    V310_STORE_RLX(&snap->lpcm_mgr_state,  mgr_st);
+    V310_STORE_RLX(&snap->lpcm_valid,      got_lpcm ? 1U : 0U);
+    V310_STORE_RLX(&snap->lpcm_phys_base,  lpcm_pa);
+    V310_STORE_RLX(&snap->lpcm_ring_bytes, lpcm_sz);
+    V310_STORE_RLX(&snap->lpcm_write_off,  lpcm_wp);
     if (got_lpcm) {
         flags |= A7R3_SPY_HAS_LPCM;
     }
     return flags;
 }
 
+static void v310_spy_store_dmm_entry_rlx(A7R3Stage2DmmPoolProbe *dst,
+                                         const A7R3Stage2DmmPoolProbe *src) {
+    uint32_t *dw = (uint32_t *)(void *)dst;
+    uint32_t w0  = ((uint32_t)src->is_uc_valid << 16) | (uint32_t)src->pool_id;
+    V310_STORE_RLX(&dw[0], w0);
+    V310_STORE_RLX(&dw[1], (uint32_t)src->alloc_err);
+    V310_STORE_RLX(&dw[2], src->static_bytes);
+    V310_STORE_RLX(&dw[3], src->phys_addr);
+    V310_STORE_RLX(&dw[4], src->alloc_bytes);
+}
+
 static uint32_t v310_spy_sample_dmm(A7R3R3V310TargetCtx *tc,
                                     A7R3SpyTelemetrySnapshot *snap,
                                     bool probe_dmm_pools) {
-    snap->dmm_candidate_count = A7R3_DMM_CANDIDATE_POOL_COUNT;
+    V310_STORE_RLX(&snap->dmm_candidate_count, A7R3_DMM_CANDIDATE_POOL_COUNT);
     if (!probe_dmm_pools) {
-        if (snap->dmm_probed != 0U) {
+        if (V310_LOAD_RLX(&snap->dmm_probed) != 0U) {
             return A7R3_SPY_HAS_DMM_STATIC | A7R3_SPY_HAS_DMM_PROBE;
         }
-        snap->dmm_probed           = 0U;
-        snap->dmm_usable_count     = 0U;
-        snap->dmm_best_pool_id     = 0U;
-        snap->dmm_largest_uc_bytes = 0U;
-        snap->dmm_total_uc_bytes   = 0U;
+        V310_STORE_RLX(&snap->dmm_probed,           0U);
+        V310_STORE_RLX(&snap->dmm_usable_count,     0U);
+        V310_STORE_RLX(&snap->dmm_best_pool_id,     0U);
+        V310_STORE_RLX(&snap->dmm_largest_uc_bytes, 0U);
+        V310_STORE_RLX(&snap->dmm_total_uc_bytes,   0U);
         for (uint32_t i = 0U; i < A7R3_DMM_CANDIDATE_POOL_COUNT; ++i) {
-            snap->dmm_pools[i].pool_id      = k_r3v310_dmm_pool_candidates[i].pool_id;
-            snap->dmm_pools[i].is_uc_valid  = 0U;
-            snap->dmm_pools[i].alloc_err    = -1;
-            snap->dmm_pools[i].static_bytes = k_r3v310_dmm_pool_candidates[i].static_bytes;
-            snap->dmm_pools[i].phys_addr    = 0U;
-            snap->dmm_pools[i].alloc_bytes  = 0U;
+            A7R3Stage2DmmPoolProbe ent;
+            ent.pool_id      = k_r3v310_dmm_pool_candidates[i].pool_id;
+            ent.is_uc_valid  = 0U;
+            ent.alloc_err    = -1;
+            ent.static_bytes = k_r3v310_dmm_pool_candidates[i].static_bytes;
+            ent.phys_addr    = 0U;
+            ent.alloc_bytes  = 0U;
+            v310_spy_store_dmm_entry_rlx(&snap->dmm_pools[i], &ent);
         }
         return A7R3_SPY_HAS_DMM_STATIC;
     }
 
     if (tc->dmm_allocated || tc->dma_quarantined) {
-        return (snap->dmm_probed != 0U)
+        return (V310_LOAD_RLX(&snap->dmm_probed) != 0U)
             ? (A7R3_SPY_HAS_DMM_STATIC | A7R3_SPY_HAS_DMM_PROBE)
             : A7R3_SPY_HAS_DMM_STATIC;
     }
@@ -2130,12 +2147,13 @@ static uint32_t v310_spy_sample_dmm(A7R3R3V310TargetCtx *tc,
             }
         }
     }
-    snap->dmm_probed           = 1U;
-    snap->dmm_usable_count     = usable_cnt;
-    snap->dmm_best_pool_id     = best_id;
-    snap->dmm_largest_uc_bytes = largest;
-    snap->dmm_total_uc_bytes   = total;
-    snap->dmm_probe_seq        = snap->dmm_probe_seq + 1U;
+    uint32_t prev_pseq = V310_LOAD_RLX(&snap->dmm_probe_seq);
+    V310_STORE_RLX(&snap->dmm_probed,           1U);
+    V310_STORE_RLX(&snap->dmm_usable_count,     usable_cnt);
+    V310_STORE_RLX(&snap->dmm_best_pool_id,     best_id);
+    V310_STORE_RLX(&snap->dmm_largest_uc_bytes, largest);
+    V310_STORE_RLX(&snap->dmm_total_uc_bytes,   total);
+    V310_STORE_RLX(&snap->dmm_probe_seq,        prev_pseq + 1U);
     return A7R3_SPY_HAS_DMM_STATIC | A7R3_SPY_HAS_DMM_PROBE;
 }
 
@@ -2152,12 +2170,12 @@ A7R3Status a7r3_liro_spy_sample(A7R3R3V310TargetCtx *liro_ctx,
     uint32_t base_seq   = (prev_begin > prev_end) ? prev_begin : prev_end;
     uint32_t wip_seq    = (base_seq + 1U) | 1U;
     uint32_t done_seq   = wip_seq + 1U;
-    uint32_t prev_cnt   = snap->sample_count;
+    uint32_t prev_cnt   = V310_LOAD_RLX(&snap->sample_count);
 
     /* Commit Step 1: publish odd `seq_begin` in Cache Line 0 to DDR BEFORE touching payload */
-    snap->magic        = (uint32_t)A7R3_SPY_SNAP_MAGIC;
-    snap->struct_bytes = (uint32_t)sizeof(*snap);
-    snap->version      = A7R3_SPY_SNAP_VERSION;
+    V310_STORE_RLX(&snap->magic,        (uint32_t)A7R3_SPY_SNAP_MAGIC);
+    V310_STORE_RLX(&snap->struct_bytes, (uint32_t)sizeof(*snap));
+    V310_STORE_RLX(&snap->version,      A7R3_SPY_SNAP_VERSION);
     V310_STORE_REL(&snap->seq_begin, wip_seq);
     V310_FENCE_SEQ();
     v310_flush_snap_range(snap, 0U, 64U);
@@ -2179,16 +2197,18 @@ A7R3Status a7r3_liro_spy_sample(A7R3R3V310TargetCtx *liro_ctx,
     if (v310_spy_read_mmio32(liro_ctx, (uint32_t)A7R3_MMIO_DFE_INT_EVENT_EN, &dfe_evt)) {
         flags |= A7R3_SPY_HAS_DFE_INT;
     }
-    snap->dfe_int_status   = dfe_st;
-    snap->dfe_int_cpu_en   = dfe_cpu;
-    snap->dfe_int_event_en = dfe_evt;
+    V310_STORE_RLX(&snap->dfe_int_status,   dfe_st);
+    V310_STORE_RLX(&snap->dfe_int_cpu_en,   dfe_cpu);
+    V310_STORE_RLX(&snap->dfe_int_event_en, dfe_evt);
 
     flags |= v310_spy_sample_dmm(liro_ctx, snap, probe_dmm_pools);
 
+    uint32_t cur_vptr = V310_LOAD_RLX(&snap->camaif_vptr);
+    uint32_t cur_pid  = V310_LOAD_RLX(&snap->camaif_port_id);
     bool hw_ok = (pf == A7R3_OK);
-    if (hw_ok && snap->camaif_vptr != 0U &&
-        (snap->camaif_vptr != (uint32_t)A7R3_VMA_CAMAIF_VTABLE ||
-         snap->camaif_port_id != A7R3_CAMAIF_PORT5_ID ||
+    if (hw_ok && cur_vptr != 0U &&
+        (cur_vptr != (uint32_t)A7R3_VMA_CAMAIF_VTABLE ||
+         cur_pid != A7R3_CAMAIF_PORT5_ID ||
          sub_dma == NULL)) {
         hw_ok = false;
         pf    = A7R3_ERR_FW_MISMATCH;
@@ -2197,15 +2217,16 @@ A7R3Status a7r3_liro_spy_sample(A7R3R3V310TargetCtx *liro_ctx,
         flags |= A7R3_SPY_HAS_PREFLIGHT;
     }
 
-    snap->preflight_ok      = hw_ok ? 1U : 0U;
-    snap->last_err          = (int32_t)pf;
-    snap->sample_flags      = flags;
-    snap->sample_count      = prev_cnt + 1U;
-    snap->ctrl_state_mirror = ctrl ? V310_LOAD_ACQ(&ctrl->state) : (uint32_t)A7R3_REC_SPY_ONLY;
+    V310_STORE_RLX(&snap->preflight_ok,      hw_ok ? 1U : 0U);
+    V310_STORE_RLX(&snap->last_err,          (int32_t)pf);
+    V310_STORE_RLX(&snap->sample_flags,      flags);
+    V310_STORE_RLX(&snap->sample_count,      prev_cnt + 1U);
+    V310_STORE_RLX(&snap->ctrl_state_mirror,
+                   ctrl ? V310_LOAD_ACQ(&ctrl->state) : (uint32_t)A7R3_REC_SPY_ONLY);
 
     /* Commit Step 2: flush payload & even `seq_end`/`tail_magic` [64..4095] FIRST, then `seq_begin` */
     V310_STORE_REL(&snap->seq_end, done_seq);
-    snap->tail_magic = (uint32_t)A7R3_SPY_SNAP_MAGIC;
+    V310_STORE_RLX(&snap->tail_magic, (uint32_t)A7R3_SPY_SNAP_MAGIC);
     V310_FENCE_SEQ();
     v310_flush_snap_range(snap, 64U, (uint32_t)sizeof(*snap) - 64U);
 
@@ -2296,7 +2317,7 @@ bool a7r3_spy_read_snapshot_page(const A7R3SpyTelemetrySnapshot *mapped_ro_snap,
         }
         V310_FENCE_SEQ();
         for (uint32_t w = 0U; w < word_cnt; ++w) {
-            dst_words[w] = src_words[w];
+            dst_words[w] = V310_LOAD_RLX(&src_words[w]);
         }
         V310_FENCE_SEQ();
         uint32_t seq_b = V310_LOAD_ACQ(&mapped_ro_snap->seq_begin);

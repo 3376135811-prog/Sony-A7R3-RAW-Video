@@ -72,6 +72,7 @@ test: $(HIL_BIN) $(STAGE2_BIN) $(HOST_LIB) $(OFFLINE_BIN) verify-fw
 	./$(HIL_BIN) --self-test --out-dir $(BUILD_DIR)/selftest_tmp
 	./$(STAGE2_BIN)
 	./$(OFFLINE_BIN) $(HOST_LIB)
+	python3 tools/inspect_spy_snapshot.py --self-test
 
 clean:
 	rm -rf $(BUILD_DIR) tools/lib_a7r3_arw2_dec* tools/__pycache__

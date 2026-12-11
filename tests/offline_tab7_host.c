@@ -209,28 +209,31 @@ static void sim_publish_spy_snap(A7R3SpyTelemetrySnapshot *snap, bool probed_dmm
     uint32_t prev = HOST_LOAD_ACQ(&snap->seq_end);
     uint32_t wip  = (prev + 1U) | 1U;
     uint32_t done = wip + 1U;
-    snap->magic        = (uint32_t)A7R3_SPY_SNAP_MAGIC;
-    snap->struct_bytes = (uint32_t)sizeof(*snap);
-    snap->version      = A7R3_SPY_SNAP_VERSION;
+    __atomic_store_n(&snap->magic,        (uint32_t)A7R3_SPY_SNAP_MAGIC, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->struct_bytes, (uint32_t)sizeof(*snap),       __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->version,      A7R3_SPY_SNAP_VERSION,         __ATOMIC_RELAXED);
     HOST_STORE_REL(&snap->seq_begin, wip);
-    snap->preflight_ok        = 1U;
-    snap->sensor_w            = 2656U;
-    snap->sensor_h            = 1542U;
-    snap->hw_slot_bytes       = A7R3_CRAW_HW_SLOT_26K_BYTES;
-    snap->dmm_candidate_count = A7R3_DMM_CANDIDATE_POOL_COUNT;
-    snap->ctrl_state_mirror   = (uint32_t)A7R3_REC_SPY_ONLY;
-    snap->sample_count        = snap->sample_count + 1U;
-    snap->sample_flags        = A7R3_SPY_HAS_PREFLIGHT | A7R3_SPY_HAS_DFECORE | A7R3_SPY_HAS_DMM_STATIC;
+    __atomic_store_n(&snap->preflight_ok,        1U, __ATOMIC_RELAXED);
+    __atomic_store_n((volatile uint32_t *)(volatile void *)&snap->sensor_w,
+                     (1542UL << 16) | 2656UL, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->hw_slot_bytes,       A7R3_CRAW_HW_SLOT_26K_BYTES, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->dmm_candidate_count, A7R3_DMM_CANDIDATE_POOL_COUNT, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->ctrl_state_mirror,   (uint32_t)A7R3_REC_SPY_ONLY, __ATOMIC_RELAXED);
+    uint32_t cnt = __atomic_load_n(&snap->sample_count, __ATOMIC_RELAXED) + 1U;
+    __atomic_store_n(&snap->sample_count, cnt, __ATOMIC_RELAXED);
+    uint32_t fl = A7R3_SPY_HAS_PREFLIGHT | A7R3_SPY_HAS_DFECORE | A7R3_SPY_HAS_DMM_STATIC;
     if (probed_dmm) {
-        snap->dmm_probed           = 1U;
-        snap->dmm_probe_seq        = snap->dmm_probe_seq + 1U;
-        snap->dmm_usable_count     = 2U;
-        snap->dmm_best_pool_id     = A7R3_DMM_RAW_POOL_ID;
-        snap->dmm_largest_uc_bytes = 0x0F000000UL;
-        snap->sample_flags        |= A7R3_SPY_HAS_DMM_PROBE;
+        uint32_t pseq = __atomic_load_n(&snap->dmm_probe_seq, __ATOMIC_RELAXED) + 1U;
+        __atomic_store_n(&snap->dmm_probed,           1U, __ATOMIC_RELAXED);
+        __atomic_store_n(&snap->dmm_probe_seq,        pseq, __ATOMIC_RELAXED);
+        __atomic_store_n(&snap->dmm_usable_count,     2U, __ATOMIC_RELAXED);
+        __atomic_store_n(&snap->dmm_best_pool_id,     A7R3_DMM_RAW_POOL_ID, __ATOMIC_RELAXED);
+        __atomic_store_n(&snap->dmm_largest_uc_bytes, 0x0F000000UL, __ATOMIC_RELAXED);
+        fl |= A7R3_SPY_HAS_DMM_PROBE;
     }
+    __atomic_store_n(&snap->sample_flags, fl, __ATOMIC_RELAXED);
     HOST_STORE_REL(&snap->seq_end, done);
-    snap->tail_magic = (uint32_t)A7R3_SPY_SNAP_MAGIC;
+    __atomic_store_n(&snap->tail_magic, (uint32_t)A7R3_SPY_SNAP_MAGIC, __ATOMIC_RELAXED);
     HOST_STORE_REL(&snap->seq_begin, done);
 }
 
