@@ -5069,6 +5069,16 @@ static int run_self_tests(const char *tmp_dir) {
             free(snap_copy);
             return 1;
         }
+        a7r3_tab7_addon_attach_spy_snapshot(&addon35, &g_a7r3_spy_snapshot);
+        if (a7r3_tab7_addon_read_spy_snapshot(&addon35, snap_copy) != A7R3_OK ||
+            snap_copy->magic != A7R3_SPY_SNAP_MAGIC ||
+            a7r3_tab7_addon_request_spy_dmm_probe(&addon35) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.host_cmd != (uint32_t)A7R3_CMD_SPY_PROBE_DMM) {
+            fprintf(stderr, "FAIL: Test 35.5 Tab7 SPY_ONLY read/probe API failed!\n");
+            free(snap_copy);
+            return 1;
+        }
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_NONE, __ATOMIC_RELEASE);
         __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_ARM, __ATOMIC_RELEASE);
         a7r3_liro_producer_tick(&ctx35, &g_a7r3_shared_ring_ctrl);
         if (!a7r3_spy_read_snapshot_page(&g_a7r3_spy_snapshot, snap_copy) ||

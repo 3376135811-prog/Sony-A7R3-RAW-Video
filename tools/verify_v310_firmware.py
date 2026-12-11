@@ -236,6 +236,9 @@ def verify_built_artifacts(build_dir: Path) -> None:
         "a7r3_craw_addon_run_stage0",
         "a7r3_craw_addon_run_stage1",
         "a7r3_craw_addon_run_stage3",
+        "a7r3_craw_addon_enter_spy_only",
+        "a7r3_craw_addon_request_spy_dmm_probe",
+        "a7r3_craw_addon_read_spy_snapshot",
     ]
     defs = info["defined_syms"]
     for exp in required_exports:

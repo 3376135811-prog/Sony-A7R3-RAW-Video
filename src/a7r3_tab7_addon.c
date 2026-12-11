@@ -676,6 +676,7 @@ A7R3Status a7r3_tab7_addon_stop_and_join(A7R3Tab7Addon *addon) {
         addon->mapped_page_base     = NULL;
         addon->mapped_page_bytes    = 0U;
         addon->ctrl                 = NULL;
+        addon->spy_snap             = NULL;
         addon->consumer.shared_ctrl = NULL;
     }
     if (addon->devmem_fd_valid != 0U && addon->devmem_fd >= 0) {
@@ -750,8 +751,9 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
         return A7R3_ERR_IO_OPEN;
     }
 
+    const uint32_t map_len = 2U * A7R3_PAGE_ALIGN_BYTES;
     void *page = tab7_mmap_phys(fd, (uint32_t)A7R3_AVCAM_PA_CAVE_START,
-                                A7R3_PAGE_ALIGN_BYTES, A7R3_PROT_RW);
+                                map_len, A7R3_PROT_RW);
     if (page == A7R3_MAP_FAILED || page == NULL) {
         (void)close(fd);
         return A7R3_ERR_IO_OPEN;
@@ -759,8 +761,9 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
 
     const volatile uint32_t *hdr_words = (const volatile uint32_t *)page;
     if (!tab7_cave_hdr_magic_matches(page) ||
-        hdr_words[4] != (uint32_t)A7R3_AVCAM_PA_RING_CTRL) {
-        (void)munmap(page, (size_t)A7R3_PAGE_ALIGN_BYTES);
+        hdr_words[4] != (uint32_t)A7R3_AVCAM_PA_RING_CTRL ||
+        hdr_words[12] != (uint32_t)A7R3_AVCAM_PA_SPY_SNAP) {
+        (void)munmap(page, (size_t)map_len);
         (void)close(fd);
         return A7R3_ERR_FW_MISMATCH;
     }
@@ -768,7 +771,7 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
     A7R3CrawRingCtrl *ctrl = (A7R3CrawRingCtrl *)((uint8_t *)page + 0x40U);
     st = a7r3_tab7_addon_init(addon, ctrl, &fsys_syms, NULL, A7R3_FSYS_SLOT1_MOUNT);
     if (st != A7R3_OK) {
-        (void)munmap(page, (size_t)A7R3_PAGE_ALIGN_BYTES);
+        (void)munmap(page, (size_t)map_len);
         (void)close(fd);
         return st;
     }
@@ -776,8 +779,57 @@ A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon) {
     addon->devmem_fd         = fd;
     addon->devmem_fd_valid   = 1U;
     addon->mapped_page_base  = page;
-    addon->mapped_page_bytes = A7R3_PAGE_ALIGN_BYTES;
+    addon->mapped_page_bytes = map_len;
+    addon->spy_snap          = (const A7R3SpyTelemetrySnapshot *)((const uint8_t *)page + A7R3_PAGE_ALIGN_BYTES);
     return A7R3_OK;
+}
+
+void a7r3_tab7_addon_attach_spy_snapshot(A7R3Tab7Addon *addon,
+                                         const A7R3SpyTelemetrySnapshot *ro_snap) {
+    if (!addon) {
+        return;
+    }
+    addon->spy_snap = ro_snap;
+}
+
+A7R3Status a7r3_tab7_addon_enter_spy_only(A7R3Tab7Addon *addon) {
+    if (!addon || !addon->ctrl) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    uint32_t st = TAB7_LOAD_ACQ(&addon->ctrl->state);
+    if (st == (uint32_t)A7R3_REC_STARTING ||
+        st == (uint32_t)A7R3_REC_RUNNING  ||
+        st == (uint32_t)A7R3_REC_STOPPING ||
+        st == (uint32_t)A7R3_REC_QUARANTINED ||
+        TAB7_LOAD_ACQ(&addon->clip_open) != 0U ||
+        TAB7_LOAD_ACQ(&addon->rec_requested) != 0U) {
+        return A7R3_ERR_BAD_STATE;
+    }
+    TAB7_STORE_REL(&addon->enabled_ui, 0U);
+    TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_ENTER_SPY);
+    return A7R3_OK;
+}
+
+A7R3Status a7r3_tab7_addon_request_spy_dmm_probe(A7R3Tab7Addon *addon) {
+    if (!addon || !addon->ctrl) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    if (TAB7_LOAD_ACQ(&addon->ctrl->state) != (uint32_t)A7R3_REC_SPY_ONLY) {
+        return A7R3_ERR_BAD_STATE;
+    }
+    TAB7_STORE_REL(&addon->ctrl->host_cmd, (uint32_t)A7R3_CMD_SPY_PROBE_DMM);
+    return A7R3_OK;
+}
+
+A7R3Status a7r3_tab7_addon_read_spy_snapshot(const A7R3Tab7Addon *addon,
+                                             A7R3SpyTelemetrySnapshot *out_copy) {
+    if (!addon || !out_copy) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    if (!addon->spy_snap) {
+        return A7R3_ERR_BAD_STATE;
+    }
+    return a7r3_spy_read_snapshot_page(addon->spy_snap, out_copy) ? A7R3_OK : A7R3_ERR_BAD_STATE;
 }
 
 /* ============================================================================
@@ -1254,6 +1306,38 @@ A7R3Status a7r3_craw_addon_run_stage3(uint32_t target_frames,
                                       A7R3BringupStageReport *out_report) {
     return a7r3_bringup_stage3_short_clip(&g_a7r3_tab7_singleton, target_frames,
                                           timeout_ms, out_report);
+}
+
+A7R3Status a7r3_craw_addon_enter_spy_only(void) {
+    return a7r3_tab7_addon_enter_spy_only(&g_a7r3_tab7_singleton);
+}
+
+A7R3Status a7r3_craw_addon_request_spy_dmm_probe(void) {
+    return a7r3_tab7_addon_request_spy_dmm_probe(&g_a7r3_tab7_singleton);
+}
+
+A7R3Status a7r3_craw_addon_read_spy_snapshot(A7R3SpyTelemetrySnapshot *out_copy) {
+    if (!out_copy) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    if (g_a7r3_tab7_singleton.spy_snap != NULL) {
+        return a7r3_tab7_addon_read_spy_snapshot(&g_a7r3_tab7_singleton, out_copy);
+    }
+    /* Pure read-only fallback (`O_RDONLY | O_SYNC` on `PA 0x047ED000`) for standalone Stage 3 probe */
+    int tmp_fd = open("/dev/mem", A7R3_O_RDONLY_SYNC);
+    if (tmp_fd < 0) {
+        return A7R3_ERR_IO_OPEN;
+    }
+    void *m = tab7_mmap_phys(tmp_fd, (uint32_t)A7R3_AVCAM_PA_SPY_SNAP,
+                             A7R3_PAGE_ALIGN_BYTES, A7R3_PROT_READ);
+    if (m == A7R3_MAP_FAILED || m == NULL) {
+        (void)close(tmp_fd);
+        return A7R3_ERR_IO_OPEN;
+    }
+    bool ok = a7r3_spy_read_snapshot_page((const A7R3SpyTelemetrySnapshot *)m, out_copy);
+    (void)munmap(m, (size_t)A7R3_PAGE_ALIGN_BYTES);
+    (void)close(tmp_fd);
+    return ok ? A7R3_OK : A7R3_ERR_BAD_STATE;
 }
 
 bool a7r3_is_im_elf_proc_identity(const char *cmdline_buf,

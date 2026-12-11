@@ -119,9 +119,10 @@ _Static_assert(offsetof(A7R3SonyCmnMenuItem, option_str)   == 0x24U, "option_str
  * ============================================================================ */
 
 typedef struct A7R3Tab7Addon {
-    A7R3LinuxConsumer  consumer;          /* Underlying Split-OS ADMA2 + WAV consumer */
-    A7R3CrawRingCtrl  *ctrl;              /* Mapped `O_SYNC` pointer to PA 0x047EC040 */
-    A7R3ClipCameraMeta clip_meta;         /* Exposure/WB/WAV-sync settings for next clip */
+    A7R3LinuxConsumer               consumer;  /* Underlying Split-OS ADMA2 + WAV consumer */
+    A7R3CrawRingCtrl               *ctrl;      /* Mapped `O_SYNC` pointer to PA 0x047EC040 */
+    const A7R3SpyTelemetrySnapshot *spy_snap;  /* Mapped `O_SYNC` pointer to PA 0x047ED000 */
+    A7R3ClipCameraMeta              clip_meta; /* Exposure/WB/WAV-sync settings for next clip */
 
     /* `/dev/mem` mapping bookkeeping (only populated when mapped from real camera RAM) */
     void              *mapped_page_base;
@@ -161,8 +162,20 @@ A7R3Status a7r3_tab7_addon_init(A7R3Tab7Addon *addon,
 A7R3Status a7r3_tab7_addon_resolve_camera_fsys(A7R3InfraFsysSymtab *out_syms);
 
 /* Open `/dev/mem` with `O_RDWR | O_SYNC` (`0x101002`), verify `A7R3_CAVE_HEADER_MAGIC` at
- * `PA 0x047EC000`, and bind `PA 0x047EC040` (`A7R3CrawRingCtrl`) on real camera Linux! */
+ * `PA 0x047EC000`, and bind `PA 0x047EC040` (`A7R3CrawRingCtrl`) + `PA 0x047ED000`
+ * (`A7R3SpyTelemetrySnapshot`, 8192B = 2 pages) on real camera Linux! */
 A7R3Status a7r3_tab7_addon_init_camera_ram(A7R3Tab7Addon *addon);
+
+/* Attach an explicit 4KB `SPY_ONLY` telemetry snapshot page (e.g. Host/QEMU offline test) */
+void       a7r3_tab7_addon_attach_spy_snapshot(A7R3Tab7Addon *addon,
+                                               const A7R3SpyTelemetrySnapshot *ro_snap);
+/* Request `LIRO` transition into `SPY_ONLY` read-only telemetry mode (refuses while recording) */
+A7R3Status a7r3_tab7_addon_enter_spy_only(A7R3Tab7Addon *addon);
+/* Trigger a one-shot non-blocking 27-pool DMM probe while in `SPY_ONLY` mode */
+A7R3Status a7r3_tab7_addon_request_spy_dmm_probe(A7R3Tab7Addon *addon);
+/* Seqlock-safe 32-bit word copy of the mapped 4KB `SPY_ONLY` telemetry snapshot page */
+A7R3Status a7r3_tab7_addon_read_spy_snapshot(const A7R3Tab7Addon *addon,
+                                             A7R3SpyTelemetrySnapshot *out_copy);
 
 /* Single non-blocking worker iteration (callable directly in tests or from `pthread` loop) */
 A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flushed_frames);
@@ -258,6 +271,9 @@ A7R3Status     a7r3_craw_addon_run_stage1(A7R3BringupStageReport *out_report);
 A7R3Status     a7r3_craw_addon_run_stage3(uint32_t target_frames,
                                           uint32_t timeout_ms,
                                           A7R3BringupStageReport *out_report);
+A7R3Status     a7r3_craw_addon_enter_spy_only(void);
+A7R3Status     a7r3_craw_addon_request_spy_dmm_probe(void);
+A7R3Status     a7r3_craw_addon_read_spy_snapshot(A7R3SpyTelemetrySnapshot *out_copy);
 
 #ifdef __cplusplus
 }

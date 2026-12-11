@@ -152,6 +152,10 @@ typedef const char *(*fn_tab7_val_label)(const A7R3Tab7Addon *, uint32_t);
 typedef A7R3Status (*fn_on_rec_btn)(A7R3Tab7Addon *, const A7R3ClipCameraMeta *);
 typedef void       (*fn_on_power_inact)(A7R3Tab7Addon *);
 typedef const A7R3SonyCmnMenuItem *(*fn_sony_cmn_root)(void);
+typedef void       (*fn_attach_spy_snap)(A7R3Tab7Addon *, const A7R3SpyTelemetrySnapshot *);
+typedef A7R3Status (*fn_enter_spy_only)(A7R3Tab7Addon *);
+typedef A7R3Status (*fn_req_spy_dmm_probe)(A7R3Tab7Addon *);
+typedef A7R3Status (*fn_read_spy_snap)(const A7R3Tab7Addon *, A7R3SpyTelemetrySnapshot *);
 
 typedef struct LoadedAddonApi {
     fn_addon_init          init;
@@ -167,6 +171,10 @@ typedef struct LoadedAddonApi {
     fn_on_rec_btn          on_rec_btn;
     fn_on_power_inact      on_power_inact;
     fn_sony_cmn_root       sony_cmn_root;
+    fn_attach_spy_snap     attach_spy_snap;
+    fn_enter_spy_only      enter_spy_only;
+    fn_req_spy_dmm_probe   req_spy_dmm_probe;
+    fn_read_spy_snap       read_spy_snap;
 } LoadedAddonApi;
 
 static int resolve_sym(void *dl, const char *name, void **out_fn) {
@@ -186,14 +194,45 @@ static int resolve_sym(void *dl, const char *name, void **out_fn) {
  * ============================================================================ */
 
 typedef struct SimHostContext {
-    A7R3CrawRingCtrl *ctrl;
-    uint8_t          *lpcm_buf;
-    volatile uint32_t stop_sim;
-    volatile uint32_t accepting_requests;
-    volatile uint32_t inflight_callbacks;
-    A7R3Tab7Addon    *addon;
-    LoadedAddonApi    api;
+    A7R3CrawRingCtrl         *ctrl;
+    A7R3SpyTelemetrySnapshot *spy_snap;
+    uint8_t                  *lpcm_buf;
+    volatile uint32_t         stop_sim;
+    volatile uint32_t         accepting_requests;
+    volatile uint32_t         inflight_callbacks;
+    A7R3Tab7Addon            *addon;
+    LoadedAddonApi            api;
 } SimHostContext;
+
+static void sim_publish_spy_snap(A7R3SpyTelemetrySnapshot *snap, bool probed_dmm) {
+    if (!snap) return;
+    uint32_t prev = HOST_LOAD_ACQ(&snap->seq_end);
+    uint32_t wip  = (prev + 1U) | 1U;
+    uint32_t done = wip + 1U;
+    snap->magic        = (uint32_t)A7R3_SPY_SNAP_MAGIC;
+    snap->struct_bytes = (uint32_t)sizeof(*snap);
+    snap->version      = A7R3_SPY_SNAP_VERSION;
+    HOST_STORE_REL(&snap->seq_begin, wip);
+    snap->preflight_ok        = 1U;
+    snap->sensor_w            = 2656U;
+    snap->sensor_h            = 1542U;
+    snap->hw_slot_bytes       = A7R3_CRAW_HW_SLOT_26K_BYTES;
+    snap->dmm_candidate_count = A7R3_DMM_CANDIDATE_POOL_COUNT;
+    snap->ctrl_state_mirror   = (uint32_t)A7R3_REC_SPY_ONLY;
+    snap->sample_count        = snap->sample_count + 1U;
+    snap->sample_flags        = A7R3_SPY_HAS_PREFLIGHT | A7R3_SPY_HAS_DFECORE | A7R3_SPY_HAS_DMM_STATIC;
+    if (probed_dmm) {
+        snap->dmm_probed           = 1U;
+        snap->dmm_probe_seq        = snap->dmm_probe_seq + 1U;
+        snap->dmm_usable_count     = 2U;
+        snap->dmm_best_pool_id     = A7R3_DMM_RAW_POOL_ID;
+        snap->dmm_largest_uc_bytes = 0x0F000000UL;
+        snap->sample_flags        |= A7R3_SPY_HAS_DMM_PROBE;
+    }
+    HOST_STORE_REL(&snap->seq_end, done);
+    snap->tail_magic = (uint32_t)A7R3_SPY_SNAP_MAGIC;
+    HOST_STORE_REL(&snap->seq_begin, done);
+}
 
 static void *sim_liro_thread(void *arg) {
     SimHostContext *ctx = (SimHostContext *)arg;
@@ -203,7 +242,20 @@ static void *sim_liro_thread(void *arg) {
         uint32_t hcmd = HOST_LOAD_ACQ(&c->host_cmd);
         uint32_t cur  = HOST_LOAD_ACQ(&c->state);
 
-        if (hcmd == (uint32_t)A7R3_CMD_ARM && cur == (uint32_t)A7R3_REC_IDLE) {
+        if (hcmd == (uint32_t)A7R3_CMD_ENTER_SPY &&
+            (cur == (uint32_t)A7R3_REC_IDLE || cur == (uint32_t)A7R3_REC_ARMED)) {
+            HOST_STORE_REL(&c->state, (uint32_t)A7R3_REC_SPY_ONLY);
+            sim_publish_spy_snap(ctx->spy_snap, false);
+            HOST_STORE_REL(&c->host_cmd, (uint32_t)A7R3_CMD_NONE);
+        } else if (cur == (uint32_t)A7R3_REC_SPY_ONLY) {
+            if (hcmd == (uint32_t)A7R3_CMD_DISARM || hcmd == (uint32_t)A7R3_CMD_STANDBY_INACT) {
+                HOST_STORE_REL(&c->state, (uint32_t)A7R3_REC_IDLE);
+                HOST_STORE_REL(&c->host_cmd, (uint32_t)A7R3_CMD_NONE);
+            } else if (hcmd == (uint32_t)A7R3_CMD_SPY_PROBE_DMM) {
+                sim_publish_spy_snap(ctx->spy_snap, true);
+                HOST_STORE_REL(&c->host_cmd, (uint32_t)A7R3_CMD_NONE);
+            }
+        } else if (hcmd == (uint32_t)A7R3_CMD_ARM && cur == (uint32_t)A7R3_REC_IDLE) {
             HOST_STORE_REL(&c->state, (uint32_t)A7R3_REC_ARMED);
             HOST_STORE_REL(&c->host_cmd, (uint32_t)A7R3_CMD_NONE);
         } else if (hcmd == (uint32_t)A7R3_CMD_DISARM &&
@@ -310,7 +362,11 @@ int main(int argc, char **argv) {
         resolve_sym(dl, "a7r3_tab7_get_current_value_label", (void **)&ctx.api.val_label) != 0 ||
         resolve_sym(dl, "a7r3_tab7_on_movie_rec_button", (void **)&ctx.api.on_rec_btn) != 0 ||
         resolve_sym(dl, "a7r3_tab7_on_power_inact",      (void **)&ctx.api.on_power_inact) != 0 ||
-        resolve_sym(dl, "a7r3_craw_addon_sony_cmn_root", (void **)&ctx.api.sony_cmn_root) != 0) {
+        resolve_sym(dl, "a7r3_craw_addon_sony_cmn_root", (void **)&ctx.api.sony_cmn_root) != 0 ||
+        resolve_sym(dl, "a7r3_tab7_addon_attach_spy_snapshot",   (void **)&ctx.api.attach_spy_snap) != 0 ||
+        resolve_sym(dl, "a7r3_tab7_addon_enter_spy_only",        (void **)&ctx.api.enter_spy_only) != 0 ||
+        resolve_sym(dl, "a7r3_tab7_addon_request_spy_dmm_probe", (void **)&ctx.api.req_spy_dmm_probe) != 0 ||
+        resolve_sym(dl, "a7r3_tab7_addon_read_spy_snapshot",     (void **)&ctx.api.read_spy_snap) != 0) {
         return 1;
     }
 
@@ -351,7 +407,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    A7R3SpyTelemetrySnapshot *spy_snap_page = (A7R3SpyTelemetrySnapshot *)calloc(1U, sizeof(*spy_snap_page));
+    A7R3SpyTelemetrySnapshot *spy_copy      = (A7R3SpyTelemetrySnapshot *)calloc(1U, sizeof(*spy_copy));
+    if (!spy_snap_page || !spy_copy) {
+        fprintf(stderr, "FAIL: OOM spy snapshot pages\n");
+        free(spy_snap_page);
+        free(spy_copy);
+        return 1;
+    }
+    ctx.api.attach_spy_snap(&addon, spy_snap_page);
+
     ctx.ctrl               = &shared_ctrl;
+    ctx.spy_snap           = spy_snap_page;
     ctx.lpcm_buf           = lpcm_buf;
     ctx.addon              = &addon;
     ctx.accepting_requests = 1U;
@@ -419,6 +486,43 @@ int main(int argc, char **argv) {
     }
     if (!ctx.api.utf8_label(A7R3_TAB7_RES_PAGE4_TITLE)) {
         fprintf(stderr, "FAIL: Page 4 title UTF-8 label missing\n");
+        return 1;
+    }
+
+    /* 1B. Exercise userland SPY_ONLY read-only telemetry round-trip via dlopen .so */
+    if (ctx.api.enter_spy_only(&addon) != A7R3_OK) {
+        fprintf(stderr, "FAIL: enter_spy_only failed\n");
+        return 1;
+    }
+    for (int w = 0; w < 100 && HOST_LOAD_ACQ(&shared_ctrl.state) != (uint32_t)A7R3_REC_SPY_ONLY; ++w) {
+        host_sleep_1ms();
+    }
+    if (HOST_LOAD_ACQ(&shared_ctrl.state) != (uint32_t)A7R3_REC_SPY_ONLY ||
+        ctx.api.is_grayout(&addon, A7R3_TAB7_PROC_ENABLE) != 1 ||
+        ctx.api.on_rec_btn(&addon, NULL) != A7R3_ERR_BAD_STATE ||
+        ctx.api.req_spy_dmm_probe(&addon) != A7R3_OK) {
+        fprintf(stderr, "FAIL: SPY_ONLY lockout or DMM probe request failed\n");
+        return 1;
+    }
+    for (int w = 0; w < 100 && HOST_LOAD_ACQ(&spy_snap_page->dmm_probed) == 0U; ++w) {
+        host_sleep_1ms();
+    }
+    if (ctx.api.read_spy_snap(&addon, spy_copy) != A7R3_OK ||
+        spy_copy->magic != A7R3_SPY_SNAP_MAGIC ||
+        spy_copy->tail_magic != A7R3_SPY_SNAP_MAGIC ||
+        spy_copy->seq_begin != spy_copy->seq_end ||
+        (spy_copy->seq_begin & 1U) != 0U ||
+        spy_copy->sensor_w != 2656U || spy_copy->dmm_probed != 1U ||
+        spy_copy->dmm_usable_count != 2U) {
+        fprintf(stderr, "FAIL: read_spy_snapshot verification failed\n");
+        return 1;
+    }
+    HOST_STORE_REL(&shared_ctrl.host_cmd, (uint32_t)A7R3_CMD_DISARM);
+    for (int w = 0; w < 100 && HOST_LOAD_ACQ(&shared_ctrl.state) != (uint32_t)A7R3_REC_IDLE; ++w) {
+        host_sleep_1ms();
+    }
+    if (HOST_LOAD_ACQ(&shared_ctrl.state) != (uint32_t)A7R3_REC_IDLE) {
+        fprintf(stderr, "FAIL: exiting SPY_ONLY back to IDLE failed\n");
         return 1;
     }
 
@@ -519,9 +623,11 @@ int main(int argc, char **argv) {
 
     HOST_STORE_REL(&ctx.stop_sim, 1U);
     pthread_join(sim_tid, NULL);
+    free(spy_copy);
+    free(spy_snap_page);
 
     /* Intentionally DO NOT call dlclose(dl), matching im.elf resident .so safety rule! */
-    printf("  [PASS] Pages 1-3 + Page 4 merged UI (LIRO offline & count=%u), RAM rec (%u frames, %u batches), mid-rec standby teardown (NO dlclose)\n",
+    printf("  [PASS] Pages 1-3 + Page 4 merged UI (LIRO offline & count=%u), SPY_ONLY seqlock, RAM rec (%u frames, %u batches), mid-rec standby teardown (NO dlclose)\n",
            (unsigned)root->sub_count,
            HOST_LOAD_ACQ(&shared_ctrl.written_frames),
            g_ram_fsys.direct_batches);
