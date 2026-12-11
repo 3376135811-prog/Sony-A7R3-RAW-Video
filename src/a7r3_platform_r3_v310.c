@@ -14,26 +14,31 @@
  * Resident Cave Sections (Placed deterministically by `linker/a7r3_liro_cave.ld`)
  *   0x647EC000 (PA 0x047EC000): g_a7r3_cave_header      (64 B)
  *   0x647EC040 (PA 0x047EC040): g_a7r3_shared_ring_ctrl (128 B = 2 x 64B cache lines)
- *   0x647ED000 (PA 0x047ED000): g_a7r3_cave_recorder & g_a7r3_cave_ctx (4KB aligned)
+ *   0x647ED000 (PA 0x047ED000): g_a7r3_spy_snapshot     (4096 B page-aligned)
+ *   0x647EE000 (PA 0x047EE000): g_a7r3_cave_recorder & g_a7r3_cave_ctx (4KB aligned)
  * ============================================================================ */
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__ELF__)
 #define A7R3_SEC_HEADER    __attribute__((section(".a7r3_header"), used, aligned(64)))
 #define A7R3_SEC_RING_CTRL __attribute__((section(".a7r3_ring_ctrl"), used, aligned(64)))
+#define A7R3_SEC_SPY_SNAP  __attribute__((section(".a7r3_spy_snap"), used, aligned(4096)))
 #define A7R3_SEC_STATE     __attribute__((section(".a7r3_state"), used))
 #elif defined(__GNUC__) || defined(__clang__)
 #define A7R3_SEC_HEADER    __attribute__((used, aligned(64)))
 #define A7R3_SEC_RING_CTRL __attribute__((used, aligned(64)))
+#define A7R3_SEC_SPY_SNAP  __attribute__((used, aligned(4096)))
 #define A7R3_SEC_STATE     __attribute__((used))
 #else
 #define A7R3_SEC_HEADER
 #define A7R3_SEC_RING_CTRL
+#define A7R3_SEC_SPY_SNAP
 #define A7R3_SEC_STATE
 #endif
 
-A7R3_SEC_RING_CTRL A7R3CrawRingCtrl    g_a7r3_shared_ring_ctrl;
-A7R3_SEC_STATE     A7R3CrawRecorder    g_a7r3_cave_recorder;
-A7R3_SEC_STATE     A7R3R3V310TargetCtx g_a7r3_cave_ctx;
+A7R3_SEC_RING_CTRL A7R3CrawRingCtrl         g_a7r3_shared_ring_ctrl;
+A7R3_SEC_SPY_SNAP  A7R3SpyTelemetrySnapshot g_a7r3_spy_snapshot;
+A7R3_SEC_STATE     A7R3CrawRecorder         g_a7r3_cave_recorder;
+A7R3_SEC_STATE     A7R3R3V310TargetCtx      g_a7r3_cave_ctx;
 A7R3_SEC_STATE     static volatile uintptr_t *g_a7r3_hooked_slot_ptr;
 A7R3_SEC_STATE     static volatile uintptr_t  g_a7r3_hooked_orig_fn;
 A7R3_SEC_STATE     static volatile uint32_t   g_a7r3_hook_tick_enabled;
@@ -57,7 +62,15 @@ A7R3_SEC_HEADER const A7R3CaveResidentHeader g_a7r3_cave_header = {
 #endif
     .default_slot_vma = (uint32_t)A7R3_VMA_LIRO_TICK_SLOT_YCPIN,
     .default_orig_vma = (uint32_t)A7R3_VMA_LIRO_TICK_ORIG_YCPIN,
-    .reserved_pad     = { 0U }
+    .spy_snap_pa      = (uint32_t)A7R3_AVCAM_PA_SPY_SNAP,
+    .spy_snap_vma     = (uint32_t)A7R3_AVCAM_VMA_SPY_SNAP,
+#if defined(__arm__) && defined(__ELF__)
+    .spy_sample_vma   = (uint32_t)(uintptr_t)&a7r3_r3v310_cave_spy_sample,
+    .spy_boot_vma     = (uint32_t)(uintptr_t)&a7r3_r3v310_cave_boot_spy_only
+#else
+    .spy_sample_vma   = 0U,
+    .spy_boot_vma     = 0U
+#endif
 };
 
 /* ============================================================================
@@ -126,9 +139,11 @@ static size_t v310_append_u32_pad(char *dst, size_t cap, size_t pos, uint32_t va
 #if defined(__GNUC__) || defined(__clang__)
 #define V310_LOAD_ACQ(ptr)       __atomic_load_n((ptr), __ATOMIC_ACQUIRE)
 #define V310_STORE_REL(ptr, val) __atomic_store_n((ptr), (val), __ATOMIC_RELEASE)
+#define V310_FENCE_SEQ()         __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #else
 #define V310_LOAD_ACQ(ptr)       (*(ptr))
 #define V310_STORE_REL(ptr, val) (*(ptr) = (val))
+#define V310_FENCE_SEQ()         ((void)0)
 #endif
 
 /* Clean Producer Cache Line 0 (+0x00..+0x3F) & Invalidate Consumer Cache Line 1 (+0x40..+0x7F)
@@ -213,6 +228,39 @@ static void v310_init_flush_both_cachelines(const A7R3CrawRingCtrl *ctrl) {
     }
 #else
     (void)ctrl;
+#endif
+}
+
+#if defined(__arm__) && !defined(__linux__)
+static uint32_t v310_spy_snap_phys_addr(const A7R3SpyTelemetrySnapshot *snap) {
+    if (snap == &g_a7r3_spy_snapshot) {
+        return (uint32_t)A7R3_AVCAM_PA_SPY_SNAP;
+    }
+    const a7r3_liro_virt_to_phys_fn va_to_pa =
+        (a7r3_liro_virt_to_phys_fn)(uintptr_t)A7R3_VMA_LIRO_VA_TO_PHYS;
+    return va_to_pa((const void *)snap);
+}
+#endif
+
+static void v310_flush_snap_range(const A7R3SpyTelemetrySnapshot *snap,
+                                  uint32_t off,
+                                  uint32_t bytes) {
+#if defined(__arm__) && !defined(__linux__)
+    if (!snap || off >= sizeof(*snap) || bytes == 0U || bytes > (sizeof(*snap) - off)) {
+        return;
+    }
+    uint32_t pa_base = v310_spy_snap_phys_addr(snap);
+    if (pa_base != 0U) {
+        const a7r3_liro_cache_op_fn flush_fn =
+            (a7r3_liro_cache_op_fn)(uintptr_t)A7R3_VMA_LIRO_CACHE_FLUSH;
+        __asm__ volatile("dsb sy" ::: "memory");
+        flush_fn(pa_base + off, bytes);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+#else
+    (void)snap;
+    (void)off;
+    (void)bytes;
 #endif
 }
 
@@ -390,6 +438,7 @@ static void r3v310_get_liro_syms(const A7R3R3V310TargetCtx *tc, A7R3LiroKernelSy
     out->trig_irq_mask       = (a7r3_dfecore_irq_ctl_fn)(uintptr_t)A7R3_VMA_CAMAIF_TRIG_IRQ_MASK;
     out->query_sensor_geom   = NULL;
     out->query_lpcm_ring     = NULL;
+    out->spy_read_mmio32     = NULL;
 }
 
 static void r3v310_extract_camaif_children(const A7R3R3V310TargetCtx *tc,
@@ -947,11 +996,17 @@ bool a7r3_normalize_lpcm_ring_addr(uint32_t base_val,
     return true;
 }
 
-static bool r3v310_read_live_sensor_geom(const A7R3R3V310TargetCtx *liro_ctx,
-                                         uint16_t *out_sw,
-                                         uint16_t *out_sh) {
+static bool r3v310_read_live_sensor_geom_ptrs(const A7R3R3V310TargetCtx *liro_ctx,
+                                              uint16_t *out_sw,
+                                              uint16_t *out_sh,
+                                              uint32_t *out_dfe_inst_vma,
+                                              uint32_t *out_mode_row_vma,
+                                              uint32_t *out_port5_desc_vma) {
     *out_sw = 0U;
     *out_sh = 0U;
+    if (out_dfe_inst_vma) *out_dfe_inst_vma = 0U;
+    if (out_mode_row_vma) *out_mode_row_vma = 0U;
+    if (out_port5_desc_vma) *out_port5_desc_vma = 0U;
     if (!liro_ctx) {
         return false;
     }
@@ -972,17 +1027,20 @@ static bool r3v310_read_live_sensor_geom(const A7R3R3V310TargetCtx *liro_ctx,
         !a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)dfe_inst, 0x2CU, 4U)) {
         return false;
     }
+    if (out_dfe_inst_vma) *out_dfe_inst_vma = (uint32_t)(uintptr_t)dfe_inst;
     const void *mode_row = NULL;
     v310_memcpy(&mode_row, dfe_inst + 0x14U, sizeof(void *));
     if (!mode_row || !a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)mode_row, 0x7CU, 4U)) {
         return false;
     }
+    if (out_mode_row_vma) *out_mode_row_vma = (uint32_t)(uintptr_t)mode_row;
     const a7r3_camaif_lookup_desc_fn lookup_fn =
         (a7r3_camaif_lookup_desc_fn)(uintptr_t)A7R3_VMA_CAMAIF_LOOKUP_DESC;
     const uint16_t *desc = lookup_fn(liro_ctx->camaif_port5_this, mode_row);
     if (!desc || !a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)desc, 0x20U, 2U)) {
         return false;
     }
+    if (out_port5_desc_vma) *out_port5_desc_vma = (uint32_t)(uintptr_t)desc;
     *out_sw = desc[3];
     *out_sh = desc[4];
     return (*out_sw != 0U && *out_sh != 0U);
@@ -991,8 +1049,24 @@ static bool r3v310_read_live_sensor_geom(const A7R3R3V310TargetCtx *liro_ctx,
 #endif
 }
 
-static bool r3v310_sync_live_lpcm_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl) {
-    if (!liro_ctx || !ctrl) {
+static bool r3v310_read_live_sensor_geom(const A7R3R3V310TargetCtx *liro_ctx,
+                                         uint16_t *out_sw,
+                                         uint16_t *out_sh) {
+    return r3v310_read_live_sensor_geom_ptrs(liro_ctx, out_sw, out_sh, NULL, NULL, NULL);
+}
+
+static bool r3v310_query_live_lpcm_normalized(A7R3R3V310TargetCtx *liro_ctx,
+                                              uint32_t *out_mgr_vma,
+                                              uint32_t *out_mgr_state,
+                                              uint32_t *out_ring_pa,
+                                              uint32_t *out_ring_sz,
+                                              uint32_t *out_wp_mod) {
+    if (out_mgr_vma)   *out_mgr_vma   = 0U;
+    if (out_mgr_state) *out_mgr_state = 0U;
+    if (out_ring_pa)   *out_ring_pa   = 0U;
+    if (out_ring_sz)   *out_ring_sz   = 0U;
+    if (out_wp_mod)    *out_wp_mod    = 0U;
+    if (!liro_ctx) {
         return false;
     }
     uint32_t raw_base = 0U, raw_sz = 0U, wp_raw = 0U;
@@ -1006,24 +1080,27 @@ static bool r3v310_sync_live_lpcm_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRi
     } else {
 #if defined(__arm__) && !defined(__linux__)
         /* Instruction-verified @ `0x635F2A5E..0x635F2A70`, `0x63606288`, `0x63C01B0A`, `0x63C060AC`:
-          *   `mgr = GetLpcmMgr(1)` (`0x641A3514`); if `[mgr + 0x1C] == 3`,
-          *   `QueryLpcmStatus(mgr, scratch104)` copies `mgr + 0x20` (`+0x08=DmmBlock.phys_addr,
-          *   +0x0C=byte_size, +0x10=live_wp, +0x1C=valid`) with zero heap/stack pressure! */
+         *   `mgr = GetLpcmMgr(1)` (`0x641A3514`); if `[mgr + 0x1C] == 3`,
+         *   `QueryLpcmStatus(mgr, scratch104)` copies `mgr + 0x20` (`+0x08=DmmBlock.phys_addr,
+         *   +0x0C=byte_size, +0x10=live_wp, +0x1C=valid`) with zero heap/stack pressure! */
         const a7r3_lpcm_get_mgr_fn get_mgr =
             (a7r3_lpcm_get_mgr_fn)(uintptr_t)A7R3_VMA_LPCM_GET_MGR;
         const a7r3_lpcm_query_status_fn query_st =
             (a7r3_lpcm_query_status_fn)(uintptr_t)A7R3_VMA_LPCM_QUERY_STATUS;
         va_to_pa = (a7r3_liro_virt_to_phys_fn)(uintptr_t)A7R3_VMA_LIRO_VA_TO_PHYS;
         uint8_t *mgr = (uint8_t *)get_mgr(1U);
-        if (mgr && a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)mgr, 0x88U, 4U) &&
-            mgr[0x1CU] == 3U) {
-            v310_memzero(liro_ctx->lpcm_status_scratch, 104U);
-            if (query_st(mgr, liro_ctx->lpcm_status_scratch) == 0 &&
-                liro_ctx->lpcm_status_scratch[0x1CU] != 0U) {
-                v310_memcpy(&raw_base, liro_ctx->lpcm_status_scratch + 0x08U, 4U);
-                v310_memcpy(&raw_sz,   liro_ctx->lpcm_status_scratch + 0x0CU, 4U);
-                v310_memcpy(&wp_raw,   liro_ctx->lpcm_status_scratch + 0x10U, 4U);
-                got_live = true;
+        if (mgr && a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)mgr, 0x88U, 4U)) {
+            if (out_mgr_vma)   *out_mgr_vma   = (uint32_t)(uintptr_t)mgr;
+            if (out_mgr_state) *out_mgr_state = (uint32_t)mgr[0x1CU];
+            if (mgr[0x1CU] == 3U) {
+                v310_memzero(liro_ctx->lpcm_status_scratch, 104U);
+                if (query_st(mgr, liro_ctx->lpcm_status_scratch) == 0 &&
+                    liro_ctx->lpcm_status_scratch[0x1CU] != 0U) {
+                    v310_memcpy(&raw_base, liro_ctx->lpcm_status_scratch + 0x08U, 4U);
+                    v310_memcpy(&raw_sz,   liro_ctx->lpcm_status_scratch + 0x0CU, 4U);
+                    v310_memcpy(&wp_raw,   liro_ctx->lpcm_status_scratch + 0x10U, 4U);
+                    got_live = true;
+                }
             }
         }
 #endif
@@ -1034,7 +1111,21 @@ static bool r3v310_sync_live_lpcm_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRi
                                                     &ring_pa, &ring_sz, &wp_mod)) {
         return false;
     }
+    if (out_ring_pa) *out_ring_pa = ring_pa;
+    if (out_ring_sz) *out_ring_sz = ring_sz;
+    if (out_wp_mod)  *out_wp_mod  = wp_mod;
+    return true;
+}
 
+static bool r3v310_sync_live_lpcm_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl) {
+    if (!liro_ctx || !ctrl) {
+        return false;
+    }
+    uint32_t ring_pa = 0U, ring_sz = 0U, wp_mod = 0U;
+    if (!r3v310_query_live_lpcm_normalized(liro_ctx, NULL, NULL,
+                                           &ring_pa, &ring_sz, &wp_mod)) {
+        return false;
+    }
     V310_STORE_REL(&ctrl->lpcm_phys_base,  ring_pa);
     V310_STORE_REL(&ctrl->lpcm_ring_bytes, ring_sz);
     V310_STORE_REL(&ctrl->lpcm_write_off,  wp_mod);
@@ -1112,7 +1203,8 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
     /* Re-entrancy & Fail-Closed Quarantine guard: never double-allocate DMM or restart
      * if a prior stop left hardware DMA unsettled (`dma_quarantined == true`)! */
     uint32_t cur_st = V310_LOAD_ACQ(&ctrl->state);
-    if (liro_ctx->dmm_allocated || liro_ctx->dma_quarantined ||
+    if (liro_ctx->spy_only || cur_st == (uint32_t)A7R3_REC_SPY_ONLY ||
+        liro_ctx->dmm_allocated || liro_ctx->dma_quarantined ||
         (cur_st != (uint32_t)A7R3_REC_ARMED &&
          cur_st != (uint32_t)A7R3_REC_IDLE &&
          cur_st != (uint32_t)A7R3_REC_ERROR)) {
@@ -1374,6 +1466,9 @@ void a7r3_liro_producer_on_standby_inact(A7R3R3V310TargetCtx *liro_ctx, A7R3Craw
     if (liro_ctx->dmm_allocated && !a7r3_liro_producer_is_consumer_busy(ctrl)) {
         a7r3_liro_producer_release_ring(liro_ctx, ctrl);
     }
+    liro_ctx->spy_only            = false;
+    liro_ctx->spy_dmm_cmd_latched = false;
+    liro_ctx->start_cmd_latched   = false;
     if (!liro_ctx->dma_quarantined && !liro_ctx->dmm_allocated &&
         (V310_LOAD_ACQ(&ctrl->state) != (uint32_t)A7R3_REC_IDLE ||
          V310_LOAD_ACQ(&ctrl->ring_phys_base) != 0U ||
@@ -1398,8 +1493,38 @@ void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ct
     if (cmd != A7R3_CMD_START_REC) {
         liro_ctx->start_cmd_latched = false;
     }
+    if (cmd != A7R3_CMD_SPY_PROBE_DMM) {
+        liro_ctx->spy_dmm_cmd_latched = false;
+    }
     if (cmd == A7R3_CMD_STANDBY_INACT) {
         a7r3_liro_producer_on_standby_inact(liro_ctx, ctrl);
+        return;
+    }
+
+    if (st == (uint32_t)A7R3_REC_SPY_ONLY || liro_ctx->spy_only) {
+        if (cmd == A7R3_CMD_DISARM) {
+            liro_ctx->spy_only            = false;
+            liro_ctx->spy_dmm_cmd_latched = false;
+            V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_IDLE);
+            v310_sync_producer_cacheline(ctrl);
+            return;
+        }
+        if (cmd == A7R3_CMD_START_REC || cmd == A7R3_CMD_ARM) {
+            if (!liro_ctx->start_cmd_latched) {
+                if (cmd == A7R3_CMD_START_REC) {
+                    liro_ctx->start_cmd_latched = true;
+                }
+                g_a7r3_spy_snapshot.rejected_write_cmds =
+                    g_a7r3_spy_snapshot.rejected_write_cmds + 1U;
+            }
+            V310_STORE_REL(&ctrl->last_hw_err, (int32_t)A7R3_ERR_BAD_STATE);
+            v310_sync_producer_cacheline(ctrl);
+        }
+        bool do_probe = (cmd == A7R3_CMD_SPY_PROBE_DMM && !liro_ctx->spy_dmm_cmd_latched);
+        if (do_probe) {
+            liro_ctx->spy_dmm_cmd_latched = true;
+        }
+        (void)a7r3_liro_spy_sample(liro_ctx, ctrl, &g_a7r3_spy_snapshot, do_probe);
         return;
     }
 
@@ -1422,7 +1547,17 @@ void a7r3_liro_producer_tick(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ct
     if (st == (uint32_t)A7R3_REC_IDLE ||
         st == (uint32_t)A7R3_REC_ARMED ||
         st == (uint32_t)A7R3_REC_ERROR) {
-        if (cmd == A7R3_CMD_DISARM && st != (uint32_t)A7R3_REC_IDLE) {
+        if (cmd == A7R3_CMD_ENTER_SPY && !liro_ctx->dmm_allocated && !liro_ctx->dma_quarantined) {
+            liro_ctx->spy_only            = true;
+            liro_ctx->spy_dmm_cmd_latched = false;
+            liro_ctx->start_cmd_latched   = false;
+            V310_STORE_REL(&ctrl->last_hw_err, 0);
+            V310_STORE_REL(&ctrl->ring_phys_base, 0U);
+            V310_STORE_REL(&ctrl->active_pool_id, 0U);
+            V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_SPY_ONLY);
+            v310_sync_producer_cacheline(ctrl);
+            (void)a7r3_liro_spy_sample(liro_ctx, ctrl, &g_a7r3_spy_snapshot, false);
+        } else if (cmd == A7R3_CMD_DISARM && st != (uint32_t)A7R3_REC_IDLE) {
             V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_IDLE);
             v310_sync_producer_cacheline(ctrl);
         } else if (cmd == A7R3_CMD_ARM &&
@@ -1675,6 +1810,507 @@ uint32_t a7r3_liro_stage2_probe_dmm_pools(A7R3R3V310TargetCtx *liro_ctx,
         }
     }
     return usable_cnt;
+}
+
+/* ============================================================================
+ * 2b. `SPY_ONLY` Read-Only Telemetry Sampling & Page-Aligned Seqlock Reader
+ * ============================================================================ */
+
+bool a7r3_is_valid_spy_mmio_addr(uint32_t mmio_addr) {
+    if ((mmio_addr & 3U) != 0U) {
+        return false;
+    }
+    if ((mmio_addr >= (uint32_t)A7R3_MMIO_CAMAIF_SUBDMA_BASE &&
+         mmio_addr < (uint32_t)A7R3_MMIO_CAMAIF_SUBDMA_BASE + 0x1000UL) ||
+        (mmio_addr >= (uint32_t)A7R3_MMIO_CAMRDC0_BASE &&
+         mmio_addr < (uint32_t)A7R3_MMIO_CAMRDC0_BASE + 0x1000UL) ||
+        (mmio_addr >= (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA &&
+         mmio_addr < (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA + 0x1000UL) ||
+        (mmio_addr >= (uint32_t)A7R3_MMIO_CAMAIF_SUBDMA_B4 &&
+         mmio_addr < (uint32_t)A7R3_MMIO_CAMAIF_SUBDMA_B4 + 0x1000UL)) {
+        return true;
+    }
+    return (mmio_addr == (uint32_t)A7R3_MMIO_DFE_INT_EVENT_EN ||
+            mmio_addr == (uint32_t)A7R3_MMIO_DFE_INT_STATUS   ||
+            mmio_addr == (uint32_t)A7R3_MMIO_DFE_INT_CPU_EN   ||
+            mmio_addr == (uint32_t)A7R3_MMIO_DFE_INT_IRQ_STAT);
+}
+
+static bool v310_spy_read_mmio32(const A7R3R3V310TargetCtx *tc,
+                                 uint32_t mmio_addr,
+                                 uint32_t *out_val) {
+    if (!out_val) {
+        return false;
+    }
+    *out_val = 0U;
+    if (!a7r3_is_valid_spy_mmio_addr(mmio_addr)) {
+        return false;
+    }
+    if (tc && tc->has_custom_liro_syms) {
+        if (tc->liro_syms.spy_read_mmio32) {
+            return tc->liro_syms.spy_read_mmio32(mmio_addr, out_val);
+        }
+        return false;
+    }
+#if defined(__arm__) && !defined(__linux__)
+    const volatile uint32_t *reg = (const volatile uint32_t *)(uintptr_t)mmio_addr;
+    *out_val = *reg;
+    return true;
+#else
+    return false;
+#endif
+}
+
+static uint32_t v310_spy_sample_camaif(const A7R3R3V310TargetCtx *tc,
+                                       A7R3SpyTelemetrySnapshot *snap,
+                                       void **out_sub_dma,
+                                       void **out_cam_rdc0) {
+    *out_sub_dma  = NULL;
+    *out_cam_rdc0 = NULL;
+    void *camaif_this = tc ? tc->camaif_port5_this : NULL;
+    snap->camaif_this_vma     = (uint32_t)(uintptr_t)camaif_this;
+    snap->camaif_vptr         = 0U;
+    snap->camaif_port_id      = 0U;
+    snap->camaif_started_flag = 0U;
+    snap->subdma_this_vma     = 0U;
+    snap->subdma_mmio_base    = 0U;
+    snap->subdma_ch_idx       = 0U;
+    snap->subdma_cur_pa       = 0U;
+    snap->subdma_ch_ctrl      = 0U;
+    snap->subdma_ch_status    = 0U;
+    snap->subdma_start_pa     = 0U;
+    snap->subdma_line_bytes   = 0U;
+    snap->subdma_lines_minus_1        = 0U;
+    snap->subdma_frame_step_bytes     = 0U;
+    snap->subdma_ring_frames_minus_1  = 0U;
+    snap->subdma_outer_repeat_minus_1 = 0U;
+
+    if (!camaif_this) {
+        return 0U;
+    }
+#if defined(__arm__) && !defined(__linux__)
+    if (!a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)camaif_this, 0x18U, 4U)) {
+        return 0U;
+    }
+#endif
+    uint32_t flags = A7R3_SPY_HAS_CAMAIF;
+#if UINTPTR_MAX > 0xFFFFFFFFUL
+    if (tc && tc->has_custom_liro_syms) {
+        const A7R3HostSimCamAif *sim = (const A7R3HostSimCamAif *)camaif_this;
+        snap->camaif_vptr         = sim->vptr;
+        snap->camaif_port_id      = (uint32_t)sim->port_id;
+        snap->camaif_started_flag = (uint32_t)sim->started_flag;
+        *out_sub_dma              = (void *)sim->sub_dma;
+        *out_cam_rdc0             = sim->cam_rdc0;
+    } else
+#endif
+    {
+        const uint8_t *aif = (const uint8_t *)camaif_this;
+        uint32_t vptr = 0U;
+        v310_memcpy(&vptr, aif + 0x00U, sizeof(uint32_t));
+        snap->camaif_vptr         = vptr;
+        snap->camaif_port_id      = (uint32_t)aif[0x08U];
+        snap->camaif_started_flag = (uint32_t)aif[0x14U];
+        r3v310_extract_camaif_children(tc, camaif_this, out_sub_dma, out_cam_rdc0);
+    }
+
+    void *sub_dma = *out_sub_dma;
+    snap->subdma_this_vma = (uint32_t)(uintptr_t)sub_dma;
+    if (!sub_dma) {
+        return flags;
+    }
+#if defined(__arm__) && !defined(__linux__)
+    if (!a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)sub_dma, 0x0CU, 4U)) {
+        return flags;
+    }
+#endif
+    uint32_t sd_mmio = 0U;
+    uint32_t sd_ch   = 0U;
+#if UINTPTR_MAX > 0xFFFFFFFFUL
+    if (tc && tc->has_custom_liro_syms) {
+        const A7R3HostSimSubDma *sd = (const A7R3HostSimSubDma *)sub_dma;
+        sd_mmio = sd->sim_mmio_base;
+        if (sd_mmio == 0U && sd->mmio_holder && *sd->mmio_holder) {
+            sd_mmio = (uint32_t)(uintptr_t)(*sd->mmio_holder);
+        }
+        sd_ch = (uint32_t)sd->ch_idx;
+    } else
+#endif
+    {
+        const uint8_t *sd = (const uint8_t *)sub_dma;
+        v310_memcpy(&sd_mmio, sd + 0x04U, sizeof(uint32_t));
+        sd_ch = (uint32_t)sd[0x08U];
+    }
+    snap->subdma_mmio_base = sd_mmio;
+    snap->subdma_ch_idx    = sd_ch;
+    if (sd_mmio != 0U && sd_ch < 16U) {
+        uint32_t ch_base = sd_mmio + A7R3_AIF_SUBDMA_CH_BASE_OFF +
+                           (sd_ch * A7R3_AIF_SUBDMA_CH_STRIDE);
+        uint32_t v = 0U;
+        if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_CUR_PA, &v)) {
+            snap->subdma_cur_pa = v;
+            flags |= A7R3_SPY_HAS_SUBDMA;
+        }
+        if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_CTRL, &v)) {
+            snap->subdma_ch_ctrl = v;
+        }
+        if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_STATUS, &v)) {
+            snap->subdma_ch_status = v;
+        }
+        if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_START_PA, &v)) {
+            snap->subdma_start_pa = v;
+        }
+        if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_LINE_BYTES, &v)) {
+            snap->subdma_line_bytes = v;
+        }
+        if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_LINES_M1, &v)) {
+            snap->subdma_lines_minus_1 = v;
+        }
+        if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_FRAME_STEP, &v)) {
+            snap->subdma_frame_step_bytes = v;
+        }
+        if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_RING_FM1, &v)) {
+            snap->subdma_ring_frames_minus_1 = v;
+        }
+        if (v310_spy_read_mmio32(tc, ch_base + A7R3_AIF_SUBDMA_OFF_OUTER_RPT, &v)) {
+            snap->subdma_outer_repeat_minus_1 = v;
+        }
+    }
+    return flags;
+}
+
+static uint32_t v310_spy_sample_camrdc0(const A7R3R3V310TargetCtx *tc,
+                                        void *cam_rdc0,
+                                        A7R3SpyTelemetrySnapshot *snap) {
+    snap->camrdc0_this_vma     = (uint32_t)(uintptr_t)cam_rdc0;
+    snap->camrdc0_vptr         = 0U;
+    snap->camrdc0_mmio_base    = 0U;
+    snap->camrdc0_enc_mode     = 0U;
+    snap->camrdc0_curve_ctrl   = 0U;
+    snap->camrdc0_block_cnt_m1 = 0U;
+    snap->camrdc0_size_reg     = 0U;
+    snap->camrdc0_ctrl_mode    = 0U;
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        snap->camrdc0_curve_regs[i] = 0U;
+    }
+    if (!cam_rdc0) {
+        return 0U;
+    }
+#if defined(__arm__) && !defined(__linux__)
+    if (!a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)cam_rdc0, 0x08U, 4U)) {
+        return 0U;
+    }
+#endif
+    uint32_t rdc_vptr = 0U, raw_base = 0U;
+#if UINTPTR_MAX > 0xFFFFFFFFUL
+    if (tc && tc->has_custom_liro_syms) {
+        const A7R3HostSimCamRdc0 *rdc = (const A7R3HostSimCamRdc0 *)cam_rdc0;
+        rdc_vptr = rdc->vptr;
+        raw_base = rdc->mmio_base;
+    } else
+#endif
+    {
+        const uint8_t *rdc = (const uint8_t *)cam_rdc0;
+        v310_memcpy(&rdc_vptr, rdc + 0x00U, sizeof(uint32_t));
+        v310_memcpy(&raw_base, rdc + 0x04U, sizeof(uint32_t));
+    }
+    uint32_t rdc_mmio = (raw_base == 0xFC000000UL) ? (uint32_t)A7R3_MMIO_CAMRDC0_BASE : raw_base;
+    snap->camrdc0_vptr      = rdc_vptr;
+    snap->camrdc0_mmio_base = rdc_mmio;
+    if (rdc_mmio == 0U) {
+        return 0U;
+    }
+
+    uint32_t flags = 0U, v = 0U;
+    if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_ENC_MODE, &v)) {
+        snap->camrdc0_enc_mode = v;
+        flags |= A7R3_SPY_HAS_CAMRDC0;
+    }
+    if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_MODE0, &v)) {
+        snap->camrdc0_ctrl_mode = v;
+    }
+    if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_CURVE_CTL, &v)) {
+        snap->camrdc0_curve_ctrl = v;
+    }
+    if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_BLK_CNT_M1, &v)) {
+        snap->camrdc0_block_cnt_m1 = v;
+    }
+    if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_OUT_DIM_M1, &v)) {
+        snap->camrdc0_size_reg = v;
+    }
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        if (v310_spy_read_mmio32(tc, rdc_mmio + A7R3_CAMRDC0_OFF_CURVE0 + (i * 4U), &v)) {
+            snap->camrdc0_curve_regs[i] = v;
+        }
+    }
+    return flags;
+}
+
+static uint32_t v310_spy_sample_dfecore_lpcm(A7R3R3V310TargetCtx *tc,
+                                             A7R3SpyTelemetrySnapshot *snap) {
+    uint32_t flags = 0U;
+    uint16_t sw = 0U, sh = 0U;
+    uint32_t dfe_vma = 0U, row_vma = 0U, desc_vma = 0U;
+    bool got_geom = r3v310_read_live_sensor_geom_ptrs(tc, &sw, &sh,
+                                                     &dfe_vma, &row_vma, &desc_vma);
+    snap->dfe_core_inst_vma = dfe_vma;
+    snap->dfe_mode_row_vma  = row_vma;
+    snap->port5_desc_vma    = desc_vma;
+    snap->sensor_w          = sw;
+    snap->sensor_h          = sh;
+    if (got_geom) {
+        A7R3CrawPresetId rec = a7r3_adapt_preset_to_sensor_geom(A7R3_PRESET_26K_16_9_24P, sw, sh);
+        snap->recommended_preset_id = (uint32_t)rec;
+        snap->hw_slot_bytes         = A7R3_HW_SLOT_BYTES(sw, sh);
+        flags |= A7R3_SPY_HAS_DFECORE;
+    } else {
+        snap->recommended_preset_id = (uint32_t)A7R3_PRESET_COUNT;
+        snap->hw_slot_bytes         = 0U;
+    }
+
+    uint32_t mgr_vma = 0U, mgr_st = 0U, lpcm_pa = 0U, lpcm_sz = 0U, lpcm_wp = 0U;
+    bool got_lpcm = r3v310_query_live_lpcm_normalized(tc, &mgr_vma, &mgr_st,
+                                                     &lpcm_pa, &lpcm_sz, &lpcm_wp);
+    snap->lpcm_mgr_vma    = mgr_vma;
+    snap->lpcm_mgr_state  = mgr_st;
+    snap->lpcm_valid      = got_lpcm ? 1U : 0U;
+    snap->lpcm_phys_base  = lpcm_pa;
+    snap->lpcm_ring_bytes = lpcm_sz;
+    snap->lpcm_write_off  = lpcm_wp;
+    if (got_lpcm) {
+        flags |= A7R3_SPY_HAS_LPCM;
+    }
+    return flags;
+}
+
+static uint32_t v310_spy_sample_dmm(A7R3R3V310TargetCtx *tc,
+                                    A7R3SpyTelemetrySnapshot *snap,
+                                    bool probe_dmm_pools) {
+    snap->dmm_candidate_count = A7R3_DMM_CANDIDATE_POOL_COUNT;
+    if (!probe_dmm_pools) {
+        if (snap->dmm_probed != 0U) {
+            return A7R3_SPY_HAS_DMM_STATIC | A7R3_SPY_HAS_DMM_PROBE;
+        }
+        snap->dmm_probed           = 0U;
+        snap->dmm_usable_count     = 0U;
+        snap->dmm_best_pool_id     = 0U;
+        snap->dmm_largest_uc_bytes = 0U;
+        snap->dmm_total_uc_bytes   = 0U;
+        for (uint32_t i = 0U; i < A7R3_DMM_CANDIDATE_POOL_COUNT; ++i) {
+            snap->dmm_pools[i].pool_id      = k_r3v310_dmm_pool_candidates[i].pool_id;
+            snap->dmm_pools[i].is_uc_valid  = 0U;
+            snap->dmm_pools[i].alloc_err    = -1;
+            snap->dmm_pools[i].static_bytes = k_r3v310_dmm_pool_candidates[i].static_bytes;
+            snap->dmm_pools[i].phys_addr    = 0U;
+            snap->dmm_pools[i].alloc_bytes  = 0U;
+        }
+        return A7R3_SPY_HAS_DMM_STATIC;
+    }
+
+    if (tc->dmm_allocated || tc->dma_quarantined) {
+        return (snap->dmm_probed != 0U)
+            ? (A7R3_SPY_HAS_DMM_STATIC | A7R3_SPY_HAS_DMM_PROBE)
+            : A7R3_SPY_HAS_DMM_STATIC;
+    }
+
+    uint32_t usable_cnt = a7r3_liro_stage2_probe_dmm_pools(
+        tc, snap->dmm_pools, A7R3_DMM_CANDIDATE_POOL_COUNT);
+    uint32_t best_id = 0U, largest = 0U, total = 0U;
+    for (uint32_t i = 0U; i < A7R3_DMM_CANDIDATE_POOL_COUNT; ++i) {
+        if (snap->dmm_pools[i].is_uc_valid != 0U) {
+            uint32_t b = snap->dmm_pools[i].alloc_bytes;
+            if (b > largest) {
+                largest = b;
+                best_id = (uint32_t)snap->dmm_pools[i].pool_id;
+            }
+            if (total > UINT32_MAX - b) {
+                total = UINT32_MAX;
+            } else {
+                total += b;
+            }
+        }
+    }
+    snap->dmm_probed           = 1U;
+    snap->dmm_usable_count     = usable_cnt;
+    snap->dmm_best_pool_id     = best_id;
+    snap->dmm_largest_uc_bytes = largest;
+    snap->dmm_total_uc_bytes   = total;
+    snap->dmm_probe_seq        = snap->dmm_probe_seq + 1U;
+    return A7R3_SPY_HAS_DMM_STATIC | A7R3_SPY_HAS_DMM_PROBE;
+}
+
+A7R3Status a7r3_liro_spy_sample(A7R3R3V310TargetCtx *liro_ctx,
+                                A7R3CrawRingCtrl *ctrl,
+                                A7R3SpyTelemetrySnapshot *snap,
+                                bool probe_dmm_pools) {
+    if (!liro_ctx || !snap) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+
+    uint32_t prev_end   = V310_LOAD_ACQ(&snap->seq_end);
+    uint32_t prev_begin = V310_LOAD_ACQ(&snap->seq_begin);
+    uint32_t base_seq   = (prev_begin > prev_end) ? prev_begin : prev_end;
+    uint32_t wip_seq    = (base_seq + 1U) | 1U;
+    uint32_t done_seq   = wip_seq + 1U;
+    uint32_t prev_cnt   = snap->sample_count;
+
+    /* Commit Step 1: publish odd `seq_begin` in Cache Line 0 to DDR BEFORE touching payload */
+    snap->magic        = (uint32_t)A7R3_SPY_SNAP_MAGIC;
+    snap->struct_bytes = (uint32_t)sizeof(*snap);
+    snap->version      = A7R3_SPY_SNAP_VERSION;
+    V310_STORE_REL(&snap->seq_begin, wip_seq);
+    V310_FENCE_SEQ();
+    v310_flush_snap_range(snap, 0U, 64U);
+
+    uint32_t flags = 0U;
+    A7R3Status pf = r3v310_verify_boot_v310_rom(liro_ctx->camaif_port5_this);
+    void *sub_dma = NULL, *cam_rdc0 = NULL;
+    flags |= v310_spy_sample_camaif(liro_ctx, snap, &sub_dma, &cam_rdc0);
+    flags |= v310_spy_sample_camrdc0(liro_ctx, cam_rdc0, snap);
+    flags |= v310_spy_sample_dfecore_lpcm(liro_ctx, snap);
+
+    uint32_t dfe_st = 0U, dfe_cpu = 0U, dfe_evt = 0U;
+    if (v310_spy_read_mmio32(liro_ctx, (uint32_t)A7R3_MMIO_DFE_INT_STATUS, &dfe_st)) {
+        flags |= A7R3_SPY_HAS_DFE_INT;
+    }
+    if (v310_spy_read_mmio32(liro_ctx, (uint32_t)A7R3_MMIO_DFE_INT_CPU_EN, &dfe_cpu)) {
+        flags |= A7R3_SPY_HAS_DFE_INT;
+    }
+    if (v310_spy_read_mmio32(liro_ctx, (uint32_t)A7R3_MMIO_DFE_INT_EVENT_EN, &dfe_evt)) {
+        flags |= A7R3_SPY_HAS_DFE_INT;
+    }
+    snap->dfe_int_status   = dfe_st;
+    snap->dfe_int_cpu_en   = dfe_cpu;
+    snap->dfe_int_event_en = dfe_evt;
+
+    flags |= v310_spy_sample_dmm(liro_ctx, snap, probe_dmm_pools);
+
+    bool hw_ok = (pf == A7R3_OK);
+    if (hw_ok && snap->camaif_vptr != 0U &&
+        (snap->camaif_vptr != (uint32_t)A7R3_VMA_CAMAIF_VTABLE ||
+         snap->camaif_port_id != A7R3_CAMAIF_PORT5_ID ||
+         sub_dma == NULL)) {
+        hw_ok = false;
+        pf    = A7R3_ERR_FW_MISMATCH;
+    }
+    if (hw_ok) {
+        flags |= A7R3_SPY_HAS_PREFLIGHT;
+    }
+
+    snap->preflight_ok      = hw_ok ? 1U : 0U;
+    snap->last_err          = (int32_t)pf;
+    snap->sample_flags      = flags;
+    snap->sample_count      = prev_cnt + 1U;
+    snap->ctrl_state_mirror = ctrl ? V310_LOAD_ACQ(&ctrl->state) : (uint32_t)A7R3_REC_SPY_ONLY;
+
+    /* Commit Step 2: flush payload & even `seq_end`/`tail_magic` [64..4095] FIRST, then `seq_begin` */
+    V310_STORE_REL(&snap->seq_end, done_seq);
+    snap->tail_magic = (uint32_t)A7R3_SPY_SNAP_MAGIC;
+    V310_FENCE_SEQ();
+    v310_flush_snap_range(snap, 64U, (uint32_t)sizeof(*snap) - 64U);
+
+    V310_STORE_REL(&snap->seq_begin, done_seq);
+    V310_FENCE_SEQ();
+    v310_flush_snap_range(snap, 0U, 64U);
+
+    return hw_ok ? A7R3_OK : pf;
+}
+
+A7R3Status a7r3_liro_spy_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_port5_this) {
+    if (!liro_ctx) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    if (liro_ctx->dmm_allocated || liro_ctx->dma_quarantined) {
+        return A7R3_ERR_BAD_STATE;
+    }
+#if defined(__arm__) && !defined(__linux__)
+    if (!camaif_port5_this) {
+        camaif_port5_this = (void *)(uintptr_t)A7R3_VMA_CAMAIF_PORT5_INST;
+    }
+#endif
+    if (!camaif_port5_this) {
+        return A7R3_ERR_INVALID_ARG;
+    }
+    A7R3Status pf = r3v310_verify_boot_v310_rom(camaif_port5_this);
+    if (pf != A7R3_OK) {
+        return pf;
+    }
+
+    A7R3LiroKernelSymtab saved_syms;
+    v310_memcpy(&saved_syms, &liro_ctx->liro_syms, sizeof(saved_syms));
+    bool had_custom                = liro_ctx->has_custom_liro_syms;
+    v310_memzero(liro_ctx, sizeof(*liro_ctx));
+    liro_ctx->camaif_port5_this    = camaif_port5_this;
+    v310_memcpy(&liro_ctx->liro_syms, &saved_syms, sizeof(saved_syms));
+    liro_ctx->has_custom_liro_syms = had_custom;
+    liro_ctx->spy_only             = true;
+
+    v310_memzero(&g_a7r3_shared_ring_ctrl, sizeof(g_a7r3_shared_ring_ctrl));
+    g_a7r3_shared_ring_ctrl.magic       = A7R3_RING_CTRL_MAGIC;
+    g_a7r3_shared_ring_ctrl.state       = (uint32_t)A7R3_REC_SPY_ONLY;
+    g_a7r3_shared_ring_ctrl.preset_id   = (uint32_t)A7R3_PRESET_26K_16_9_24P;
+    g_a7r3_shared_ring_ctrl.frame_bytes = A7R3_CRAW_HW_SLOT_26K_BYTES;
+    g_a7r3_shared_ring_ctrl.ring_frames = 0U;
+    v310_init_flush_both_cachelines(&g_a7r3_shared_ring_ctrl);
+
+    v310_memzero(&g_a7r3_spy_snapshot, sizeof(g_a7r3_spy_snapshot));
+    v310_flush_snap_range(&g_a7r3_spy_snapshot, 0U, (uint32_t)sizeof(g_a7r3_spy_snapshot));
+
+    return a7r3_liro_spy_sample(liro_ctx, &g_a7r3_shared_ring_ctrl, &g_a7r3_spy_snapshot, false);
+}
+
+A7R3Status a7r3_r3v310_cave_spy_sample(bool probe_dmm_pools) {
+    return a7r3_liro_spy_sample(&g_a7r3_cave_ctx,
+                                &g_a7r3_shared_ring_ctrl,
+                                &g_a7r3_spy_snapshot,
+                                probe_dmm_pools);
+}
+
+A7R3Status a7r3_r3v310_cave_boot_spy_only(void) {
+    if (g_a7r3_hooked_slot_ptr != NULL) {
+        return A7R3_OK;
+    }
+    A7R3Status st = a7r3_liro_spy_init(&g_a7r3_cave_ctx, NULL);
+    if (st != A7R3_OK) {
+        return st;
+    }
+    return a7r3_liro_install_default_v310_tick_slot();
+}
+
+bool a7r3_spy_read_snapshot_page(const A7R3SpyTelemetrySnapshot *mapped_ro_snap,
+                                 A7R3SpyTelemetrySnapshot *out_copy) {
+    if (!mapped_ro_snap || !out_copy ||
+        ((uintptr_t)mapped_ro_snap & 3U) != 0U ||
+        ((uintptr_t)out_copy & 3U) != 0U) {
+        return false;
+    }
+    const volatile uint32_t *src_words =
+        (const volatile uint32_t *)(const volatile void *)mapped_ro_snap;
+    uint32_t *dst_words = (uint32_t *)(void *)out_copy;
+    const uint32_t word_cnt = (uint32_t)(sizeof(*out_copy) / sizeof(uint32_t));
+
+    for (uint32_t attempt = 0U; attempt < 1024U; ++attempt) {
+        uint32_t seq_a = V310_LOAD_ACQ(&mapped_ro_snap->seq_begin);
+        if (seq_a == 0U || (seq_a & 1U) != 0U) {
+            continue;
+        }
+        V310_FENCE_SEQ();
+        for (uint32_t w = 0U; w < word_cnt; ++w) {
+            dst_words[w] = src_words[w];
+        }
+        V310_FENCE_SEQ();
+        uint32_t seq_b = V310_LOAD_ACQ(&mapped_ro_snap->seq_begin);
+        if (seq_a == seq_b &&
+            out_copy->seq_begin == seq_a &&
+            out_copy->seq_end == seq_a &&
+            out_copy->magic == (uint32_t)A7R3_SPY_SNAP_MAGIC &&
+            out_copy->tail_magic == (uint32_t)A7R3_SPY_SNAP_MAGIC &&
+            out_copy->struct_bytes == (uint32_t)sizeof(*out_copy)) {
+            return true;
+        }
+    }
+    v310_memzero(out_copy, sizeof(*out_copy));
+    return false;
 }
 
 void a7r3_liro_free_stitched_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3StitchedRing *ring) {

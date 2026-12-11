@@ -40,6 +40,8 @@ extern "C" {
 #define A7R3_AVCAM_PA_CAVE_START       0x047EC000UL  /* 64B A7R3CaveResidentHeader    */
 #define A7R3_AVCAM_VMA_RING_CTRL       0x647EC040UL  /* 128B A7R3CrawRingCtrl (+0x40) */
 #define A7R3_AVCAM_PA_RING_CTRL        0x047EC040UL  /* Fixed PA of A7R3CrawRingCtrl  */
+#define A7R3_AVCAM_VMA_SPY_SNAP        0x647ED000UL  /* 4KB page-aligned SPY_ONLY snapshot */
+#define A7R3_AVCAM_PA_SPY_SNAP         0x047ED000UL  /* Fixed PA of A7R3SpyTelemetrySnapshot */
 #define A7R3_AVCAM_VMA_LIMIT           0x648C5FFCUL  /* PA: 0x048C5FFC (memrsv limit) */
 
 /* Uncached (:uc) DMA pools & hardware watchdog from `0800_appli/setting/kemco.txt`
@@ -104,14 +106,42 @@ extern "C" {
 #define A7R3_VMA_PORT5_DESC_26K_HFR    0x63E07C78UL  /* 0x26 HFR : 2656x1022, encType=2 */
 #define A7R3_VMA_PORT5_DESC_4K_FULL    0x63E0C518UL  /* 0x00 4K  : 4032x2277, encType=2 */
 
-/* Hardware MMIO bases verified by disassembly (`0x1CEC34..0x1CEC90` & `0x1CFE68..0x1CFF90`):
- *   - 0xFC080000: CamRdc hardware block (programmed via CamRdc0::Setup @ 0x6379B5E5)
+/* Hardware MMIO bases verified by disassembly (`0x1CEC34..0x1CEC90`, `0x1CFE68..0x1CFF90`, `0x1D59B6`, `0x70C322`):
+ *   - 0xFC080000: CamRdc subsystem base alias
+ *   - 0xFC0A8000: CamRdc0 MMIO register bank (`[camrdc0+0x04] + 0xA8000`)
  *   - 0xFC098000: CamAif Sub-DMA block 1 (Ports 9..12)
  *   - 0xFC0A9000: CamAif Sub-DMA block 3 (Port 5 `RdcW0` ch 0; programmed via 0x63CCF3AD)
+ *   - 0xFC0AC000: CamAif Sub-DMA block 4
  *   - 0xFC0A0000: DFE_INT hardware interrupt controller */
 #define A7R3_MMIO_CAMRDC_HW_BASE       0xFC080000UL
+#define A7R3_MMIO_CAMRDC0_BASE         0xFC0A8000UL
 #define A7R3_MMIO_CAMAIF_SUBDMA_BASE   0xFC098000UL
 #define A7R3_MMIO_CAMAIF_PORT5_SUBDMA  0xFC0A9000UL
+#define A7R3_MMIO_CAMAIF_SUBDMA_B4     0xFC0AC000UL
+
+/* Verified CamRdc0 MMIO offsets relative to 0xFC0A8000 (`0x70C2EE..0x70C81C`, `0x1D5464..0x1D57AC`) */
+#define A7R3_CAMRDC0_OFF_MODE0         0x010U
+#define A7R3_CAMRDC0_OFF_ENC_MODE      0x014U
+#define A7R3_CAMRDC0_OFF_CURVE_CTL     0x700U
+#define A7R3_CAMRDC0_OFF_CURVE0        0x720U
+#define A7R3_CAMRDC0_OFF_CURVE1        0x724U
+#define A7R3_CAMRDC0_OFF_CURVE2        0x728U
+#define A7R3_CAMRDC0_OFF_CURVE3        0x72CU
+#define A7R3_CAMRDC0_OFF_BLK_CNT_M1    0x738U
+#define A7R3_CAMRDC0_OFF_OUT_DIM_M1    0x910U
+
+/* Verified AifSubDma channel MMIO offsets (`mmio_base + 0x200 + ch * 0x80`, `0x7090B6..0x709242`) */
+#define A7R3_AIF_SUBDMA_CH_BASE_OFF    0x200U
+#define A7R3_AIF_SUBDMA_CH_STRIDE      0x080U
+#define A7R3_AIF_SUBDMA_OFF_CTRL       0x000U
+#define A7R3_AIF_SUBDMA_OFF_STATUS     0x004U
+#define A7R3_AIF_SUBDMA_OFF_CUR_PA     0x010U
+#define A7R3_AIF_SUBDMA_OFF_START_PA   0x020U
+#define A7R3_AIF_SUBDMA_OFF_LINE_BYTES 0x024U
+#define A7R3_AIF_SUBDMA_OFF_LINES_M1   0x02CU
+#define A7R3_AIF_SUBDMA_OFF_FRAME_STEP 0x030U
+#define A7R3_AIF_SUBDMA_OFF_RING_FM1   0x034U
+#define A7R3_AIF_SUBDMA_OFF_OUTER_RPT  0x03CU
 
 /* Logical window shadow register IDs used by Host HIL & Virtual Camera Studio */
 #define A7R3_MMIO_CAMRDC_DFE0          0xFC098000UL
@@ -129,9 +159,11 @@ extern "C" {
  *   - DFE_INT_ReadClear (0x70A9BC) reads 0xFC0A0020 (STATUS) & writes 0xFC0A0018 (CLEAR) */
 #define A7R3_MMIO_DFE_INT_ENABLE       0xFC0A0000UL  /* Write (1U << irq) to enable event */
 #define A7R3_MMIO_DFE_INT_MASK         0xFC0A0004UL  /* Write (1U << irq) to mask event   */
+#define A7R3_MMIO_DFE_INT_EVENT_EN     0xFC0A0014UL  /* Read-only event enable mask       */
 #define A7R3_MMIO_DFE_INT_CLEAR        0xFC0A0018UL  /* Write (1U << irq) to clear status */
 #define A7R3_MMIO_DFE_INT_STATUS       0xFC0A0020UL  /* Pending DFE_INT bitmask           */
 #define A7R3_MMIO_DFE_INT_CPU_EN       0xFC0A0024UL  /* CPU IRQ mask (lock 0x2A @ 0x70A938) */
+#define A7R3_MMIO_DFE_INT_IRQ_STAT     0xFC0A002CUL  /* Read-only latched IRQ status      */
 
 /* Spinlock-safe DFECore IRQ helpers (lock 0x2A / 0x16 verified @ 0x1D0D34..0x1D0FA0) */
 #define A7R3_VMA_DFECORE_ENABLE_IRQ    0x63796D35UL  /* 0x1D0D34: EnableIrq(irq_id)       */
@@ -157,6 +189,8 @@ extern "C" {
 #define A7R3_VMA_SUBDMA_PORT5_INST     0x641FDD20UL  /* PA 0x041FDD20: [camaif+0x0C] SubDma*  */
 #define A7R3_VMA_CAMRDC0_INST          0x641FDC90UL  /* PA 0x041FDC90: [camaif+0x10] CamRdc0* */
 #define A7R3_VMA_CAMAIF_VTABLE         0x64691FD0UL  /* PA: 0x04691FD0 */
+#define A7R3_VMA_SUBDMA_VTABLE         0x64691ED0UL  /* PA: 0x04691ED0 (AifSubDma vtable) */
+#define A7R3_VMA_CAMRDC0_VTABLE        0x64692378UL  /* PA: 0x04692378 (CamRdc0 vtable)   */
 #define A7R3_VMA_CAMAIF_START          0x63CD0371UL  /* slot 0 (+0x00, 0x70A370): Enable IRQ & Start SubDMA+CamRdc */
 #define A7R3_VMA_CAMAIF_STOP_TRIG_MASK 0x63CD031FUL  /* slot 1 (+0x04, 0x70A31E): Stop trigger & Mask IRQ 0x0F     */
 #define A7R3_VMA_CAMAIF_STOP           0x63CD02AFUL  /* slot 2 (+0x08, 0x70A2AE): Abort & wait SubDMA+CamRdc idle  */
@@ -448,7 +482,8 @@ typedef enum A7R3RecState {
     A7R3_REC_RUNNING     = 3,  /* CamAif 0xffff 3D DMA active; consumer flushing 8f */
     A7R3_REC_STOPPING    = 4,  /* Draining remaining ring frames & patching WAV size */
     A7R3_REC_ERROR       = 5,  /* Allocation or media error; salvaged & clean abort */
-    A7R3_REC_QUARANTINED = 6   /* Fail-Closed: DMA did not settle; DMM lease held until power-off! */
+    A7R3_REC_QUARANTINED = 6,  /* Fail-Closed: DMA did not settle; DMM lease held until power-off! */
+    A7R3_REC_SPY_ONLY    = 7   /* Read-only telemetry mode: ZERO capture/DMA writes! */
 } A7R3RecState;
 
 /* Host -> LIRO command mailbox values in `ctrl.host_cmd` (Cache Line 1) */
@@ -458,7 +493,10 @@ typedef enum A7R3HostCmd {
     A7R3_CMD_START_REC     = 2,
     A7R3_CMD_STOP_REC      = 3,
     A7R3_CMD_DISARM        = 4,
-    A7R3_CMD_STANDBY_INACT = 5  /* Physical power-switch suspend (`INACT`): stop & release DMM! */
+    A7R3_CMD_STANDBY_INACT = 5, /* Physical power-switch suspend (`INACT`): stop & release DMM! */
+    A7R3_CMD_ENTER_SPY     = 6, /* Enter SPY_ONLY read-only telemetry mode (zero capture/DMA writes) */
+    A7R3_CMD_SPY_SAMPLE    = 7, /* Refresh 4KB read-only telemetry snapshot (zero DMM allocs) */
+    A7R3_CMD_SPY_PROBE_DMM = 8  /* One-shot non-blocking (TMO_POL=0) 27-pool DMM probe in SPY_ONLY */
 } A7R3HostCmd;
 
 typedef struct A7R3CrawRingCtrl {
@@ -502,6 +540,116 @@ typedef struct A7R3CrawRingCtrl {
     volatile uint32_t live_wb_gb;       /* +0x7C: Optional live WB `(uint16_t)b  << 16 | (uint16_t)g1` */
 } A7R3CrawRingCtrl;
 
+/* ============================================================================
+ * 5. Page-Aligned `SPY_ONLY` Read-Only Telemetry Snapshot (4096 Bytes = 1 Page)
+ *    Placed at deterministic PA 0x047ED000 / VMA 0x647ED000 inside LIRO cave.
+ *    Uses an odd/even seqlock (`seq_begin` @ +0x0C, `seq_end` @ +0xFF8) plus
+ *    L1 + PL310 L2 cache flush order so Linux `O_RDONLY | O_SYNC` readers
+ *    NEVER observe torn snapshots.
+ * ============================================================================ */
+
+#define A7R3_SPY_SNAP_MAGIC            0x53505931UL  /* "1YPS" LE */
+#define A7R3_SPY_SNAP_VERSION          1U
+
+#define A7R3_SPY_HAS_PREFLIGHT         (1U << 0)
+#define A7R3_SPY_HAS_CAMAIF            (1U << 1)
+#define A7R3_SPY_HAS_SUBDMA            (1U << 2)
+#define A7R3_SPY_HAS_CAMRDC0           (1U << 3)
+#define A7R3_SPY_HAS_DFECORE           (1U << 4)
+#define A7R3_SPY_HAS_LPCM              (1U << 5)
+#define A7R3_SPY_HAS_DFE_INT           (1U << 6)
+#define A7R3_SPY_HAS_DMM_STATIC        (1U << 7)
+#define A7R3_SPY_HAS_DMM_PROBE         (1U << 8)
+
+/* Non-blocking (`TMO_POL=0`) DmmConfig pool probe report entry (20 Bytes) */
+typedef struct A7R3Stage2DmmPoolProbe {
+    uint16_t pool_id;
+    uint16_t is_uc_valid;
+    int32_t  alloc_err;
+    uint32_t static_bytes;
+    uint32_t phys_addr;
+    uint32_t alloc_bytes;
+} A7R3Stage2DmmPoolProbe;
+
+typedef struct A7R3SpyTelemetrySnapshot {
+    /* --- +0x000..+0x03F (64B): Snapshot Header & Read-Only DFE_INT State --- */
+    volatile uint32_t magic;                      /* +0x000: 0x53505931 */
+    volatile uint32_t struct_bytes;               /* +0x004: 4096 */
+    volatile uint32_t version;                    /* +0x008: 1 */
+    volatile uint32_t seq_begin;                  /* +0x00C: Odd during update; == seq_end when committed */
+    volatile uint32_t sample_count;               /* +0x010: Completed sample cycles */
+    volatile uint32_t sample_flags;               /* +0x014: A7R3_SPY_HAS_* bitmask */
+    volatile int32_t  last_err;                   /* +0x018: Last preflight/sample status */
+    volatile uint32_t preflight_ok;               /* +0x01C: 1 iff v3.10 fingerprint verified */
+    volatile uint32_t rejected_write_cmds;        /* +0x020: Blocked START_REC/ARM count in SPY_ONLY */
+    volatile uint32_t dfe_int_status;             /* +0x024: RO 0xFC0A0020 */
+    volatile uint32_t dfe_int_cpu_en;             /* +0x028: RO 0xFC0A0024 */
+    volatile uint32_t dfe_int_event_en;           /* +0x02C: RO 0xFC0A0014 */
+    volatile uint32_t dmm_probe_seq;              /* +0x030: Completed 27-pool probe count */
+    volatile uint32_t ctrl_state_mirror;          /* +0x034: ctrl->state snapshot */
+    volatile uint32_t hdr_reserved[2];            /* +0x038..+0x03F */
+
+    /* --- +0x040..+0x07F (64B): CamAif & AifSubDma Read-Only State --- */
+    volatile uint32_t camaif_this_vma;            /* +0x040 */
+    volatile uint32_t camaif_vptr;                /* +0x044 */
+    volatile uint32_t camaif_port_id;             /* +0x048 */
+    volatile uint32_t camaif_started_flag;        /* +0x04C */
+    volatile uint32_t subdma_this_vma;            /* +0x050 */
+    volatile uint32_t subdma_mmio_base;           /* +0x054 */
+    volatile uint32_t subdma_ch_idx;              /* +0x058 */
+    volatile uint32_t subdma_cur_pa;              /* +0x05C */
+    volatile uint32_t subdma_ch_ctrl;             /* +0x060 */
+    volatile uint32_t subdma_ch_status;           /* +0x064 */
+    volatile uint32_t subdma_start_pa;            /* +0x068 */
+    volatile uint32_t subdma_line_bytes;          /* +0x06C */
+    volatile uint32_t subdma_lines_minus_1;       /* +0x070 */
+    volatile uint32_t subdma_frame_step_bytes;    /* +0x074 */
+    volatile uint32_t subdma_ring_frames_minus_1; /* +0x078 */
+    volatile uint32_t subdma_outer_repeat_minus_1;/* +0x07C */
+
+    /* --- +0x080..+0x0BF (64B): CamRdc0 Read-Only State --- */
+    volatile uint32_t camrdc0_this_vma;           /* +0x080 */
+    volatile uint32_t camrdc0_vptr;               /* +0x084 */
+    volatile uint32_t camrdc0_mmio_base;          /* +0x088 */
+    volatile uint32_t camrdc0_enc_mode;           /* +0x08C */
+    volatile uint32_t camrdc0_curve_ctrl;         /* +0x090 */
+    volatile uint32_t camrdc0_block_cnt_m1;       /* +0x094 */
+    volatile uint32_t camrdc0_size_reg;           /* +0x098 */
+    volatile uint32_t camrdc0_ctrl_mode;          /* +0x09C */
+    volatile uint32_t camrdc0_curve_regs[4];      /* +0x0A0..+0x0AF */
+    volatile uint32_t camrdc0_reserved[4];        /* +0x0B0..+0x0BF */
+
+    /* --- +0x0C0..+0x0FF (64B): DFECore Sensor Geometry & WriteLpcm0 --- */
+    volatile uint32_t dfe_core_inst_vma;          /* +0x0C0 */
+    volatile uint32_t dfe_mode_row_vma;           /* +0x0C4 */
+    volatile uint32_t port5_desc_vma;             /* +0x0C8 */
+    volatile uint16_t sensor_w;                   /* +0x0CC */
+    volatile uint16_t sensor_h;                   /* +0x0CE */
+    volatile uint32_t recommended_preset_id;      /* +0x0D0 */
+    volatile uint32_t hw_slot_bytes;              /* +0x0D4 */
+    volatile uint32_t lpcm_mgr_vma;               /* +0x0D8 */
+    volatile uint32_t lpcm_mgr_state;             /* +0x0DC */
+    volatile uint32_t lpcm_valid;                 /* +0x0E0 */
+    volatile uint32_t lpcm_phys_base;             /* +0x0E4 */
+    volatile uint32_t lpcm_ring_bytes;            /* +0x0E8 */
+    volatile uint32_t lpcm_write_off;             /* +0x0EC */
+    volatile uint32_t geom_lpcm_reserved[4];      /* +0x0F0..+0x0FF */
+
+    /* --- +0x100..+0x33B: Dmm 27-Candidate `:uc` Pool Summary & Entries --- */
+    volatile uint32_t dmm_probed;                 /* +0x100: 1 if live probe populated entries */
+    volatile uint32_t dmm_candidate_count;        /* +0x104: 27 */
+    volatile uint32_t dmm_usable_count;           /* +0x108 */
+    volatile uint32_t dmm_best_pool_id;           /* +0x10C */
+    volatile uint32_t dmm_largest_uc_bytes;       /* +0x110 */
+    volatile uint32_t dmm_total_uc_bytes;         /* +0x114 */
+    volatile uint32_t dmm_summary_reserved[2];    /* +0x118..+0x11F */
+    A7R3Stage2DmmPoolProbe dmm_pools[A7R3_DMM_CANDIDATE_POOL_COUNT]; /* +0x120..+0x33B (540B) */
+
+    uint8_t           reserved_tail[3260];        /* +0x33C..+0xFF7 */
+    volatile uint32_t seq_end;                    /* +0xFF8: Must match even seq_begin */
+    volatile uint32_t tail_magic;                 /* +0xFFC: 0x53505931 */
+} A7R3SpyTelemetrySnapshot;
+
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(A7R3CrawHeaderV1)     == 4096, "A7R3CrawHeaderV1 must be 4096 bytes");
 _Static_assert(_Alignof(A7R3CrawHeaderV1)   >= 4,    "A7R3CrawHeaderV1 must be >=4B aligned");
@@ -534,6 +682,17 @@ _Static_assert(sizeof(A7R3CrawRingCtrl)     == 128,  "A7R3CrawRingCtrl must be 1
 _Static_assert(_Alignof(A7R3CrawRingCtrl)   >= 4,    "A7R3CrawRingCtrl must be >=4B aligned");
 _Static_assert(offsetof(A7R3CrawRingCtrl, host_cmd) == 64,
                "Consumer fields must start on second 64-byte cache line (+0x40)");
+_Static_assert(sizeof(A7R3Stage2DmmPoolProbe)   == 20,   "A7R3Stage2DmmPoolProbe must be 20 bytes");
+_Static_assert(_Alignof(A7R3Stage2DmmPoolProbe) >= 4,   "A7R3Stage2DmmPoolProbe must be >=4B aligned");
+_Static_assert(sizeof(A7R3SpyTelemetrySnapshot) == 4096, "A7R3SpyTelemetrySnapshot must be exact 4096B page");
+_Static_assert(_Alignof(A7R3SpyTelemetrySnapshot) >= 4, "A7R3SpyTelemetrySnapshot must be >=4B aligned");
+_Static_assert(offsetof(A7R3SpyTelemetrySnapshot, camaif_this_vma)   == 0x040U, "camaif_this_vma @ +0x040");
+_Static_assert(offsetof(A7R3SpyTelemetrySnapshot, camrdc0_this_vma)  == 0x080U, "camrdc0_this_vma @ +0x080");
+_Static_assert(offsetof(A7R3SpyTelemetrySnapshot, dfe_core_inst_vma) == 0x0C0U, "dfe_core_inst_vma @ +0x0C0");
+_Static_assert(offsetof(A7R3SpyTelemetrySnapshot, dmm_probed)        == 0x100U, "dmm_probed @ +0x100");
+_Static_assert(offsetof(A7R3SpyTelemetrySnapshot, dmm_pools)         == 0x120U, "dmm_pools @ +0x120");
+_Static_assert(offsetof(A7R3SpyTelemetrySnapshot, seq_end)           == 0xFF8U, "seq_end @ +0xFF8");
+_Static_assert(offsetof(A7R3SpyTelemetrySnapshot, tail_magic)        == 0xFFCU, "tail_magic @ +0xFFC");
 #endif
 
 #ifdef __cplusplus

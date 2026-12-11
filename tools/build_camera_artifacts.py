@@ -429,6 +429,7 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
     buckets: dict[str, list[tuple[ParsedObj, ObjSection]]] = {
         ".a7r3_header": [],
         ".a7r3_ring_ctrl": [],
+        ".a7r3_spy_snap": [],
         ".a7r3_state": [],
         ".text": [],
         ".rodata": [],
@@ -445,6 +446,8 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
                 buckets[".a7r3_header"].append((o, sec))
             elif sec.name == ".a7r3_ring_ctrl":
                 buckets[".a7r3_ring_ctrl"].append((o, sec))
+            elif sec.name == ".a7r3_spy_snap":
+                buckets[".a7r3_spy_snap"].append((o, sec))
             elif sec.name == ".a7r3_state":
                 buckets[".a7r3_state"].append((o, sec))
             elif sec.name == ".text" or sec.name.startswith(".text."):
@@ -464,6 +467,7 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
     section_aligns = [
         (".a7r3_header", 64, SHT_PROGBITS, SHF_ALLOC),
         (".a7r3_ring_ctrl", 64, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE),
+        (".a7r3_spy_snap", 4096, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE),
         (".a7r3_state", 4096, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE),
         (".text", 16, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR),
         (".rodata", 16, SHT_PROGBITS, SHF_ALLOC),
@@ -486,8 +490,10 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
 
     hdr_vma = out_sec_meta[0][3]
     ctrl_vma = out_sec_meta[1][3]
+    spy_vma = out_sec_meta[2][3]
     assert hdr_vma == 0x647EC000, f".a7r3_header drifted to {hex(hdr_vma)}"
     assert ctrl_vma == 0x647EC040, f".a7r3_ring_ctrl drifted to {hex(ctrl_vma)}"
+    assert spy_vma == 0x647ED000, f".a7r3_spy_snap drifted to {hex(spy_vma)}"
     assert cursor <= limit, f"Cave image end {hex(cursor)} exceeds {hex(limit)}!"
 
     # Build global symbol table across objects (reject duplicate non-weak STB_GLOBAL definitions)
@@ -580,6 +586,8 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
     strtab = StrTabBuilder()
 
     # Build `.symtab` (exact `.o` `$t`/`$d` mapping + local `STT_FUNC` symbols first, then GLOBAL symbols)
+    sec_name_to_shndx = {m[0]: i + 1 for i, m in enumerate(out_sec_meta)}
+    text_shndx = sec_name_to_shndx[".text"]
     sym_entries = [b"\x00" * 16]
     has_text_map = False
     for o in objs:
@@ -591,23 +599,22 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
                 if sym.name.startswith(("$t", "$d", "$a")):
                     m_lbl = sym.name[:2]
                     sym_entries.append(
-                        struct.pack("<IIIBBH", strtab.add(m_lbl), sec.out_vma + sym.st_value, 0, 0, 0, 4)
+                        struct.pack("<IIIBBH", strtab.add(m_lbl), sec.out_vma + sym.st_value, 0, 0, 0, text_shndx)
                     )
                     has_text_map = True
                 elif sym.st_type == STT_FUNC and sym.name:
                     sym_entries.append(
-                        struct.pack("<IIIBBH", strtab.add(sym.name), sec.out_vma + sym.st_value, sym.st_size, STT_FUNC, 0, 4)
+                        struct.pack("<IIIBBH", strtab.add(sym.name), sec.out_vma + sym.st_value, sym.st_size, STT_FUNC, 0, text_shndx)
                     )
     if not has_text_map:
-        text_vma = out_sec_meta[3][3]
-        sym_entries.append(struct.pack("<IIIBBH", strtab.add("$t"), text_vma, 0, 0, 0, 4))
+        text_vma = out_sec_meta[text_shndx - 1][3]
+        sym_entries.append(struct.pack("<IIIBBH", strtab.add("$t"), text_vma, 0, 0, 0, text_shndx))
     first_global_sym = len(sym_entries)
 
-    sec_name_to_shndx = {m[0]: i + 1 for i, m in enumerate(out_sec_meta)}
     for name in sorted(global_syms.keys()):
         svma, ssize, stype = global_syms[name]
         # Find owning output section index
-        shndx = 4
+        shndx = text_shndx
         raw_addr = svma & ~1
         for m_i, (mname, _mt, _mf, mvma, msz) in enumerate(out_sec_meta):
             if msz > 0 and mvma <= raw_addr < mvma + msz:
@@ -643,7 +650,7 @@ def link_liro_cave(obj_paths: list[Path], out_elf: Path, out_bin: Path) -> dict[
     shdrs = [b"\x00" * 40]  # SHT_NULL
     for idx_m, (mname, mtype, mflags, mvma, msz) in enumerate(out_sec_meta):
         foff = file_off_load + (mvma - origin) if mtype == SHT_PROGBITS else file_off_load + len(flat_bin)
-        align_v = 4096 if mname in (".a7r3_state", ".bss") else (64 if mname.startswith(".a7r3_") else 16)
+        align_v = 4096 if mname in (".a7r3_spy_snap", ".a7r3_state", ".bss") else (64 if mname.startswith(".a7r3_") else 16)
         shdrs.append(struct.pack("<10I", sec_sh_names[idx_m], mtype, mflags, mvma, foff, msz, 0, 0, align_v, 0))
 
     sh_strtab_idx = len(shdrs) + 1
@@ -1330,15 +1337,22 @@ def build_full_artifacts(out_dir: Path = BUILD_DIR, quiet: bool = False) -> int:
         boot_def_vma,
         def_slot_vma,
         def_orig_vma,
-    ) = struct.unpack_from("<8s10I", raw_bin, 0)
+        spy_snap_pa,
+        spy_snap_vma,
+        spy_sample_vma,
+        spy_boot_vma,
+    ) = struct.unpack_from("<8s14I", raw_bin, 0)
     assert magic == b"A7R3MOD2" and abi_ver == 2, f"Bad cave header magic/version: {magic!r}"
     assert cave_base == 0x647EC000 and ring_pa == 0x047EC040 and ring_vma == 0x647EC040
+    assert spy_snap_pa == 0x047ED000 and spy_snap_vma == 0x647ED000
     assert def_slot_vma == 0x6467B0D8 and def_orig_vma == 0x63BFE933
     assert (
         (isr_vma & 1) == 1
         and (tick_vma & 1) == 1
         and (hook_vma & 1) == 1
         and (boot_def_vma & 1) == 1
+        and (spy_sample_vma & 1) == 1
+        and (spy_boot_vma & 1) == 1
     ), "Cave entry VMAs must have Thumb bit 0 set!"
 
     # 2. Compile & link `im.elf` Pure-RAM `.so` (`build/a7r3_craw_tab7_ram.so`)

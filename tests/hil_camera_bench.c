@@ -1141,6 +1141,126 @@ static int32_t t34_dmm_free(uint32_t blk_handle, uint32_t mode_zero) {
     return 0;
 }
 
+typedef struct T35SpyHwMock {
+    uint32_t write_violation_cnt;
+    uint32_t mmio_read_cnt;
+    uint16_t sensor_w;
+    uint16_t sensor_h;
+    uint32_t lpcm_pa;
+    uint32_t lpcm_bytes;
+    uint32_t lpcm_wp;
+    uint32_t cur_pa;
+    uint32_t enc_mode;
+    uint32_t out_dim_reg;
+    uint32_t blk_cnt_reg;
+    uint32_t curve_ctl;
+    uint32_t curve_regs[4];
+    uint32_t mode0_reg;
+    uint32_t dfe_status;
+    uint32_t dfe_cpu_en;
+    uint32_t dfe_event_en;
+    uint32_t dfe_irq_stat;
+    uint32_t subdma_ctrl;
+    uint32_t subdma_status;
+    uint32_t subdma_start_pa;
+    uint32_t subdma_line_bytes;
+    uint32_t subdma_lines_m1;
+    uint32_t subdma_frame_step;
+    uint32_t subdma_ring_fm1;
+    uint32_t subdma_outer_rpt;
+} T35SpyHwMock;
+
+static T35SpyHwMock g_t35_hw;
+
+static void t35_forbid_camrdc_setup(void *r, const A7R3CamRdcSetupParam *p) {
+    (void)r; (void)p; g_t35_hw.write_violation_cnt++;
+}
+static int32_t t35_forbid_build_ring(void *c, uint32_t pa, uint32_t st, uint32_t x,
+                                     uint32_t lb, uint32_t h, uint32_t vs,
+                                     A7R3AifRingWindow *w, uint32_t rf, uint32_t y) {
+    (void)c; (void)pa; (void)st; (void)x; (void)lb; (void)h;
+    (void)vs; (void)w; (void)rf; (void)y;
+    g_t35_hw.write_violation_cnt++;
+    return -1;
+}
+static void t35_forbid_set_window(void *s, const A7R3AifRingWindow *w) {
+    (void)s; (void)w; g_t35_hw.write_violation_cnt++;
+}
+static void t35_forbid_set_trig(void *s, uint32_t a, uint32_t b) {
+    (void)s; (void)a; (void)b; g_t35_hw.write_violation_cnt++;
+}
+static void t35_forbid_set_thresh(void *s, uint32_t a, uint32_t b) {
+    (void)s; (void)a; (void)b; g_t35_hw.write_violation_cnt++;
+}
+static uint32_t t35_forbid_subdma_get_cur(void *s) {
+    (void)s; g_t35_hw.write_violation_cnt++; return 0U;
+}
+static void t35_forbid_camaif_void(void *c) {
+    (void)c; g_t35_hw.write_violation_cnt++;
+}
+static void t35_forbid_irq_ctl(uint32_t irq) {
+    (void)irq; g_t35_hw.write_violation_cnt++;
+}
+static bool t35_query_sensor_geom(uint16_t *w, uint16_t *h) {
+    *w = g_t35_hw.sensor_w;
+    *h = g_t35_hw.sensor_h;
+    return (*w != 0U && *h != 0U);
+}
+static bool t35_query_lpcm_ring(uint32_t *pa, uint32_t *sz, uint32_t *wp) {
+    *pa = g_t35_hw.lpcm_pa;
+    *sz = g_t35_hw.lpcm_bytes;
+    *wp = g_t35_hw.lpcm_wp;
+    return (*pa != 0U && *sz != 0U);
+}
+static bool t35_spy_read_mmio32(uint32_t addr, uint32_t *out_val) {
+    if (!a7r3_is_valid_spy_mmio_addr(addr)) {
+        g_t35_hw.write_violation_cnt++;
+        return false;
+    }
+    g_t35_hw.mmio_read_cnt++;
+    const uint32_t sd_ch0 = (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA + A7R3_AIF_SUBDMA_CH_BASE_OFF;
+    if (addr == sd_ch0 + A7R3_AIF_SUBDMA_OFF_CUR_PA)        { *out_val = __atomic_load_n(&g_t35_hw.cur_pa, __ATOMIC_ACQUIRE); return true; }
+    if (addr == sd_ch0 + A7R3_AIF_SUBDMA_OFF_CTRL)          { *out_val = g_t35_hw.subdma_ctrl; return true; }
+    if (addr == sd_ch0 + A7R3_AIF_SUBDMA_OFF_STATUS)        { *out_val = g_t35_hw.subdma_status; return true; }
+    if (addr == sd_ch0 + A7R3_AIF_SUBDMA_OFF_START_PA)      { *out_val = g_t35_hw.subdma_start_pa; return true; }
+    if (addr == sd_ch0 + A7R3_AIF_SUBDMA_OFF_LINE_BYTES)    { *out_val = g_t35_hw.subdma_line_bytes; return true; }
+    if (addr == sd_ch0 + A7R3_AIF_SUBDMA_OFF_LINES_M1)      { *out_val = g_t35_hw.subdma_lines_m1; return true; }
+    if (addr == sd_ch0 + A7R3_AIF_SUBDMA_OFF_FRAME_STEP)    { *out_val = g_t35_hw.subdma_frame_step; return true; }
+    if (addr == sd_ch0 + A7R3_AIF_SUBDMA_OFF_RING_FM1)      { *out_val = g_t35_hw.subdma_ring_fm1; return true; }
+    if (addr == sd_ch0 + A7R3_AIF_SUBDMA_OFF_OUTER_RPT)     { *out_val = g_t35_hw.subdma_outer_rpt; return true; }
+    if (addr == A7R3_MMIO_CAMRDC0_BASE + A7R3_CAMRDC0_OFF_MODE0)      { *out_val = g_t35_hw.mode0_reg; return true; }
+    if (addr == A7R3_MMIO_CAMRDC0_BASE + A7R3_CAMRDC0_OFF_ENC_MODE)   { *out_val = g_t35_hw.enc_mode; return true; }
+    if (addr == A7R3_MMIO_CAMRDC0_BASE + A7R3_CAMRDC0_OFF_CURVE_CTL)  { *out_val = g_t35_hw.curve_ctl; return true; }
+    if (addr == A7R3_MMIO_CAMRDC0_BASE + A7R3_CAMRDC0_OFF_BLK_CNT_M1) { *out_val = g_t35_hw.blk_cnt_reg; return true; }
+    if (addr == A7R3_MMIO_CAMRDC0_BASE + A7R3_CAMRDC0_OFF_OUT_DIM_M1) { *out_val = g_t35_hw.out_dim_reg; return true; }
+    if (addr >= A7R3_MMIO_CAMRDC0_BASE + A7R3_CAMRDC0_OFF_CURVE0 &&
+        addr <= A7R3_MMIO_CAMRDC0_BASE + A7R3_CAMRDC0_OFF_CURVE3) {
+        *out_val = g_t35_hw.curve_regs[(addr - (A7R3_MMIO_CAMRDC0_BASE + A7R3_CAMRDC0_OFF_CURVE0)) / 4U];
+        return true;
+    }
+    if (addr == A7R3_MMIO_DFE_INT_STATUS)   { *out_val = g_t35_hw.dfe_status; return true; }
+    if (addr == A7R3_MMIO_DFE_INT_CPU_EN)   { *out_val = g_t35_hw.dfe_cpu_en; return true; }
+    if (addr == A7R3_MMIO_DFE_INT_EVENT_EN) { *out_val = g_t35_hw.dfe_event_en; return true; }
+    if (addr == A7R3_MMIO_DFE_INT_IRQ_STAT) { *out_val = g_t35_hw.dfe_irq_stat; return true; }
+    return false;
+}
+
+typedef struct T35SeqlockThreadArgs {
+    A7R3R3V310TargetCtx     *ctx;
+    A7R3CrawRingCtrl        *ctrl;
+    A7R3SpyTelemetrySnapshot *snap;
+    volatile uint32_t        stop_flag;
+} T35SeqlockThreadArgs;
+
+static void *t35_seqlock_writer_thread(void *arg) {
+    T35SeqlockThreadArgs *a = (T35SeqlockThreadArgs *)arg;
+    for (uint32_t i = 0U; i < 4000U && __atomic_load_n(&a->stop_flag, __ATOMIC_ACQUIRE) == 0U; ++i) {
+        __atomic_store_n(&g_t35_hw.cur_pa, 0x20000000UL + (i << 12), __ATOMIC_RELEASE);
+        (void)a7r3_liro_spy_sample(a->ctx, a->ctrl, a->snap, false);
+    }
+    return NULL;
+}
+
 static int run_self_tests(const char *tmp_dir) {
     printf("[HIL Self-Test] Running automated C11 in-camera recorder verification...\n");
     mkdir(tmp_dir, 0755);
@@ -4476,7 +4596,7 @@ static int run_self_tests(const char *tmp_dir) {
         g_mock_fsys.mock_slot2_drive = -1;
         snprintf(g_mock_fsys.prfile_drive_dir, sizeof(g_mock_fsys.prfile_drive_dir), "%s", tmp_dir);
 
-        A7R3HostSimSubDma sim_subdma34 = { NULL, 0U };
+        A7R3HostSimSubDma sim_subdma34 = { NULL, 0U, 0U };
         A7R3HostSimCamAif sim_camaif34 = {
             (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_subdma34, NULL
         };
@@ -4742,6 +4862,287 @@ static int run_self_tests(const char *tmp_dir) {
         free(backing34);
     }
     printf("  [PASS] Test 34: 27-pool DmmConfig fallback, :uc PA guard, 8f/4f ADMA2 & multi-pool stitching\n");
+
+    /* --- Test 35: SPY_ONLY Read-Only Telemetry Mode, Whitelist & Page Seqlock --- */
+    {
+        if (sizeof(A7R3SpyTelemetrySnapshot) != 4096U ||
+            g_a7r3_cave_header.spy_snap_pa != A7R3_AVCAM_PA_SPY_SNAP ||
+            g_a7r3_cave_header.spy_snap_vma != A7R3_AVCAM_VMA_SPY_SNAP) {
+            fprintf(stderr, "FAIL: Test 35.1 snapshot size or cave header mismatch!\n");
+            return 1;
+        }
+        A7R3CrawRingCtrl osd_spy_ctrl;
+        memset(&osd_spy_ctrl, 0, sizeof(osd_spy_ctrl));
+        osd_spy_ctrl.state = (uint32_t)A7R3_REC_SPY_ONLY;
+        char osd_spy_buf[32];
+        a7r3_craw_format_ctrl_osd_status(&osd_spy_ctrl, osd_spy_buf, sizeof(osd_spy_buf));
+        if (strstr(osd_spy_buf, "SPY") == NULL) {
+            fprintf(stderr, "FAIL: Test 35.1 OSD status missing SPY (%s)!\n", osd_spy_buf);
+            return 1;
+        }
+
+        /* 35.2: Read-only MMIO whitelist rejects DFE_INT CLEAR/ENABLE/MASK & bad addresses */
+        if (!a7r3_is_valid_spy_mmio_addr(0xFC098210UL) ||
+            !a7r3_is_valid_spy_mmio_addr(0xFC0A8010UL) ||
+            !a7r3_is_valid_spy_mmio_addr(0xFC0A8910UL) ||
+            !a7r3_is_valid_spy_mmio_addr(0xFC0A9210UL) ||
+            !a7r3_is_valid_spy_mmio_addr(0xFC0AC200UL) ||
+            !a7r3_is_valid_spy_mmio_addr(A7R3_MMIO_DFE_INT_EVENT_EN) ||
+            !a7r3_is_valid_spy_mmio_addr(A7R3_MMIO_DFE_INT_STATUS) ||
+            !a7r3_is_valid_spy_mmio_addr(A7R3_MMIO_DFE_INT_CPU_EN) ||
+            !a7r3_is_valid_spy_mmio_addr(A7R3_MMIO_DFE_INT_IRQ_STAT) ||
+            a7r3_is_valid_spy_mmio_addr(A7R3_MMIO_DFE_INT_ENABLE) ||
+            a7r3_is_valid_spy_mmio_addr(A7R3_MMIO_DFE_INT_MASK) ||
+            a7r3_is_valid_spy_mmio_addr(A7R3_MMIO_DFE_INT_CLEAR) ||
+            a7r3_is_valid_spy_mmio_addr(0xFC0A9211UL) ||
+            a7r3_is_valid_spy_mmio_addr(0xFC0AA000UL) ||
+            a7r3_is_valid_spy_mmio_addr(0x047EC000UL)) {
+            fprintf(stderr, "FAIL: Test 35.2 MMIO whitelist failed!\n");
+            return 1;
+        }
+
+        /* 35.3: Full SPY_ONLY init + read-only hardware sampling across 4K -> 2.6K sensor geometry */
+        memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+        memset(&g_mock_fsys, 0, sizeof(g_mock_fsys));
+        memset(&g_t34_dmm,   0, sizeof(g_t34_dmm));
+        memset(&g_t35_hw,    0, sizeof(g_t35_hw));
+        g_t34_dmm.scenario = 4U; /* 100M_0 & 32M_0 usable :uc on explicit probe */
+
+        g_t35_hw.sensor_w          = 4032U;
+        g_t35_hw.sensor_h          = 2277U;
+        g_t35_hw.lpcm_pa           = 0x81200000UL;
+        g_t35_hw.lpcm_bytes        = 65536U;
+        g_t35_hw.lpcm_wp           = 8192U;
+        g_t35_hw.cur_pa            = 0x1A001000UL;
+        g_t35_hw.enc_mode          = 2U;
+        g_t35_hw.out_dim_reg       = ((251UL << 16) | 2276UL);
+        g_t35_hw.blk_cnt_reg       = 286901U;
+        g_t35_hw.curve_ctl         = 0x1U;
+        g_t35_hw.curve_regs[0]     = 0x0C8007D0UL;
+        g_t35_hw.dfe_status        = 0x00008000UL;
+        g_t35_hw.dfe_cpu_en        = 0x00008000UL;
+        g_t35_hw.dfe_event_en      = 0x00008080UL;
+        g_t35_hw.subdma_ctrl       = 0x1U;
+        g_t35_hw.subdma_start_pa   = 0x1A000000UL;
+        g_t35_hw.subdma_line_bytes = 4032U;
+        g_t35_hw.subdma_lines_m1   = 2276U;
+
+        A7R3HostSimCamRdc0 sim_rdc35 = { (uint32_t)A7R3_VMA_CAMRDC0_VTABLE,
+                                         (uint32_t)A7R3_MMIO_CAMRDC0_BASE };
+        A7R3HostSimSubDma sim_sd35   = { NULL, 0U, (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA };
+        A7R3HostSimCamAif sim_aif35  = {
+            (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 1U, &sim_sd35, &sim_rdc35
+        };
+        const A7R3LiroKernelSymtab syms35 = {
+            .dmm_alloc           = t34_dmm_alloc,
+            .dmm_free            = t34_dmm_free,
+            .phys_to_noncache    = mock_liro_phys_to_noncache,
+            .camrdc_setup        = t35_forbid_camrdc_setup,
+            .build_transfer_ring = t35_forbid_build_ring,
+            .subdma_set_window   = t35_forbid_set_window,
+            .subdma_set_trig     = t35_forbid_set_trig,
+            .subdma_set_thresh   = t35_forbid_set_thresh,
+            .subdma_get_cur      = t35_forbid_subdma_get_cur,
+            .camaif_start        = t35_forbid_camaif_void,
+            .camaif_stop_trig    = t35_forbid_camaif_void,
+            .camaif_stop         = t35_forbid_camaif_void,
+            .trig_irq_en         = t35_forbid_irq_ctl,
+            .trig_irq_mask       = t35_forbid_irq_ctl,
+            .query_sensor_geom   = t35_query_sensor_geom,
+            .query_lpcm_ring     = t35_query_lpcm_ring,
+            .spy_read_mmio32     = t35_spy_read_mmio32
+        };
+
+        A7R3R3V310TargetCtx ctx35;
+        memset(&ctx35, 0, sizeof(ctx35));
+        if (a7r3_liro_producer_bind_symtab(&ctx35, &syms35) != A7R3_OK ||
+            a7r3_liro_spy_init(&ctx35, &sim_aif35) != A7R3_OK) {
+            fprintf(stderr, "FAIL: Test 35.3 spy_init failed!\n");
+            return 1;
+        }
+        A7R3SpyTelemetrySnapshot *snap_copy = (A7R3SpyTelemetrySnapshot *)calloc(1U, sizeof(*snap_copy));
+        if (!snap_copy || !a7r3_spy_read_snapshot_page(&g_a7r3_spy_snapshot, snap_copy)) {
+            fprintf(stderr, "FAIL: Test 35.3 initial read_snapshot_page failed!\n");
+            free(snap_copy);
+            return 1;
+        }
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_SPY_ONLY ||
+            !ctx35.spy_only || ctx35.dmm_allocated ||
+            g_t34_dmm.total_alloc_calls != 0U || g_t35_hw.write_violation_cnt != 0U ||
+            snap_copy->sample_count != 1U || snap_copy->preflight_ok != 1U ||
+            (snap_copy->sample_flags & A7R3_SPY_HAS_DMM_PROBE) != 0U ||
+            snap_copy->sensor_w != 4032U || snap_copy->sensor_h != 2277U ||
+            snap_copy->recommended_preset_id != (uint32_t)A7R3_PRESET_37K_SCOPE_24P ||
+            snap_copy->hw_slot_bytes != A7R3_CRAW_HW_SLOT_4K_BYTES ||
+            snap_copy->lpcm_phys_base != 0x81200000UL ||
+            snap_copy->subdma_cur_pa != 0x1A001000UL ||
+            snap_copy->camrdc0_enc_mode != 2U ||
+            snap_copy->dfe_int_status != 0x00008000UL ||
+            snap_copy->dmm_probed != 0U || snap_copy->dmm_candidate_count != A7R3_DMM_CANDIDATE_POOL_COUNT) {
+            fprintf(stderr, "FAIL: Test 35.3 snapshot mismatch (cnt=%u flags=0x%X w=%u viol=%u alloc=%u)!\n",
+                    snap_copy->sample_count, snap_copy->sample_flags, snap_copy->sensor_w,
+                    g_t35_hw.write_violation_cnt, g_t34_dmm.total_alloc_calls);
+            free(snap_copy);
+            return 1;
+        }
+
+        /* Sensor mode switch 4032x2277 -> 2656x1542 via A7R3_CMD_SPY_SAMPLE tick */
+        g_t35_hw.sensor_w = 2656U;
+        g_t35_hw.sensor_h = 1542U;
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_SPY_SAMPLE, __ATOMIC_RELEASE);
+        a7r3_liro_producer_tick(&ctx35, &g_a7r3_shared_ring_ctrl);
+        if (!a7r3_spy_read_snapshot_page(&g_a7r3_spy_snapshot, snap_copy) ||
+            snap_copy->sample_count != 2U || snap_copy->sensor_w != 2656U ||
+            snap_copy->recommended_preset_id != (uint32_t)A7R3_PRESET_26K_16_9_24P ||
+            snap_copy->hw_slot_bytes != A7R3_CRAW_HW_SLOT_26K_BYTES ||
+            g_t34_dmm.total_alloc_calls != 0U || g_t35_hw.write_violation_cnt != 0U) {
+            fprintf(stderr, "FAIL: Test 35.3 2.6K sensor sample failed!\n");
+            free(snap_copy);
+            return 1;
+        }
+
+        /* 35.4: Edge-latched 27-pool DMM probe + preservation across regular ticks */
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_SPY_PROBE_DMM, __ATOMIC_RELEASE);
+        for (int ti = 0; ti < 5; ++ti) {
+            a7r3_liro_producer_tick(&ctx35, &g_a7r3_shared_ring_ctrl);
+        }
+        if (!a7r3_spy_read_snapshot_page(&g_a7r3_spy_snapshot, snap_copy) ||
+            snap_copy->dmm_probed != 1U || snap_copy->dmm_probe_seq != 1U ||
+            snap_copy->dmm_usable_count != 2U ||
+            snap_copy->dmm_best_pool_id != A7R3_DMM_RAW_POOL_100M_0 ||
+            snap_copy->dmm_largest_uc_bytes != 0x06400000UL ||
+            g_t34_dmm.open_handles != 0U || g_t35_hw.write_violation_cnt != 0U) {
+            fprintf(stderr, "FAIL: Test 35.4 edge-latched DMM probe failed (seq=%u usable=%u open=%u)!\n",
+                    snap_copy->dmm_probe_seq, snap_copy->dmm_usable_count, g_t34_dmm.open_handles);
+            free(snap_copy);
+            return 1;
+        }
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_SPY_SAMPLE, __ATOMIC_RELEASE);
+        a7r3_liro_producer_tick(&ctx35, &g_a7r3_shared_ring_ctrl);
+        if (!a7r3_spy_read_snapshot_page(&g_a7r3_spy_snapshot, snap_copy) ||
+            snap_copy->dmm_probed != 1U || snap_copy->dmm_usable_count != 2U ||
+            snap_copy->dmm_pools[6].pool_id != A7R3_DMM_RAW_POOL_100M_0 ||
+            snap_copy->dmm_pools[6].is_uc_valid != 1U) {
+            fprintf(stderr, "FAIL: Test 35.4 DMM probe data lost on regular tick!\n");
+            free(snap_copy);
+            return 1;
+        }
+
+        /* 35.5: Refuse capture/ARM/Tab7 REC in SPY_ONLY + DISARM/ENTER_SPY/INACT transitions */
+        if (a7r3_liro_producer_start(&ctx35, &g_a7r3_shared_ring_ctrl,
+                                     A7R3_PRESET_26K_16_9_24P, 32U) != A7R3_ERR_BAD_STATE) {
+            fprintf(stderr, "FAIL: Test 35.5 producer_start succeeded in SPY_ONLY!\n");
+            free(snap_copy);
+            return 1;
+        }
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_START_REC, __ATOMIC_RELEASE);
+        a7r3_liro_producer_tick(&ctx35, &g_a7r3_shared_ring_ctrl);
+        if (!a7r3_spy_read_snapshot_page(&g_a7r3_spy_snapshot, snap_copy) ||
+            g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_SPY_ONLY ||
+            g_a7r3_shared_ring_ctrl.last_hw_err != (int32_t)A7R3_ERR_BAD_STATE ||
+            snap_copy->rejected_write_cmds != 1U) {
+            fprintf(stderr, "FAIL: Test 35.5 START_REC not rejected properly (rej=%u st=%u)!\n",
+                    snap_copy->rejected_write_cmds, g_a7r3_shared_ring_ctrl.state);
+            free(snap_copy);
+            return 1;
+        }
+        const A7R3InfraFsysSymtab fsys35 = {
+            .fsys_open         = mock_fsys_open,
+            .fsys_write        = mock_fsys_write,
+            .fsys_seek         = mock_fsys_seek,
+            .fsys_flush        = mock_fsys_flush,
+            .fsys_close        = mock_fsys_close,
+            .set_direct_area   = mock_mcmn_set_direct,
+            .clear_direct_area = mock_mcmn_clear_direct,
+            .get_drive_letter  = mock_fsys_get_drive_letter,
+            .get_free_space    = mock_fsys_get_free_space,
+            .pf2_sync          = mock_pf2_sync
+        };
+        A7R3Tab7Addon addon35;
+        if (a7r3_tab7_addon_init(&addon35, &g_a7r3_shared_ring_ctrl, &fsys35, NULL, tmp_dir) != A7R3_OK ||
+            addon35.enabled_ui != 0U ||
+            a7r3_tab7_is_grayout(&addon35, A7R3_TAB7_PROC_ENABLE) != 1 ||
+            a7r3_tab7_on_movie_rec_button(&addon35, NULL) != A7R3_ERR_BAD_STATE ||
+            a7r3_tab7_addon_worker_step(&addon35, NULL) != A7R3_OK ||
+            g_a7r3_shared_ring_ctrl.host_cmd != (uint32_t)A7R3_CMD_NONE) {
+            fprintf(stderr, "FAIL: Test 35.5 Tab7 SPY_ONLY lockout failed!\n");
+            free(snap_copy);
+            return 1;
+        }
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_ARM, __ATOMIC_RELEASE);
+        a7r3_liro_producer_tick(&ctx35, &g_a7r3_shared_ring_ctrl);
+        if (!a7r3_spy_read_snapshot_page(&g_a7r3_spy_snapshot, snap_copy) ||
+            snap_copy->rejected_write_cmds != 2U || g_t35_hw.write_violation_cnt != 0U) {
+            fprintf(stderr, "FAIL: Test 35.5 ARM rejection failed (rej=%u viol=%u)!\n",
+                    snap_copy->rejected_write_cmds, g_t35_hw.write_violation_cnt);
+            free(snap_copy);
+            return 1;
+        }
+
+        /* 35.6: Concurrent pthread seqlock read/write consistency verification */
+        T35SeqlockThreadArgs seq_args = { &ctx35, &g_a7r3_shared_ring_ctrl, &g_a7r3_spy_snapshot, 0U };
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_SPY_SAMPLE, __ATOMIC_RELEASE);
+        pthread_t seq_th;
+        if (pthread_create(&seq_th, NULL, t35_seqlock_writer_thread, &seq_args) != 0) {
+            fprintf(stderr, "FAIL: Test 35.6 pthread_create failed!\n");
+            free(snap_copy);
+            return 1;
+        }
+        uint32_t valid_reads = 0U, prev_seen_seq = 0U;
+        for (uint32_t r = 0U; r < 2000U; ++r) {
+            if (a7r3_spy_read_snapshot_page(&g_a7r3_spy_snapshot, snap_copy)) {
+                if (snap_copy->magic != A7R3_SPY_SNAP_MAGIC ||
+                    snap_copy->tail_magic != A7R3_SPY_SNAP_MAGIC ||
+                    snap_copy->seq_begin != snap_copy->seq_end ||
+                    (snap_copy->seq_begin & 1U) != 0U ||
+                    snap_copy->seq_begin < prev_seen_seq ||
+                    snap_copy->sensor_w != 2656U ||
+                    snap_copy->subdma_cur_pa < 0x1A001000UL) {
+                    fprintf(stderr, "FAIL: Test 35.6 torn seqlock snapshot observed!\n");
+                    __atomic_store_n(&seq_args.stop_flag, 1U, __ATOMIC_RELEASE);
+                    pthread_join(seq_th, NULL);
+                    free(snap_copy);
+                    return 1;
+                }
+                prev_seen_seq = snap_copy->seq_begin;
+                valid_reads++;
+            }
+        }
+        __atomic_store_n(&seq_args.stop_flag, 1U, __ATOMIC_RELEASE);
+        pthread_join(seq_th, NULL);
+        if (valid_reads < 100U) {
+            fprintf(stderr, "FAIL: Test 35.6 too few valid seqlock reads (%u)!\n", valid_reads);
+            free(snap_copy);
+            return 1;
+        }
+
+        /* DISARM -> IDLE -> ENTER_SPY -> SPY_ONLY -> STANDBY_INACT -> IDLE */
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_DISARM, __ATOMIC_RELEASE);
+        a7r3_liro_producer_tick(&ctx35, &g_a7r3_shared_ring_ctrl);
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_IDLE || ctx35.spy_only) {
+            fprintf(stderr, "FAIL: Test 35.5 DISARM from SPY_ONLY failed!\n");
+            free(snap_copy);
+            return 1;
+        }
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_ENTER_SPY, __ATOMIC_RELEASE);
+        a7r3_liro_producer_tick(&ctx35, &g_a7r3_shared_ring_ctrl);
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_SPY_ONLY || !ctx35.spy_only) {
+            fprintf(stderr, "FAIL: Test 35.5 ENTER_SPY failed!\n");
+            free(snap_copy);
+            return 1;
+        }
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.host_cmd, (uint32_t)A7R3_CMD_STANDBY_INACT, __ATOMIC_RELEASE);
+        a7r3_liro_producer_tick(&ctx35, &g_a7r3_shared_ring_ctrl);
+        if (g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_IDLE ||
+            ctx35.spy_only || g_t35_hw.write_violation_cnt != 0U) {
+            fprintf(stderr, "FAIL: Test 35.5 STANDBY_INACT from SPY_ONLY failed!\n");
+            free(snap_copy);
+            return 1;
+        }
+        (void)a7r3_tab7_addon_stop_and_join(&addon35);
+        free(snap_copy);
+    }
+    printf("  [PASS] Test 35: SPY_ONLY read-only telemetry, MMIO whitelist, edge DMM probe & page seqlock\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

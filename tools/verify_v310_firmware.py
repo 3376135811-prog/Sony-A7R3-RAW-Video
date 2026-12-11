@@ -157,22 +157,34 @@ def verify_built_artifacts(build_dir: Path) -> None:
         boot_def_vma,
         def_slot_vma,
         def_orig_vma,
-    ) = struct.unpack_from("<8s10I", cave_raw, 0)
+        spy_snap_pa,
+        spy_snap_vma,
+        spy_sample_vma,
+        spy_boot_vma,
+    ) = struct.unpack_from("<8s14I", cave_raw, 0)
     assert magic == b"A7R3MOD2" and abi_ver == 2, f"Bad cave header magic: {magic!r} v{abi_ver}"
     assert cave_base == 0x647EC000 and ring_pa == 0x047EC040 and ring_vma == 0x647EC040
     assert def_slot_vma == 0x6467B0D8 and def_orig_vma == 0x63BFE933
+    assert spy_snap_pa == 0x047ED000 and spy_snap_vma == 0x647ED000, (
+        f"Bad spy snapshot address in header: pa={hex(spy_snap_pa)} vma={hex(spy_snap_vma)}"
+    )
     assert cave_raw[0x40:0xC0] == b"\x00" * 128, (
         "RingCtrl (+0x40..+0xBF) in cave .bin must be clean zero at boot!"
+    )
+    assert cave_raw[0x1000:0x2000] == b"\x00" * 4096, (
+        "SpySnapshot (+0x1000..+0x1FFF) in cave .bin must be clean zero at boot!"
     )
     for nm, fn_vma in (
         ("isr_irq0f_vma", isr_vma),
         ("tick_entry_vma", tick_vma),
         ("hook_wrapper_vma", hook_vma),
         ("boot_default_vma", boot_def_vma),
+        ("spy_sample_vma", spy_sample_vma),
+        ("spy_boot_vma", spy_boot_vma),
     ):
         assert (fn_vma & 1) == 1, f"{nm} ({hex(fn_vma)}) missing Thumb bit 0!"
         off = (fn_vma & ~1) - 0x647EC000
-        assert 0x1000 <= off < len(cave_raw), f"{nm} ({hex(fn_vma)}) outside cave image!"
+        assert 0x2000 <= off < len(cave_raw), f"{nm} ({hex(fn_vma)}) outside cave image!"
 
     # Verify naked ARMv7 Thumb-2 hook trampoline preserves 8B stack (`push {r0-r4,lr}` = 0xB51F) & tail-calls `bx r12` (0x4760)!
     hook_off = (hook_vma & ~1) - 0x647EC000
@@ -396,6 +408,10 @@ def verify_against_v310_firmware(fw_dir: Path) -> None:
     assert read_u32(0x6472E928)[0] == 0x641FDC3C, "Port 5 DfeCamAif GOT mismatch"
     assert read_u32(0x6472D1FC)[0] == 0x641FDD20, "Port 5 AifSubDma GOT mismatch"
     assert read_u32(0x6472F11C)[0] == 0x641FDC90, "CamRdc0 GOT mismatch"
+
+    # Verify AifSubDma & CamRdc0 vtables used by SPY_ONLY read-only telemetry
+    assert read_u32(0x64691ED0)[0] == 0x63CCF05D, "AifSubDma vtable mismatch"
+    assert read_u32(0x64692378 + 40)[0] == 0x6379B5E5, "CamRdc0 vtable Setup slot 10 mismatch"
 
     # Verify CamRdc0 silicon companding literal pool @ 0x6379B79C (`[mmio + 0xA8720..0xA872C]`)
     # and prove it is the exact zero-error forward transform of `y_knots_7010 = (8000, 10400, 12900, 14100)`!

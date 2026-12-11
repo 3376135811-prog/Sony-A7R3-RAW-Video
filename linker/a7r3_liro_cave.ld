@@ -6,7 +6,8 @@
  *   - `av-cam.bin` `.bss` tail      : VMA 0x647EB100 (PA 0x047EB100)
  *   - Page-aligned Cave Start       : VMA 0x647EC000 (PA 0x047EC000) -> 64B `A7R3CaveResidentHeader`
  *   - Shared `A7R3CrawRingCtrl`     : VMA 0x647EC040 (PA 0x047EC040) -> 128B (2x64B cache lines)
- *   - 4KB-aligned Recorder Instance : VMA 0x647ED000 (PA 0x047ED000)
+ *   - Page-aligned `SPY_ONLY` Snap  : VMA 0x647ED000 (PA 0x047ED000) -> 4096B `A7R3SpyTelemetrySnapshot`
+ *   - 4KB-aligned Recorder Instance : VMA 0x647EE000 (PA 0x047EE000)
  *   - Reservation upper limit       : VMA 0x648C5FFC (PA 0x048C5FFC, 872.0 KiB budget)
  */
 
@@ -35,7 +36,13 @@ SECTIONS
         KEEP(*(.a7r3_ring_ctrl))
     } > LIRO_CAVE
 
-    /* 4096-byte aligned state instances @ VMA 0x647ED000 */
+    /* 4096-byte page-aligned read-only SPY_ONLY snapshot @ VMA 0x647ED000 (PA 0x047ED000) */
+    .a7r3_spy_snap ALIGN(4096) :
+    {
+        KEEP(*(.a7r3_spy_snap))
+    } > LIRO_CAVE
+
+    /* 4096-byte aligned state instances @ VMA 0x647EE000 */
     .a7r3_state ALIGN(4096) :
     {
         KEEP(*(.a7r3_state))
@@ -69,4 +76,5 @@ SECTIONS
 
 ASSERT(ADDR(.a7r3_header)    == 0x647EC000, "ERROR: .a7r3_header drifted from VMA 0x647EC000!")
 ASSERT(ADDR(.a7r3_ring_ctrl) == 0x647EC040, "ERROR: .a7r3_ring_ctrl drifted from VMA 0x647EC040!")
+ASSERT(ADDR(.a7r3_spy_snap)  == 0x647ED000, "ERROR: .a7r3_spy_snap drifted from VMA 0x647ED000!")
 ASSERT(. <= 0x648C5FFC, "ERROR: Resident cRAW module exceeds LIRO 872.0 KiB RAM cave!")

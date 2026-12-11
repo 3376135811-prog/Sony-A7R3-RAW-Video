@@ -89,6 +89,7 @@ typedef bool     (*a7r3_query_sensor_geom_fn)(uint16_t *out_sensor_w, uint16_t *
 typedef bool     (*a7r3_query_lpcm_ring_fn)(uint32_t *out_ring_pa,
                                             uint32_t *out_ring_bytes,
                                             uint32_t *out_wp_off);
+typedef bool     (*a7r3_spy_read_mmio32_fn)(uint32_t mmio_addr, uint32_t *out_val);
 
 /* Verified `/lib/libInfraFsys.so` & `/lib/libInfraMediaCommon.so` dynamic symbols:
  *   CRITICAL: Disassembly @ `0xA0E8` (`libInfraMediaCommon.so`) & `0x1CD4A` (`libInfraFsys.so`)
@@ -155,12 +156,20 @@ typedef struct A7R3LiroKernelSymtab {
     /* Optional live `DFECore` sensor geometry & `WriteLpcm0` hooks (`NULL`-safe) */
     a7r3_query_sensor_geom_fn       query_sensor_geom;
     a7r3_query_lpcm_ring_fn         query_lpcm_ring;
+    /* Optional read-only MMIO sampler for `SPY_ONLY` host HIL tests (`NULL`-safe) */
+    a7r3_spy_read_mmio32_fn         spy_read_mmio32;
 } A7R3LiroKernelSymtab;
 
-/* Host 64-bit layout helper for simulating `DFECore::CamAif` + `AifSubDma` without 4B pointer overlap */
+/* Host 64-bit layout helper for simulating `DFECore::CamAif` + `AifSubDma` + `CamRdc0` */
+typedef struct A7R3HostSimCamRdc0 {
+    uint32_t vptr;
+    uint32_t mmio_base;
+} A7R3HostSimCamRdc0;
+
 typedef struct A7R3HostSimSubDma {
     void *const *mmio_holder;
     uint8_t      ch_idx;
+    uint32_t     sim_mmio_base;
 } A7R3HostSimSubDma;
 
 typedef struct A7R3HostSimCamAif {
@@ -173,16 +182,6 @@ typedef struct A7R3HostSimCamAif {
 
 #define A7R3_MAX_FSYS_HANDLES 4U
 #define A7R3_MAX_RING_EXTENTS A7R3_MCMN_MAX_DIRECT_AREAS
-
-/* Non-blocking (`TMO_POL=0`) DmmConfig pool probe report entry */
-typedef struct A7R3Stage2DmmPoolProbe {
-    uint16_t pool_id;
-    uint16_t is_uc_valid;
-    int32_t  alloc_err;
-    uint32_t static_bytes;
-    uint32_t phys_addr;
-    uint32_t alloc_bytes;
-} A7R3Stage2DmmPoolProbe;
 
 /* Single contiguous `:uc` physical extent allocated for a stitched ring */
 typedef struct A7R3RingExtent {
@@ -226,6 +225,8 @@ typedef struct A7R3R3V310TargetCtx {
     uint32_t              stop_settled_cur_pa;
     bool                  dma_quarantined;
     bool                  start_cmd_latched;
+    bool                  spy_only;
+    bool                  spy_dmm_cmd_latched;
 
     /* Scratch buffer for `QueryLpcmStatus` (`0x63C01B0B`, 104B) so ARMv7 kernel stack stays <96B! */
     _Alignas(8) uint8_t   lpcm_status_scratch[112];
@@ -254,21 +255,26 @@ typedef struct A7R3CaveResidentHeader {
     uint32_t boot_default_vma;   /* +0x24: Thumb VMA of a7r3_r3v310_cave_boot_and_hook_default */
     uint32_t default_slot_vma;   /* +0x28: 0x6467B0D8 (ProcMsgSendYcPin::Execute writable slot) */
     uint32_t default_orig_vma;   /* +0x2C: 0x63BFE933 (Expected stock v3.10 target pointer) */
-    uint32_t reserved_pad[4];    /* +0x30..+0x3F: Exact 64-byte L1/L2 cache line */
+    uint32_t spy_snap_pa;        /* +0x30: 0x047ED000 (4KB page-aligned SPY_ONLY snapshot PA) */
+    uint32_t spy_snap_vma;       /* +0x34: 0x647ED000 (4KB page-aligned SPY_ONLY snapshot VMA) */
+    uint32_t spy_sample_vma;     /* +0x38: Thumb VMA of a7r3_r3v310_cave_spy_sample */
+    uint32_t spy_boot_vma;       /* +0x3C: Thumb VMA of a7r3_r3v310_cave_boot_spy_only */
 } A7R3CaveResidentHeader;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(A7R3CaveResidentHeader) == 64,
                "A7R3CaveResidentHeader must be 64 bytes so RingCtrl lands at +0x40");
+_Static_assert(offsetof(A7R3CaveResidentHeader, spy_snap_pa) == 0x30U,
+               "spy_snap_pa must be at +0x30 inside A7R3CaveResidentHeader");
 _Static_assert((offsetof(A7R3R3V310TargetCtx, active_dmm_blk) % 8U) == 0U,
                "active_dmm_blk must be 8-byte aligned for ARMv7 kernel DmmAlloc STM/STRD!");
-_Static_assert(_Alignof(A7R3Stage2DmmPoolProbe) >= 4, "A7R3Stage2DmmPoolProbe must be >=4B aligned");
 _Static_assert(_Alignof(A7R3RingExtent)         >= 4, "A7R3RingExtent must be >=4B aligned");
 _Static_assert(_Alignof(A7R3StitchedRing)       >= 4, "A7R3StitchedRing must be >=4B aligned");
 #endif
 
 extern const A7R3CaveResidentHeader g_a7r3_cave_header;
 extern A7R3CrawRingCtrl             g_a7r3_shared_ring_ctrl;
+extern A7R3SpyTelemetrySnapshot     g_a7r3_spy_snapshot;
 
 /* ============================================================================
  * 3. Split-OS Safe Entry Points (LIRO Producer vs Linux `im.elf` Consumer)
@@ -362,6 +368,23 @@ A7R3Status a7r3_liro_install_default_v310_tick_slot(void);
  * within the same boot cycle (same residency rule as NO-`dlclose()`). */
 A7R3Status a7r3_liro_uninstall_tick_slot(void);
 A7R3Status a7r3_r3v310_cave_boot_and_hook_default(void);
+
+/* ============================================================================
+ * `SPY_ONLY` Read-Only Telemetry Mode (Zero Capture/DMA Register Writes)
+ *   Samples `CamAif`, `AifSubDma`, `CamRdc0`, `DFE_INT` status, `DFECore`
+ *   sensor geometry, `WriteLpcm0`, and (optionally) 27 `Dmm` candidate `:uc`
+ *   pools into the 4KB page-aligned snapshot at `PA 0x047ED000` (`VMA 0x647ED000`).
+ * ============================================================================ */
+bool       a7r3_is_valid_spy_mmio_addr(uint32_t mmio_addr);
+A7R3Status a7r3_liro_spy_init(A7R3R3V310TargetCtx *liro_ctx, void *camaif_port5_this);
+A7R3Status a7r3_liro_spy_sample(A7R3R3V310TargetCtx *liro_ctx,
+                                A7R3CrawRingCtrl *ctrl,
+                                A7R3SpyTelemetrySnapshot *snap,
+                                bool probe_dmm_pools);
+A7R3Status a7r3_r3v310_cave_spy_sample(bool probe_dmm_pools);
+A7R3Status a7r3_r3v310_cave_boot_spy_only(void);
+bool       a7r3_spy_read_snapshot_page(const A7R3SpyTelemetrySnapshot *mapped_ro_snap,
+                                       A7R3SpyTelemetrySnapshot *out_copy);
 
 /* Stage 2 Bring-Up Self-Test (`docs/09` Section 4):
  * Non-blocking (`TMO_POL=0`) `DmmConfig` `:uc` pool alloc + immediate `DmmFree` (`0x63D2601B`)

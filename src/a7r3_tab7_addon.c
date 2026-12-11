@@ -109,7 +109,8 @@ A7R3Status a7r3_tab7_addon_init(A7R3Tab7Addon *addon,
     uint32_t cur_rf = TAB7_LOAD_ACQ(&mapped_ctrl->ring_frames);
 
     addon->enabled_ui       = (cur_st != (uint32_t)A7R3_REC_IDLE &&
-                               cur_st != (uint32_t)A7R3_REC_QUARANTINED) ? 1U : 0U;
+                               cur_st != (uint32_t)A7R3_REC_QUARANTINED &&
+                               cur_st != (uint32_t)A7R3_REC_SPY_ONLY) ? 1U : 0U;
     addon->preset_idx       = (cur_p < (uint32_t)A7R3_PRESET_COUNT) ? cur_p : 0U;
     addon->ring_choice_idx  = tab7_ring_frames_to_idx(cur_rf ? cur_rf : 32U);
     addon->wav_sync_enabled = 1U;
@@ -255,6 +256,19 @@ A7R3Status a7r3_tab7_addon_worker_step(A7R3Tab7Addon *addon, uint32_t *out_flush
             TAB7_STORE_REL(&addon->rec_requested, 0U);
             return A7R3_ERR_HW_START;
         }
+    } else if (prod_st == (uint32_t)A7R3_REC_SPY_ONLY) {
+        TAB7_STORE_REL(&addon->enabled_ui, 0U);
+        if (TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
+            a7r3_linux_consumer_abort_salvage(&addon->consumer);
+            TAB7_STORE_REL(&addon->clip_open, 0U);
+        }
+        if (TAB7_LOAD_ACQ(&addon->rec_requested) != 0U) {
+            TAB7_STORE_REL(&addon->rec_requested, 0U);
+        }
+        uint32_t hcmd = TAB7_LOAD_ACQ(&ctrl->host_cmd);
+        if (hcmd == (uint32_t)A7R3_CMD_START_REC || hcmd == (uint32_t)A7R3_CMD_ARM) {
+            TAB7_STORE_REL(&ctrl->host_cmd, (uint32_t)A7R3_CMD_NONE);
+        }
     } else if (prod_st == (uint32_t)A7R3_REC_IDLE || prod_st == (uint32_t)A7R3_REC_ARMED) {
         if (TAB7_LOAD_ACQ(&addon->clip_open) != 0U) {
             /* Defensive salvage if `LIRO` unexpectedly reset to `IDLE`/`ARMED` while clip open */
@@ -285,6 +299,7 @@ static bool tab7_is_busy_recording(const A7R3Tab7Addon *addon) {
             st == (uint32_t)A7R3_REC_RUNNING  ||
             st == (uint32_t)A7R3_REC_STOPPING ||
             st == (uint32_t)A7R3_REC_QUARANTINED ||
+            st == (uint32_t)A7R3_REC_SPY_ONLY ||
             TAB7_LOAD_ACQ(&addon->rec_requested) != 0U);
 }
 
@@ -461,7 +476,7 @@ A7R3Status a7r3_tab7_on_movie_rec_button(A7R3Tab7Addon *addon, const A7R3ClipCam
         return A7R3_ERR_INVALID_ARG;
     }
     uint32_t st = TAB7_LOAD_ACQ(&addon->ctrl->state);
-    if (st == (uint32_t)A7R3_REC_QUARANTINED) {
+    if (st == (uint32_t)A7R3_REC_QUARANTINED || st == (uint32_t)A7R3_REC_SPY_ONLY) {
         return A7R3_ERR_BAD_STATE;
     }
 

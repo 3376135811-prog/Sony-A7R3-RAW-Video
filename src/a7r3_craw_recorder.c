@@ -443,6 +443,7 @@ size_t a7r3_craw_format_ctrl_osd_status(const A7R3CrawRingCtrl *ctrl, char *out_
     if (st == (uint32_t)A7R3_REC_STOPPING)    st_str = "SAVE";
     if (st == (uint32_t)A7R3_REC_ERROR)       st_str = "ERR";
     if (st == (uint32_t)A7R3_REC_QUARANTINED) st_str = "QUAR";
+    if (st == (uint32_t)A7R3_REC_SPY_ONLY)    st_str = "SPY";
 
     uint32_t fps_approx = (p && p->fps_den > 0U)
                               ? craw_udivmod32(p->fps_num + (p->fps_den >> 1), p->fps_den, NULL)
