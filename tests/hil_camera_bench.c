@@ -3020,7 +3020,8 @@ static int run_self_tests(const char *tmp_dir) {
         }
         /* Clean up simulated DMM buffer manually since `QUARANTINED` intentionally retains lease */
         ctx21.dma_quarantined = false;
-        __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_STOPPING, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_a7r3_shared_ring_ctrl.state, (uint32_t)A7R3_REC_RUNNING, __ATOMIC_RELEASE);
+        a7r3_liro_producer_stop_dma(&ctx21, &g_a7r3_shared_ring_ctrl);
         a7r3_liro_producer_release_ring(&ctx21, &g_a7r3_shared_ring_ctrl);
         free(lpcm21);
         free(g_mock_liro.pool_backing);
@@ -5153,6 +5154,103 @@ static int run_self_tests(const char *tmp_dir) {
         free(snap_copy);
     }
     printf("  [PASS] Test 35: SPY_ONLY read-only telemetry, MMIO whitelist, edge DMM probe & page seqlock\n");
+
+    /* --- Test 36: Strict Fail-Closed DMA Stop/Release on CurAddr Readback Failure --- */
+    {
+        const uint32_t kPool80M = 80U * 1024U * 1024U;
+        uint8_t *backing36 = (uint8_t *)calloc(1U, kPool80M);
+        if (!backing36) {
+            fprintf(stderr, "FAIL: Test 36 OOM\n");
+            return 1;
+        }
+        for (int sub = 0; sub < 4; ++sub) {
+            memset(&g_mock_liro, 0, sizeof(g_mock_liro));
+            g_mock_liro.pool_backing     = backing36;
+            g_mock_liro.pool_base_pa     = (uint32_t)A7R3_DDR0_UC_PA_BASE;
+            g_mock_liro.pool_total_bytes = kPool80M;
+
+            A7R3HostSimSubDma sim_sd36  = { NULL, 0U, (uint32_t)A7R3_MMIO_CAMAIF_PORT5_SUBDMA };
+            A7R3HostSimCamAif sim_aif36 = {
+                (uint32_t)A7R3_VMA_CAMAIF_VTABLE, A7R3_CAMAIF_PORT5_ID, 0U, &sim_sd36, NULL
+            };
+            const A7R3LiroKernelSymtab syms36 = {
+                .dmm_alloc           = mock_liro_dmm_alloc,
+                .dmm_free            = mock_liro_dmm_free,
+                .phys_to_noncache    = mock_liro_phys_to_noncache,
+                .camrdc_setup        = mock_liro_camrdc_setup,
+                .build_transfer_ring = mock_liro_build_ring,
+                .subdma_set_window   = mock_liro_set_window,
+                .subdma_set_trig     = mock_liro_set_trig,
+                .subdma_set_thresh   = mock_liro_set_thresh,
+                .subdma_get_cur      = mock_liro_get_cur,
+                .camaif_start        = mock_liro_camaif_start,
+                .camaif_stop_trig    = mock_liro_camaif_stop_trig,
+                .camaif_stop         = mock_liro_camaif_stop,
+                .trig_irq_en         = mock_liro_trig_en,
+                .trig_irq_mask       = mock_liro_trig_mask
+            };
+
+            A7R3R3V310TargetCtx ctx36;
+            memset(&ctx36, 0, sizeof(ctx36));
+            if (a7r3_liro_producer_bind_symtab(&ctx36, &syms36) != A7R3_OK ||
+                a7r3_liro_producer_init(&ctx36, &sim_aif36) != A7R3_OK ||
+                a7r3_liro_producer_start(&ctx36, &g_a7r3_shared_ring_ctrl,
+                                         A7R3_PRESET_26K_16_9_24P, 16U) != A7R3_OK) {
+                fprintf(stderr, "FAIL: Test 36.%d start failed!\n", sub);
+                free(backing36);
+                return 1;
+            }
+            uint32_t frees_before = g_mock_liro.free_calls;
+            if (sub == 0) {
+                /* 36.0: stop_dma sees CurAddr == 0 (readback failure) -> quarantine & never DmmFree! */
+                __atomic_store_n(&g_mock_liro.live_cur_pa, 0U, __ATOMIC_RELEASE);
+                a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
+                if (!ctx36.dma_quarantined || ctx36.stop_cur_valid) {
+                    fprintf(stderr, "FAIL: Test 36.0 stop_dma did not quarantine on CurAddr==0!\n");
+                    free(backing36);
+                    return 1;
+                }
+                a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+            } else if (sub == 1) {
+                /* 36.1: stop_dma sees NULL sub_dma -> quarantine & never DmmFree! */
+                sim_aif36.sub_dma = NULL;
+                a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
+                if (!ctx36.dma_quarantined || ctx36.stop_cur_valid) {
+                    fprintf(stderr, "FAIL: Test 36.1 stop_dma did not quarantine on NULL sub_dma!\n");
+                    free(backing36);
+                    return 1;
+                }
+                a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+            } else if (sub == 2) {
+                /* 36.2: stop_dma settled ok, then release_ring fails to read CurAddr -> quarantine! */
+                a7r3_liro_producer_stop_dma(&ctx36, &g_a7r3_shared_ring_ctrl);
+                if (ctx36.dma_quarantined || !ctx36.stop_cur_valid) {
+                    fprintf(stderr, "FAIL: Test 36.2 normal stop_dma failed!\n");
+                    free(backing36);
+                    return 1;
+                }
+                __atomic_store_n(&g_mock_liro.live_cur_pa, 0U, __ATOMIC_RELEASE);
+                a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+            } else {
+                /* 36.3: release_ring called directly WITHOUT stop_dma witness -> quarantine! */
+                a7r3_liro_producer_release_ring(&ctx36, &g_a7r3_shared_ring_ctrl);
+            }
+
+            if (!ctx36.dma_quarantined || !ctx36.dmm_allocated ||
+                g_mock_liro.free_calls != frees_before ||
+                g_a7r3_shared_ring_ctrl.state != (uint32_t)A7R3_REC_QUARANTINED ||
+                g_a7r3_shared_ring_ctrl.last_hw_err != -70) {
+                fprintf(stderr, "FAIL: Test 36.%d failed Fail-Closed check (quar=%d alloc=%d frees=%u st=%u err=%d)!\n",
+                        sub, ctx36.dma_quarantined, ctx36.dmm_allocated,
+                        g_mock_liro.free_calls - frees_before,
+                        g_a7r3_shared_ring_ctrl.state, g_a7r3_shared_ring_ctrl.last_hw_err);
+                free(backing36);
+                return 1;
+            }
+        }
+        free(backing36);
+    }
+    printf("  [PASS] Test 36: Strict Fail-Closed quarantine on CurAddr readback failure or missing stop witness\n");
 
     /* Clean up temporary self-test clips */
     char pbuf[256];

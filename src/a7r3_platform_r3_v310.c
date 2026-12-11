@@ -1053,12 +1053,6 @@ static bool r3v310_read_live_sensor_geom_ptrs(const A7R3R3V310TargetCtx *liro_ct
 #endif
 }
 
-static bool r3v310_read_live_sensor_geom(const A7R3R3V310TargetCtx *liro_ctx,
-                                         uint16_t *out_sw,
-                                         uint16_t *out_sh) {
-    return r3v310_read_live_sensor_geom_ptrs(liro_ctx, out_sw, out_sh, NULL, NULL, NULL);
-}
-
 static bool r3v310_query_live_lpcm_normalized(A7R3R3V310TargetCtx *liro_ctx,
                                               uint32_t *out_mgr_vma,
                                               uint32_t *out_mgr_state,
@@ -1224,13 +1218,27 @@ A7R3Status a7r3_liro_producer_start(A7R3R3V310TargetCtx *liro_ctx,
 
     V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_STARTING);
     v310_sync_producer_cacheline(ctrl);
+    liro_ctx->stop_cur_valid      = false;
+    liro_ctx->stop_settled_cur_pa = 0U;
 
     /* Query live `DFECore` Port 5 sensor geometry (`2656x1542` / `2656x1022` / `4032x2277`)
-     * and auto-adapt `preset_id` so VSYNC DMA slots NEVER overflow or underflow! */
+     * and auto-adapt `preset_id` so VSYNC DMA slots NEVER overflow or underflow!
+     * Also distinguish PAL `0x18` (`0x63E0569C`) vs NTSC `0x17` (`0x63E02DDC`) on identical
+     * `2656x1542` sensor readouts when the live firmware descriptor VMA is available. */
     uint16_t live_sw = 0U, live_sh = 0U;
-    if (r3v310_read_live_sensor_geom(liro_ctx, &live_sw, &live_sh)) {
+    uint32_t live_desc_vma = 0U;
+    if (r3v310_read_live_sensor_geom_ptrs(liro_ctx, &live_sw, &live_sh,
+                                          NULL, NULL, &live_desc_vma)) {
         V310_STORE_REL(&ctrl->live_sensor_wh, ((uint32_t)live_sh << 16) | (uint32_t)live_sw);
-        A7R3CrawPresetId adapted = a7r3_adapt_preset_to_sensor_geom(preset_id, live_sw, live_sh);
+        A7R3CrawPresetId req_for_geom = preset_id;
+        if (live_desc_vma == (uint32_t)A7R3_VMA_PORT5_DESC_26K_PAL &&
+            req_for_geom == A7R3_PRESET_26K_16_9_24P) {
+            req_for_geom = A7R3_PRESET_26K_16_9_25P;
+        } else if (live_desc_vma == (uint32_t)A7R3_VMA_PORT5_DESC_26K &&
+                   req_for_geom == A7R3_PRESET_26K_16_9_25P) {
+            req_for_geom = A7R3_PRESET_26K_16_9_24P;
+        }
+        A7R3CrawPresetId adapted = a7r3_adapt_preset_to_sensor_geom(req_for_geom, live_sw, live_sh);
         if ((uint32_t)adapted >= (uint32_t)A7R3_PRESET_COUNT) {
             V310_STORE_REL(&ctrl->last_hw_err, -9);
             V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_ERROR);
@@ -1381,10 +1389,14 @@ static uint32_t r3v310_read_live_cur_pa(const A7R3R3V310TargetCtx *liro_ctx, boo
     if (!sub_dma || !syms.subdma_get_cur) {
         return 0U;
     }
+    uint32_t pa = syms.subdma_get_cur(sub_dma);
+    if (pa == 0U) {
+        return 0U;
+    }
     if (out_valid) {
         *out_valid = true;
     }
-    return syms.subdma_get_cur(sub_dma);
+    return pa;
 }
 
 void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl *ctrl) {
@@ -1397,7 +1409,8 @@ void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl
     /* Snapshot any final frame that finished draining right as `CamAif::Stop` idled */
     (void)a7r3_liro_producer_sync_dma(liro_ctx, ctrl);
 
-    /* Fail-Closed Witness #1: verify `AifSubDma::GetCurAddr` has genuinely stopped advancing! */
+    /* Fail-Closed Witness #1: verify `AifSubDma::GetCurAddr` is readable, non-zero, AND
+     * has genuinely stopped advancing! Any readback failure while DMM is active quarantines. */
     bool ok0 = false, ok1 = false;
     uint32_t cur0 = r3v310_read_live_cur_pa(liro_ctx, &ok0);
 #if defined(__arm__)
@@ -1406,10 +1419,16 @@ void a7r3_liro_producer_stop_dma(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRingCtrl
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
     uint32_t cur1 = r3v310_read_live_cur_pa(liro_ctx, &ok1);
-    liro_ctx->stop_settled_cur_pa = cur1;
-    if (ok0 && ok1 && cur0 != cur1) {
-        liro_ctx->dma_quarantined = true;
-        V310_STORE_REL(&ctrl->last_hw_err, -70);
+    if (!ok0 || !ok1 || cur0 != cur1) {
+        liro_ctx->stop_cur_valid      = false;
+        liro_ctx->stop_settled_cur_pa = 0U;
+        if (liro_ctx->dmm_allocated) {
+            liro_ctx->dma_quarantined = true;
+            V310_STORE_REL(&ctrl->last_hw_err, -70);
+        }
+    } else {
+        liro_ctx->stop_settled_cur_pa = cur1;
+        liro_ctx->stop_cur_valid      = true;
     }
 
     V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_STOPPING);
@@ -1433,14 +1452,16 @@ void a7r3_liro_producer_release_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRing
         return;
     }
     if (liro_ctx->dmm_allocated) {
-        /* Fail-Closed Witness #2: prove `CurAddr` has NOT moved since `stop_dma`!
-         * If hardware DMA is still writing to physical RAM, retain the DMM lease until
-         * cold power-off (`QUARANTINED`) rather than risking UAF memory corruption! */
+        /* Fail-Closed Witness #2: prove `stop_dma` recorded a valid settled `CurAddr` AND
+         * `CurAddr` is still readable and unchanged! If readback fails or DMA moved, retain
+         * the DMM lease until cold power-off (`QUARANTINED`) rather than risking UAF! */
         bool cur_ok = false;
         uint32_t cur_now = r3v310_read_live_cur_pa(liro_ctx, &cur_ok);
-        if (cur_ok && liro_ctx->stop_settled_cur_pa != 0U &&
+        if (!cur_ok || !liro_ctx->stop_cur_valid ||
             cur_now != liro_ctx->stop_settled_cur_pa) {
-            liro_ctx->dma_quarantined = true;
+            liro_ctx->stop_cur_valid      = false;
+            liro_ctx->stop_settled_cur_pa = 0U;
+            liro_ctx->dma_quarantined     = true;
             V310_STORE_REL(&ctrl->last_hw_err, -70);
             V310_STORE_REL(&ctrl->state, (uint32_t)A7R3_REC_QUARANTINED);
             v310_sync_producer_cacheline(ctrl);
@@ -1449,6 +1470,7 @@ void a7r3_liro_producer_release_ring(A7R3R3V310TargetCtx *liro_ctx, A7R3CrawRing
         r3v310_free_ring_uc(liro_ctx, V310_LOAD_ACQ(&ctrl->ring_phys_base),
                             liro_ctx->active_ring_va, liro_ctx->active_ring_bytes);
     }
+    liro_ctx->stop_cur_valid      = false;
     liro_ctx->stop_settled_cur_pa = 0U;
     V310_STORE_REL(&ctrl->ring_phys_base, 0U);
     V310_STORE_REL(&ctrl->active_pool_id, 0U);
@@ -2063,7 +2085,10 @@ static uint32_t v310_spy_sample_dfecore_lpcm(A7R3R3V310TargetCtx *tc,
     V310_STORE_RLX((volatile uint32_t *)(volatile void *)&snap->sensor_w,
                    ((uint32_t)sh << 16) | (uint32_t)sw);
     if (got_geom) {
-        A7R3CrawPresetId rec = a7r3_adapt_preset_to_sensor_geom(A7R3_PRESET_26K_16_9_24P, sw, sh);
+        A7R3CrawPresetId base_req = (desc_vma == (uint32_t)A7R3_VMA_PORT5_DESC_26K_PAL)
+                                        ? A7R3_PRESET_26K_16_9_25P
+                                        : A7R3_PRESET_26K_16_9_24P;
+        A7R3CrawPresetId rec = a7r3_adapt_preset_to_sensor_geom(base_req, sw, sh);
         V310_STORE_RLX(&snap->recommended_preset_id, (uint32_t)rec);
         V310_STORE_RLX(&snap->hw_slot_bytes,         A7R3_HW_SLOT_BYTES(sw, sh));
         flags |= A7R3_SPY_HAS_DFECORE;

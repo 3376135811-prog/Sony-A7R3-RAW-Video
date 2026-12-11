@@ -47,6 +47,12 @@ VALID_SENSOR_GEOMS = {
     (2656, 1022): 2715648,
     (4032, 2277): 9183232,
 }
+PORT5_DESC_MODES = {
+    0x63E02DDC: "0x17 NTSC 2.6K (2656x1542, 23.98/29.97/59.94p)",
+    0x63E0569C: "0x18 PAL  2.6K (2656x1542, 25/50p)",
+    0x63E07C78: "0x26 HFR  2.6K (2656x1022, 59.94/119.88p)",
+    0x63E0C518: "0x00 4K   Full (4032x2277, 23.98/25/29.97p)",
+}
 
 HAS_FLAGS = (
     (0, "PREFLIGHT"),
@@ -225,6 +231,7 @@ def parse_snapshot(raw: bytes) -> dict:
             "dfe_core_inst_vma": dfe_core_inst_vma,
             "dfe_mode_row_vma": dfe_mode_row_vma,
             "port5_desc_vma": port5_desc_vma,
+            "port5_desc_mode": PORT5_DESC_MODES.get(port5_desc_vma, "UNKNOWN/HOST"),
             "sensor_w": sensor_w,
             "sensor_h": sensor_h,
             "recommended_preset_id": recommended_preset_id,
@@ -345,7 +352,7 @@ def format_report(snap: dict, eval_res: dict) -> str:
         f"CamAif    : this=0x{aif['camaif_this_vma']:08X} vptr=0x{aif['camaif_vptr']:08X} port={aif['camaif_port_id']} started={aif['camaif_started_flag']}",
         f"AifSubDma : mmio=0x{aif['subdma_mmio_base']:08X} ch={aif['subdma_ch_idx']} cur_pa=0x{aif['subdma_cur_pa']:08X} start_pa=0x{aif['subdma_start_pa']:08X} line={aif['subdma_line_bytes']} lines_m1={aif['subdma_lines_minus_1']}",
         f"CamRdc0   : mmio=0x{rdc['mmio_base']:08X} enc_mode={rdc['enc_mode']} size_reg=0x{rdc['size_reg']:08X} blk_cnt_m1={rdc['block_cnt_m1']} curve0=0x{rdc['curve_regs'][0]:08X}",
-        f"DFECore   : sensor={dl['sensor_w']}x{dl['sensor_h']} slot={dl['hw_slot_bytes']} B -> preset={dl['recommended_preset_id']} ({dl['recommended_preset_name']})",
+        f"DFECore   : sensor={dl['sensor_w']}x{dl['sensor_h']} slot={dl['hw_slot_bytes']} B desc=0x{dl['port5_desc_vma']:08X} ({dl['port5_desc_mode']}) -> preset={dl['recommended_preset_id']} ({dl['recommended_preset_name']})",
         f"WriteLpcm : valid={dl['lpcm_valid']} mgr_st={dl['lpcm_mgr_state']} pa=0x{dl['lpcm_phys_base']:08X} size={dl['lpcm_ring_bytes']} wp={dl['lpcm_write_off']}",
         f"DMM Pools : probed={dmm['probed']} (seq={hdr['dmm_probe_seq']}) usable={dmm['usable_count']}/{dmm['candidate_count']} best=0x{dmm['best_pool_id']:04X} largest={dmm['largest_uc_bytes'] / (1024*1024):.2f} MiB total={dmm['total_uc_bytes'] / (1024*1024):.2f} MiB",
     ]
@@ -373,6 +380,7 @@ def _build_synthetic_snapshot(
     last_err: int = 0,
     sensor_w: int = 2656,
     sensor_h: int = 1542,
+    port5_desc_vma: int = 0x63E02DDC,
     rec_preset: int = 0,
     hw_slot: int = 4096000,
     lpcm_valid: int = 1,
@@ -446,7 +454,7 @@ def _build_synthetic_snapshot(
         0x0C0,
         0x641FD4C4,
         0x63E02D00,
-        0x63E02DDC,
+        port5_desc_vma,
         sensor_w,
         sensor_h,
         rec_preset,
@@ -483,10 +491,22 @@ def run_self_test() -> int:
     assert "2.6K 32f" in ev_26k["feasible_contiguous_tiers"]
     assert "3.7K/3.2K 16f" in ev_26k["feasible_contiguous_tiers"]
 
+    # 1B. Valid 2.6K PAL snapshot (same 2656x1542, distinguished by port5_desc_vma=0x63E0569C -> preset 1)
+    ok_pal = parse_snapshot(
+        _build_synthetic_snapshot(port5_desc_vma=0x63E0569C, rec_preset=1)
+    )
+    assert evaluate_stage3_fuses(ok_pal)["verdict"] == "PASS"
+    assert "0x18 PAL" in ok_pal["dfecore_lpcm"]["port5_desc_mode"]
+
     # 2. Valid S&Q 120p silent snapshot (2656x1022, lpcm_valid=0)
     ok_sq = parse_snapshot(
         _build_synthetic_snapshot(
-            sensor_w=2656, sensor_h=1022, rec_preset=5, hw_slot=2715648, lpcm_valid=0
+            sensor_w=2656,
+            sensor_h=1022,
+            port5_desc_vma=0x63E07C78,
+            rec_preset=5,
+            hw_slot=2715648,
+            lpcm_valid=0,
         )
     )
     assert evaluate_stage3_fuses(ok_sq)["verdict"] == "PASS"
@@ -513,7 +533,7 @@ def run_self_test() -> int:
     ev_pf = evaluate_stage3_fuses(bad_pf)
     assert ev_pf["verdict"] == "FUSE_ABORT" and any("FUSE_PREFLIGHT_FAIL" in f for f in ev_pf["fuses"])
 
-    print("[SPY Snapshot Inspector] ALL 6 SELF-TEST CASES PASSED!")
+    print("[SPY Snapshot Inspector] ALL 7 SELF-TEST CASES PASSED!")
     return 0
 
 

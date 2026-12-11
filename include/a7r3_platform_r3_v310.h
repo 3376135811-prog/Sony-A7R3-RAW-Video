@@ -223,6 +223,7 @@ typedef struct A7R3R3V310TargetCtx {
     uint32_t              active_raw_bytes;
     uint32_t              last_hw_slot;
     uint32_t              stop_settled_cur_pa;
+    bool                  stop_cur_valid;
     bool                  dma_quarantined;
     bool                  start_cmd_latched;
     bool                  spy_only;
