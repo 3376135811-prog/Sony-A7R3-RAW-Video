@@ -332,6 +332,10 @@ def evaluate_stage3_fuses(snap: dict) -> dict:
             warnings.append(
                 f"WARN_UNKNOWN_PORT5_DESC: desc=0x{desc_vma:08X} geom={geom[0]}x{geom[1]} preset={rec_p}"
             )
+    else:
+        fuses.append(
+            f"FUSE_MISSING_DFECORE_SAMPLE: sensor geometry not sampled (sample_flags=0x{hdr['sample_flags']:03X})"
+        )
 
     if dl["lpcm_valid"]:
         pa = dl["lpcm_phys_base"]
@@ -587,7 +591,16 @@ def run_self_test() -> int:
         "WARN_UNKNOWN_PORT5_DESC" in w for w in ev_unk["warnings"]
     )
 
-    print("[SPY Snapshot Inspector] ALL 10 SELF-TEST CASES PASSED!")
+    # 10. Missing DFECore sample flag (bit 4 cleared, zero geom, rec_preset=6) -> FUSE_ABORT
+    raw_no_dfe = bytearray(_build_synthetic_snapshot(sensor_w=0, sensor_h=0, rec_preset=6, hw_slot=0))
+    struct.pack_into("<I", raw_no_dfe, 0x014, 0x00F)  # clear bit 4 (DFECORE)
+    no_dfe = parse_snapshot(bytes(raw_no_dfe))
+    ev_nodfe = evaluate_stage3_fuses(no_dfe)
+    assert ev_nodfe["verdict"] == "FUSE_ABORT" and any(
+        "FUSE_MISSING_DFECORE_SAMPLE" in f for f in ev_nodfe["fuses"]
+    )
+
+    print("[SPY Snapshot Inspector] ALL 11 SELF-TEST CASES PASSED!")
     return 0
 
 

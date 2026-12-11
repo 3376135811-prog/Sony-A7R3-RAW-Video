@@ -562,19 +562,18 @@ static void     r3v310_free_ring_uc(void *ctx, uint32_t phys_addr, void *cpu_ptr
 static uint32_t r3v310_alloc_ring_uc(void *ctx, uint16_t pool_id, uint32_t bytes,
                                      uint32_t align, void **out_cpu_ptr) {
     A7R3R3V310TargetCtx *tc = (A7R3R3V310TargetCtx *)ctx;
-    if (!tc || tc->dma_quarantined || tc->dmm_allocated || !out_cpu_ptr || bytes == 0U ||
-        align == 0U || (align & (align - 1U)) != 0U) {
-        /* Fail-closed: NEVER implicitly free or overwrite an existing active DMM lease! */
+    if (!tc || tc->dma_quarantined || tc->dmm_allocated || tc->dma_armed || !out_cpu_ptr ||
+        bytes == 0U || align == 0U || (align & (align - 1U)) != 0U) {
+        /* Fail-closed: NEVER implicitly free/overwrite an active DMM lease or clear `dma_armed`! */
         return 0U;
     }
-    *out_cpu_ptr          = NULL;
-    tc->dma_armed         = false;
-    tc->stop_cur_valid    = false;
+    *out_cpu_ptr            = NULL;
+    tc->stop_cur_valid      = false;
     tc->stop_settled_cur_pa = 0U;
-    tc->active_pool_id    = 0U;
-    tc->active_ring_pa    = 0U;
-    tc->active_ring_va    = NULL;
-    tc->active_ring_bytes = 0U;
+    tc->active_pool_id      = 0U;
+    tc->active_ring_pa      = 0U;
+    tc->active_ring_va      = NULL;
+    tc->active_ring_bytes   = 0U;
 
     uint32_t pa = r3v310_try_alloc_single_pool(tc, pool_id, bytes, align, out_cpu_ptr);
     if (pa != 0U) {
@@ -670,10 +669,22 @@ static int r3v310_program_port5_ring(A7R3R3V310TargetCtx *tc,
     const uint32_t pad_bytes  = slot_bytes - raw_bytes;
 
     /* `0x1CED80` requires all 3D DMA byte steps to be exact multiples of 8 bytes (`& 7 == 0`) */
-    if (sw == 0U || sh == 0U || (sw & 0x1FU) != 0U || (pad_bytes & 0x7U) != 0U ||
+    if (!tc || sw == 0U || sh == 0U || (sw & 0x1FU) != 0U || (pad_bytes & 0x7U) != 0U ||
         slot_bytes == 0U || slot_bytes > (0xFFFFFFFFUL / ring_frames) ||
         ring_pa > (0xFFFFFFFFUL - (slot_bytes * ring_frames))) {
         return -1;
+    }
+
+    /* Strict DMM lease bounds gate (covers BOTH Split-OS AND generic HAL callers!):
+     * Refuse programming AifSubDma unless an active non-quarantined DMM lease covers the
+     * ENTIRE `[ring_pa .. ring_pa + ring_frames * slot_bytes)` full-sensor DMA window! */
+    const uint32_t total_dma_bytes = slot_bytes * ring_frames;
+    if (!tc->dmm_allocated || tc->dma_quarantined ||
+        tc->active_ring_pa == 0U || tc->active_ring_bytes == 0U ||
+        ring_pa < tc->active_ring_pa ||
+        (ring_pa - tc->active_ring_pa) > tc->active_ring_bytes ||
+        total_dma_bytes > (tc->active_ring_bytes - (ring_pa - tc->active_ring_pa))) {
+        return -4;
     }
 
     A7R3LiroKernelSymtab syms;
@@ -736,16 +747,16 @@ static int r3v310_camaif_setup_ring(void *ctx, uint8_t drive_mode, uint32_t ring
                                     uint16_t outer_repeat) {
     A7R3R3V310TargetCtx *tc = (A7R3R3V310TargetCtx *)ctx;
     (void)outer_repeat;
-    if (!tc || !tc->camaif_port5_this) {
+    if (!tc || !tc->camaif_port5_this || !tc->dmm_allocated || tc->dma_quarantined) {
         return -1;
     }
-    /* Match preset strictly from `(drive_mode, frame_bytes)` or 4KB-padded hardware `slot_bytes` */
+    /* Match preset strictly from `(drive_mode, full 4KB-padded hardware slot_bytes)` so an
+     * undersized cropped `preset->frame_bytes` allocation can NEVER arm an out-of-lease DMA! */
     const A7R3CrawPresetDesc *matched = NULL;
     for (uint32_t i = 0U; i < (uint32_t)A7R3_PRESET_COUNT; ++i) {
         const A7R3CrawPresetDesc *p = a7r3_craw_get_preset((A7R3CrawPresetId)i);
         if (p && p->drive_mode == drive_mode &&
-            (p->frame_bytes == frame_bytes ||
-             A7R3_HW_SLOT_BYTES(p->sensor_w, p->sensor_h) == frame_bytes)) {
+            A7R3_HW_SLOT_BYTES(p->sensor_w, p->sensor_h) == frame_bytes) {
             matched = p;
             break;
         }
@@ -767,10 +778,12 @@ static void r3v310_camaif_enable_irq(void *ctx, uint8_t dfe_irq_num) {
 
 static int r3v310_camaif_start(void *ctx) {
     A7R3R3V310TargetCtx *tc = (A7R3R3V310TargetCtx *)ctx;
-    if (!tc || !tc->camaif_port5_this) {
+    /* Fail-closed: refuse starting CamAif/SubDma without an active DMM lease AND a
+     * bounds-verified programmed ring window (`dma_armed == true`)! */
+    if (!tc || !tc->camaif_port5_this || !tc->dmm_allocated || tc->dma_quarantined ||
+        !tc->dma_armed) {
         return -1;
     }
-    tc->dma_armed           = true;
     tc->stop_cur_valid      = false;
     tc->stop_settled_cur_pa = 0U;
     A7R3LiroKernelSymtab syms;
@@ -1518,42 +1531,38 @@ static bool r3v310_verify_dma_quiescent(const A7R3R3V310TargetCtx *liro_ctx) {
         return false;
     }
 
-    /* When direct MMIO (bare-metal ARMv7) or host MMIO hook is available, also verify
-     * `AifSubDma` in-flight FIFO count (`[+0x08] & 0x1F`) is 0 (`0x709186` / `0x1CED2A`)! */
-    const bool check_mmio_fifo =
-        (!liro_ctx->has_custom_liro_syms) || (liro_ctx->liro_syms.spy_read_mmio32 != NULL);
-    if (check_mmio_fifo) {
-        uint32_t sd_mmio = 0U, sd_ch = 0U;
+    /* Unconditionally verify `AifSubDma` in-flight FIFO count (`[+0x08] & 0x1F == 0`,
+     * `0x709186` / `0x1CED2A`). Fail-closed if MMIO readback is missing, fails, or non-zero! */
+    uint32_t sd_mmio = 0U, sd_ch = 0U;
 #if !defined(__arm__) || defined(__linux__)
-        if (liro_ctx->has_custom_liro_syms) {
-            const A7R3HostSimSubDma *sd = (const A7R3HostSimSubDma *)sub_dma;
-            sd_mmio = sd->sim_mmio_base;
-            if (sd_mmio == 0U && sd->mmio_holder && *sd->mmio_holder) {
-                sd_mmio = (uint32_t)(uintptr_t)(*sd->mmio_holder);
-            }
-            sd_ch = (uint32_t)sd->ch_idx;
-        } else
+    if (liro_ctx->has_custom_liro_syms) {
+        const A7R3HostSimSubDma *sd = (const A7R3HostSimSubDma *)sub_dma;
+        sd_mmio = sd->sim_mmio_base;
+        if (sd_mmio == 0U && sd->mmio_holder && *sd->mmio_holder) {
+            sd_mmio = (uint32_t)(uintptr_t)(*sd->mmio_holder);
+        }
+        sd_ch = (uint32_t)sd->ch_idx;
+    } else
 #endif
-        {
+    {
 #if defined(__arm__) && !defined(__linux__)
-            if (!a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)sub_dma, 0x0CU, 4U)) {
-                return false;
-            }
+        if (!a7r3_is_valid_avcam_vma((uint32_t)(uintptr_t)sub_dma, 0x0CU, 4U)) {
+            return false;
+        }
 #endif
-            const uint8_t *sd = (const uint8_t *)sub_dma;
-            v310_memcpy(&sd_mmio, sd + 0x04U, sizeof(uint32_t));
-            sd_ch = (uint32_t)sd[0x08U];
-        }
-        if (sd_mmio == 0U || sd_ch >= 16U) {
-            return false;
-        }
-        uint32_t ch_base   = sd_mmio + A7R3_AIF_SUBDMA_CH_BASE_OFF +
-                             (sd_ch * A7R3_AIF_SUBDMA_CH_STRIDE);
-        uint32_t fifo_stat = 0U;
-        if (!v310_spy_read_mmio32(liro_ctx, ch_base + A7R3_AIF_SUBDMA_OFF_FIFO_STAT, &fifo_stat) ||
-            (fifo_stat & 0x1FU) != 0U) {
-            return false;
-        }
+        const uint8_t *sd = (const uint8_t *)sub_dma;
+        v310_memcpy(&sd_mmio, sd + 0x04U, sizeof(uint32_t));
+        sd_ch = (uint32_t)sd[0x08U];
+    }
+    if (sd_mmio == 0U || sd_ch >= 16U) {
+        return false;
+    }
+    uint32_t ch_base   = sd_mmio + A7R3_AIF_SUBDMA_CH_BASE_OFF +
+                         (sd_ch * A7R3_AIF_SUBDMA_CH_STRIDE);
+    uint32_t fifo_stat = 0U;
+    if (!v310_spy_read_mmio32(liro_ctx, ch_base + A7R3_AIF_SUBDMA_OFF_FIFO_STAT, &fifo_stat) ||
+        (fifo_stat & 0x1FU) != 0U) {
+        return false;
     }
     return true;
 }
