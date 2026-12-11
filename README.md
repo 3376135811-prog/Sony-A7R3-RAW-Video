@@ -3,12 +3,12 @@
 **[English Documentation -> README_EN.md](README_EN.md)** · **[免责声明 / Disclaimer -> DISCLAIMER.md](DISCLAIMER.md)**
 
 > [!CAUTION]
-> **研究进度与硬件风险声明（使用前必读）**：本项目目前已完成主机 C11 仿真（`Test 1..33` + ASan/UBSan/TSan）、裸机 ARMv7 产物静态审计，以及在 **macOS 与 QEMU ARMv7 Linux（`armv7l`）** 上的原生双进程 Stage 2 协议环回与 `dlopen` 宿主验证；**尚未在物理索尼 A7R3（ILCE-7RM3 v3.10）真机上实测运行**，也不包含任何越狱漏洞利用、Service Mode 绕过或进程注入工具。**切勿在日常主力机上测试未验证的底层硬件写入代码**，详情请见 **[DISCLAIMER.md](DISCLAIMER.md)**。
+> **研究进度与硬件风险声明（使用前必读）**：本项目目前已完成主机 C11 仿真（`Test 1..35` + ASan/UBSan/TSan）、裸机 ARMv7 产物静态审计，以及在 **macOS 与 QEMU ARMv7 Linux（`armv7l`）** 上的原生双进程 Stage 2 协议环回与 `dlopen` 宿主（含 `SPY_ONLY` Seqlock）验证；**尚未在物理索尼 A7R3（ILCE-7RM3 v3.10）真机上实测运行**，也不包含任何越狱漏洞利用、Service Mode 绕过或进程注入工具。**切勿在日常主力机上测试未验证的底层硬件写入代码**，详情请见 **[DISCLAIMER.md](DISCLAIMER.md)**。
 
 > **三句话看懂本项目（二期开发套件）**：
 > 1. **做什么？** 基于对 A7R3 (`v3.10`) 固件与传感器的逆向分析，设计并离线验证了一套通过传感器原始 **2.6K 12-bit 压缩 RAW 视频（`2656×1536` 全画幅宽、`97.81 MB/s`）+ `48kHz` 立体声同步录音** 写入 UHS-II V60/V90 SD 卡的 Clean-Room 架构与 C11 引擎，同时保持实时取景与自动对焦通道不受干扰的蓝图设计。
 > 2. **为什么采用纯内存路线？** 设计严格限制在运行内存（`/tmp_bt` 与预留空间假设）与 SD 卡内，**不改写任何 `/dev/nflash*`、`/etc`、`/usr` 闪存分区且零 `.text` 代码补丁**，期望断电拔电池后即可清空易失状态；但在真机核实 LIRO 内存归属与平台加载接口前，仍须严格在备用机验证恢复路径。
-> 3. **你现在就能直接运行和体验什么？** 仓库内置 **1:1 可交互《A7R3 2.6K RAW 虚拟相机桌面工作台》**、**`100+ fps` 批量 CinemaDNG 无损解包与 SD 卡巡检工具**、**主机 C11 硬件在环（HIL）仿真测试台**、**ARMv7 Linux QEMU 自动化测试套件** 与 **全套 9 份逆向工程报告**——一行命令即可在电脑上用你自己的 `.ARW` 照片模拟录制并导出达芬奇 `.cinemadng` 有声视频！
+> 3. **你现在就能直接运行和体验什么？** 仓库内置 **1:1 可交互《A7R3 2.6K RAW 虚拟相机桌面工作台》**、**`100+ fps` 批量 CinemaDNG 无损解包与 SD 卡巡检工具**、**主机 C11 硬件在环（HIL）仿真测试台**、**ARMv7 Linux QEMU 自动化测试套件** 与 **全套 11 份逆向工程与上机熔断报告**——一行命令即可在电脑上用你自己的 `.ARW` 照片模拟录制并导出达芬奇 `.cinemadng` 有声视频！
 
 ---
 
@@ -20,7 +20,7 @@
 | **跨核架构认知** | 误以为 Linux 与 RTOS 物理隔离需刷固件 | 尚未拆解 Linux 内核模块 | **拆解 `/kmod/liro.ko`（`Linux ITRON` 内核线程）与 `ORIL` `875.7 KiB` 静态尾窗**（运行期归属与缓存完成语义仍待备用机实证，见 `docs/10`） |
 | **写卡性能路径** | 若走 Linux 用户态（无 NEON 的 Cortex-A5 + 慢速 IPC）必卡死丢帧 | 仅定位 `FileWriteDirect` 入口 | **设计 `64 帧环 + 8 帧批写` 无锁 SPSC**，`64 % 8 == 0` 消除环尾折断（已通过离线 HIL 与 QEMU Stage 2 环回） |
 | **机内同步录音** | 无音频或音画分离 | 待逆向状态 | **闭环 `CODEC A` `48kHz 16-bit 2ch .WAV` 伴生直录**，达芬奇导入自动音画合一 |
-| **开发者交付物** | 分散笔记 | 7 份早期逆向报告 + 单画面解包脚本 | **1:1 虚拟相机工作台 + C11 机内引擎 + `v3.10` HAL/链接脚本 + QEMU ARMv7 套件 + 10 份逆向与审计报告** |
+| **开发者交付物** | 分散笔记 | 7 份早期逆向报告 + 单画面解包脚本 | **1:1 虚拟相机工作台 + C11 机内引擎 + `v3.10` HAL/链接脚本 + `SPY_ONLY` 遥测 + QEMU ARMv7 套件 + 11 份逆向/审计/熔断报告** |
 
 ---
 
@@ -121,8 +121,8 @@ python3 tools/a7r3_virtual_camera_studio.py
 # 方式 A：一行命令编译全套 C11 仿真台 + 双进程 Stage 2 环回 + 离线 dlopen 宿主 + ARMv7 产物审计
 make all test
 # 产物输出于 build/：
-#   - build/a7r3_liro_cave_v310.bin (36,296 B / 36,864 B RAM, LIRO VMA 0x647EC000 / PA 0x047EC000)
-#   - build/a7r3_craw_tab7_ram.so   (59,116 B, 94 exports, DT_RELCOUNT=0, 零 NEON)
+#   - build/a7r3_liro_cave_v310.bin (45,945 B / 49,152 B RAM, LIRO VMA 0x647EC000 / PA 0x047EC000, SPY_ONLY @ 0x047ED000)
+#   - build/a7r3_craw_tab7_ram.so   (72,832 B, 116 exports, DT_RELCOUNT=0, 零 NEON)
 ./build/hil_camera_bench \
   --donor-arw /path/to/your/DSC00001.ARW \
   --out-dir ./hil_out --frames 24
@@ -149,18 +149,18 @@ python3 tools/a7r3_26k_craw_unpacker.py batch --input ./hil_out --output-root ./
 
 ---
 
-## 五、SDK 目录结构与全套 10 份逆向与审计报告索引
+## 五、SDK 目录结构与全套 11 份逆向与审计报告索引
 
 ### 核心代码与协议层（Gen-2 SDK）
 | 路径 | 说明 |
 | :--- | :--- |
 | [`tools/a7r3_virtual_camera_studio.py`](tools/a7r3_virtual_camera_studio.py) & [`src/a7r3_studio_bridge.c`](src/a7r3_studio_bridge.c) | **1:1 索尼 α7R III 可视化虚拟相机工作台**：支持机背 `MENU`/`Tab 7` 操控、`.ARW` 实时彩色冲印取景、`DDR1` 64 槽环形 DMA 透视、SD 慢卡掉速压测滑块与一键达芬奇合包 |
 | [`src/a7r3_craw_recorder.c`](src/a7r3_craw_recorder.c) | **机内 C11 录制器核心引擎源码**：零标准库与零 `libgcc` 依赖（`-ffreestanding`），实现 `CamRdc` 四档 4KB 对齐裁切、`64/32` 帧无锁零折断 SPSC 消费、掉帧保护与 `48kHz .WAV` 循环池落盘 |
-| [`src/a7r3_platform_r3_v310.c`](src/a7r3_platform_r3_v310.c) & [`linker/a7r3_liro_cave.ld`](linker/a7r3_liro_cave.ld) | **`ILCE-7RM3 v3.10` 真机双域安全绑定层与页对齐链接脚本**：严格隔离 `LIRO` 内核生产者（单入口 `a7r3_liro_producer_tick`、非阻塞 `DmmAlloc`、`Fail-Closed` 停机隔离 `QUARANTINED`、休眠 `INACT` 复位）与 `im.elf` 用户态消费者（动态 `'A:'..'Z:'` `Fsys_GetDriveLetter` 探测 + `8.3` `MOVxxxxx.CRW` 物理零拷贝 `ADMA2` 直写 + `/tmp` 闪存禁写保护），锁死 `PA 0x047EC000`（`RingCtrl @ PA 0x047EC040`） |
-| [`src/a7r3_tab7_addon.c`](src/a7r3_tab7_addon.c), [`include/a7r3_tab7_addon.h`](include/a7r3_tab7_addon.h), [`tools/build_camera_artifacts.py`](tools/build_camera_artifacts.py) & [`tools/verify_v310_firmware.py`](tools/verify_v310_firmware.py) | **原生菜单第 7 大类独立 Page 4（`A7R3_TAB7_CRAW_PAGE_INDEX = 4`，`proc_id 0x7F07..0x7F0A` `A7R3Tab7ItemSpec`，保留既有第 1–3 页菜单与 `0x7E57..0x7E61` 控制号隔离，便于单一 `.so` 合编）纯内存宿主模块、免外部链接器 ARMv7 ELF32 确定性构建器、`Stage 0–Stage 3` 分级自检与 `v3.10` 固件只读交叉校验器**：直接产出 `a7r3_liro_cave_v310.bin`（`36,296 B`，默认挂载 `ProcMsgSendYcPin::Execute` `0x6467B0D8 -> 0x63BFE933` 并带原指针熔断校验）与 `a7r3_craw_tab7_ram.so`（`59,116 B`，`94` 导出符号，连续重定位表、`DT_RELCOUNT = 0`、零 `TEXTREL`、`/tmp_bt/craw_arm` 安全门控） |
-| [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h) & [`include/a7r3_platform_r3_v310.h`](include/a7r3_platform_r3_v310.h) | **平台抽象层 (`A7R3PlatformOps`)、逐指令核实的真机 AAPCS 函数指针表与原生第 7 菜单页 (`Tab 7`) 控制 API** |
-| [`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h) | **跨端共享 C11 硬件协议头文件**：含 `v3.10` 全部核实地址、`A7R3CrawHeaderV1` (4096B)、`A7R3WavHeader44` (44B) 与 128B 双缓存行隔离控制块 (`PA 0x047EC040`) |
-| [`tests/hil_camera_bench.c`](tests/hil_camera_bench.c), [`tests/stage2_shm_loopback.c`](tests/stage2_shm_loopback.c), [`tests/offline_tab7_host.c`](tests/offline_tab7_host.c), [`tools/run_qemu_arm_tests.py`](tools/run_qemu_arm_tests.py) & [`Makefile`](Makefile) | **全链路离线与 ARMv7 Linux 仿真测试套件**：包含主机 HIL `Test 1..33`、跨进程共享内存 Stage 2 协议环回（正常/旧包/错包/对端退出超时退回/重入与缓存/DMA 故障注入）、离线 `dlopen` Page 4 宿主与安全退场验证，以及 macOS **QEMU ARMv7 Linux (`armv7l`, GCC 14.2.0)** 一键自动编译跑测脚本 |
+| [`src/a7r3_platform_r3_v310.c`](src/a7r3_platform_r3_v310.c) & [`linker/a7r3_liro_cave.ld`](linker/a7r3_liro_cave.ld) | **`ILCE-7RM3 v3.10` 真机双域安全绑定层与页对齐链接脚本**：严格隔离 `LIRO` 内核生产者（单入口 `a7r3_liro_producer_tick`、27 组 `DmmConfig` `:uc` 池分级回退与 `64->32->16->8f` 降档、8 段散聚 `ADMA2` 多池拼接、`SPY_ONLY` 只读遥测模式与 `4KB` 页对齐 Seqlock 快照、`Fail-Closed` `QUARANTINED`、休眠 `INACT` 复位、二次 L1 `DCIMVAC` + PL310 同步）与 `im.elf` 用户态消费者（动态 `'A:'..'Z:'` `Fsys_GetDriveLetter` 探测 + `8.3` `MOVxxxxx.CRW` 物理零拷贝 `ADMA2` 直写 + `/tmp` 闪存禁写保护），锁死 `PA 0x047EC000`（`RingCtrl @ 0x047EC040`, `SpySnapshot @ 0x047ED000`） |
+| [`src/a7r3_tab7_addon.c`](src/a7r3_tab7_addon.c), [`include/a7r3_tab7_addon.h`](include/a7r3_tab7_addon.h), [`tools/build_camera_artifacts.py`](tools/build_camera_artifacts.py) & [`tools/verify_v310_firmware.py`](tools/verify_v310_firmware.py) | **原生菜单第 7 大类独立 Page 4（`A7R3_TAB7_CRAW_PAGE_INDEX = 4`，`proc_id 0x7F07..0x7F0A` `A7R3Tab7ItemSpec`，保留既有第 1–3 页菜单与 `0x7E57..0x7E61` 控制号隔离，便于单一 `.so` 合编）纯内存宿主模块、免外部链接器 ARMv7 ELF32 确定性构建器、`Stage 0–Stage 3` 分级自检、`SPY_ONLY` 用户态导出与 `v3.10` 固件只读交叉校验器**：直接产出 `a7r3_liro_cave_v310.bin`（`45,945 B` / `48 KiB` RAM，默认挂载 `ProcMsgSendYcPin::Execute` `0x6467B0D8 -> 0x63BFE933` 并带原指针熔断校验）与 `a7r3_craw_tab7_ram.so`（`72,832 B`，`116` 导出符号，8KB `/dev/mem` 映射，连续重定位表、`DT_RELCOUNT = 0`、零 `TEXTREL`、`/tmp_bt/craw_arm` 安全门控） |
+| [`include/a7r3_craw_recorder.h`](include/a7r3_craw_recorder.h) & [`include/a7r3_platform_r3_v310.h`](include/a7r3_platform_r3_v310.h) | **平台抽象层 (`A7R3PlatformOps`)、逐指令核实的真机 AAPCS 函数指针表、`SPY_ONLY` 遥测与原生第 7 菜单页 (`Tab 7`) 控制 API** |
+| [`include/a7r3_craw_protocol.h`](include/a7r3_craw_protocol.h) | **跨端共享 C11 硬件协议头文件**：含 `v3.10` 全部核实地址、27 组 `:uc` DMM 池常量、`A7R3CrawHeaderV1` (4096B)、`A7R3WavHeader44` (44B)、128B 双缓存行隔离控制块 (`PA 0x047EC040`) 与 4096B `A7R3SpyTelemetrySnapshot` (`PA 0x047ED000`) |
+| [`tests/hil_camera_bench.c`](tests/hil_camera_bench.c), [`tests/stage2_shm_loopback.c`](tests/stage2_shm_loopback.c), [`tests/offline_tab7_host.c`](tests/offline_tab7_host.c), [`tools/run_qemu_arm_tests.py`](tools/run_qemu_arm_tests.py) & [`Makefile`](Makefile) | **全链路离线与 ARMv7 Linux 仿真测试套件**：包含主机 HIL `Test 1..35`（含 27 池回退/拼接与 `SPY_ONLY` 只读遥测/并发 Seqlock）、跨进程共享内存 Stage 2 协议环回（7 项场景）、离线 `dlopen` Page 4 + `SPY_ONLY` 宿主与安全退场验证，以及 macOS **QEMU ARMv7 Linux (`armv7l`, GCC 14.2.0)** 一键自动编译跑测脚本 |
 | [`tools/a7r3_26k_craw_unpacker.py`](tools/a7r3_26k_craw_unpacker.py) | **`100+ fps` 原生 C 加速转换与巡检套件**：支持 `simulate`、`inspect` SD 卡扫描、`unpack` 及支持跨段 `.C01..C99` 断点续传与断电残段抢救的 `batch` 批量 `.cinemadng` 导出 |
 
 ### 二期核心工程蓝图（Pure-RAM cRAW、跨核桥、音画同步与真机 ABI 闭环）
@@ -170,7 +170,8 @@ python3 tools/a7r3_26k_craw_unpacker.py batch --input ./hil_out --output-root ./
 | [`docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md`](docs/07-R3-3.10-Linux-LIRO-IPC-Memory-Bridge.md) | `/kmod/liro.ko` (`Linux ITRON`) 单内核 SMP 真身、全机物理内存表 (`PA = VMA - 0x60000000`) 与 `875.7 KiB` 预留空洞闭环 |
 | [`docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md`](docs/08-R3-3.10-Sequence-Movie-and-WAV-Sync-Closure.md) | `Sequence_Movie` 可写 `.got`、`DFECore::CamAif` 8 槽虚表、无锁零折断 SPSC 队列与 `48kHz .WAV` 同步录音闭环 |
 | [`docs/09-R3-3.10-Target-HAL-ABI-and-Linker-Closure.md`](docs/09-R3-3.10-Target-HAL-ABI-and-Linker-Closure.md) | **真机全指令级安全复核、双域缓存行隔离、`libInfraFsys.so` (`/dev/mmca`) 零拷贝直写真身与主力机五步安全联调规程 (`PA 0x047EC000`)** |
-| [`docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md`](docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md) | **静态内存归属（`ORIL`/`kemco.txt`/`Dmm`/`WBI` 生命周期与 `RWX` 权限边界）、三级缓存（L1/`PL310`/`I-cache`）与缺口证据总表** |
+| [`docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md`](docs/10-R3-3.10-LIRO-Memory-Ownership-and-Cache-Audit.md) | **静态内存归属（`ORIL`/`kemco.txt`/`Dmm`/`WBI` 生命周期与 `RWX` 权限边界）、三级缓存（L1/`PL310`/`I-cache`）、27 组 DMM 池与缺口证据总表** |
+| [`docs/11-R3-3.10-Spare-Unit-Bringup-and-Fuse-Checklist.md`](docs/11-R3-3.10-Spare-Unit-Bringup-and-Fuse-Checklist.md) | **备用 `ILCE-7RM3 v3.10` 分阶段定量上机与硬熔断清单（冷拔电池恢复 -> 只读 `0x047EC000`/27 池 DMM -> Stage 2 空环回 -> `SPY_ONLY` 遥测 -> 单帧 `.CRW` 解包 -> 持续录制与 `INACT` 休眠）** |
 
 ### 一期底稿备查档案（BIONZ X 传统 10-bit 硬件终审全记录）
 | 报告路径 | 核心内容 |
@@ -187,9 +188,9 @@ python3 tools/a7r3_26k_craw_unpacker.py batch --input ./hil_out --output-root ./
 
 ### 当前验证边界
 - **✅ 已完成验证（离线 / 仿真 / QEMU ARMv7 Linux）**：
-  - 主机 C11 硬件在环测试 `Test 1..33`（含 ASan / UBSan / TSan 并发与内存检查）；
-  - 裸机 ARMv7 Thumb-2 编译审计及 `a7r3_liro_cave_v310.bin` / `a7r3_craw_tab7_ram.so` 与参考 `v3.10` 布局交叉核验；
-  - 双进程 POSIX 共享内存 Stage 2 协议环回（`tests/stage2_shm_loopback.c`，7 项场景）及离线 `dlopen` Page 4 宿主安全退场验证（`tests/offline_tab7_host.c`）已在 **macOS 与 QEMU 32 位 ARMv7 Linux (`armv7l`, GCC 14.2.0)** 原生跑通；
+  - 主机 C11 硬件在环测试 `Test 1..35`（含 27 池 DMM 分级/拼接、`SPY_ONLY` 只读遥测与多线程 Seqlock）；
+  - 裸机 ARMv7 Thumb-2 编译审计及 `a7r3_liro_cave_v310.bin`（`45,945 B` / `48 KiB` RAM，`.data = 0`，`.bss = 0`） / `a7r3_craw_tab7_ram.so`（`72,832 B`，`116` 导出符号）与参考 `v3.10` 布局交叉核验；
+  - 双进程 POSIX 共享内存 Stage 2 协议环回（`tests/stage2_shm_loopback.c`，7 项场景）及离线 `dlopen` Page 4 + `SPY_ONLY` 宿主安全退场验证（`tests/offline_tab7_host.c`）已在 **macOS 与 QEMU 32 位 ARMv7 Linux (`armv7l`, GCC 14.2.0)** 原生跑通；
   - 桌面端虚拟相机工作台与 SD 卡 `inspect` / 可断点续传 `batch` CinemaDNG 转换套件全链路自检。
 - **⏳ 尚待备用机验证（主力机请继续只读）**：
   - 将 Linux 侧源码与菜单宿主（如单 `.so` 扩展菜单第 4 页，兼容已有第 1–3 页）合编集成；
