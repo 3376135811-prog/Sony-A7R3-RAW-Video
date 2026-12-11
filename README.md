@@ -47,8 +47,8 @@
 - **可写 `.got` 与 `CamAif` 虚表协同**：在 `AV-CAM.BIN` 可写数据段定位到 `Sequence_Movie` 状态机族 **47 个 `.got` 函数指针槽位**（`VMA 0x64727e00–0x6472da00`）、Port 5 `DfeCamAif` 静态单例（`0x641FDC3C`, `GOT 0x6472E928`）及 `DFECore::CamAif` 虚表（`VMA 0x64691fd0`：槽 `+0x00` `0x63cd0371` 开启中断并置 `[+0x14]=1`，槽 `+0x08` `0x63cd02af` 置 `SubDma CTRL[0] En=1` 启动 `0xffff` 轮 3D 环形 DMA，槽 `+0x04` `0x63cd031f` 停 `CamRdc0+SubDma` 清 `En=0`、轮询等待 `STATUS[31] Run==0` 并屏蔽中断，槽 `+0x14` `0x63cd02cb` `IsEnabled` 与槽 `+0x18` `0x63cd02e9` `IsRunning` 提供停机静止硬判据）。全程无需改动一行只读 `.text` 机器码，且零 CPU 中断向量挂载。
 
 ### 3. 绝不跨环尾折断的无锁队列数学设计 + 掉电安全容器
-- **零折断环形批写**：分配 `64` 帧环形池（单帧 `2656 × 1536 = 4,079,616 B = 996 × 4096 B`），每攒满 `8` 帧（`31.125 MiB`）执行一次 `FileWriteDirect`。由于 `64 % 8 == 0`，每次落盘起始槽位恒为 `{0, 8, 16, 24, 32, 40, 48, 56}`，**物理地址 100% 连续，永不发生环尾截断拆分**！
-- **免疫异常断电**：针对相机 FAT/exFAT 文件系统在意外断电时目录项长度滞后的痛点，文件首部采用 `4096 B` 定长自包含 `A7R3CRAW` 头（记录宽高、帧字节数、非线性折线拐点 `0x7010` 与白平衡），即便录制中意外断电，电脑端按 `4,079,616 B` 整帧扫描仍可无损救回已落盘画面。
+- **零折断环形批写**：2.6K 净画面 `2656 × 1536 = 4,079,616 B`（`996 × 4096 B`，`23.98p / 25p` 分别约 `97.81 / 101.99 MB/s`），Split-OS 真机按完整传感器 VSYNC 4KB 对齐槽位 `4,096,000 B/slot`（`1000 × 4096 B`，含 6 行光学黑边与 448B 页尾填充，`23.98p / 25p` 写盘约 `98.21 / 102.40 MB/s`）分配 `32/64` 帧环形池，每攒满 `8` 帧（`31.25 MiB`）执行一次 `FileWriteDirect`。由于 `64 % 8 == 0` 且 `32 % 8 == 0`，每次落盘起始槽位均为 `8` 的倍数，**物理地址 100% 连续，永不发生环尾截断拆分**！
+- **免疫异常断电**：针对相机 FAT/exFAT 文件系统在意外断电时目录项长度滞后的痛点，文件首部采用 `4096 B` 定长自包含 `A7R3CRAW` 头（记录宽高、槽帧字节数 `frame_bytes`、光学黑边裁切 `raw_lines/crop_y_lines`、非线性折线拐点 `0x7010` 与白平衡），即便录制中意外断电，电脑端按头部 `frame_bytes` 整帧扫描仍可无损救回已落盘画面。
 
 ### 4. `48 kHz 16-bit` 双声道 `.WAV` 零漂移伴生录音
 - 视频模式下，音频前端 `ProISP` 原生将机身麦克风 / 数字热靴采集为 `48,000 Hz` 16-bit 双声道交织 `LPCM`（`CODEC A @ VMA 0x63679a50` 的 `[start_param + 0x04] = audio_lpcm_start`），码率仅 **`192 KB/s`**（占写卡带宽 `< 0.2%`）。顺手写入同名 `MOV00001.WAV`，经本套件解包后自动置入 `.cinemadng` 目录，**拖入达芬奇瞬间自动合成音画同步时间线**。
@@ -71,7 +71,7 @@ sequenceDiagram
     UI->>LIRO: 开启 Pure-RAM cRAW 模式 (A7R3_REC_ARMED)
     Note over UI,SD: 用户按下机身 MOVIE 键
     LIRO->>SD: 创建 MOV00001.CRAW (4096B 头) & MOV00001.WAV (44B 头)
-    LIRO->>DFE: 绑 Dmm 0x0321 (240MiB) 32帧 VSYNC 填充环, 调 vtable+0x00 点火
+    LIRO->>DFE: 绑 Dmm 0x0321 (240MiB) 32帧 VSYNC 填充环, 调 vtable+0x00/+0x08 置 En=1 点火
     Note over DFE: SYNC0 (2688x1529) 照常驱动屏幕监看与眼控对焦!
 
     loop 硬件全自动双环运行 (A7R3_REC_RUNNING)
@@ -84,7 +84,7 @@ sequenceDiagram
     end
 
     Note over UI,SD: 用户再次按下 MOVIE 键停录
-    LIRO->>DFE: 调 CamAif vtable+0x04/+0x08 安全停机排空
+    LIRO->>DFE: 调 CamAif vtable+0x04 停通道排空, 并校验 +0x14/+0x18 (En/Run==0) 与 FIFO==0
     LIRO->>SD: 排空环内余数帧、回填总帧数与 WAV 头长度并安全关句柄
 ```
 
